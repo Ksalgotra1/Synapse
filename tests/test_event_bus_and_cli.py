@@ -1,0 +1,722 @@
+"""Integration tests for MissionEventBus, SandboxAgent factory, execution loop, and Rich CLI."""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import json
+import tempfile
+import time
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from agents import CustomTool, FunctionTool, Model, ModelProvider
+from agents.items import ModelResponse
+from agents.models.chatcmpl_converter import Converter
+from agents.sandbox.manifest import Manifest
+from agents.sandbox.session.base_sandbox_session import BaseSandboxSession
+from agents.sandbox.session.sandbox_session_state import SandboxSessionState
+from agents.sandbox.snapshot import NoopSnapshot
+from agents.sandbox.types import ExecResult
+from agents.usage import Usage
+from openai.types.responses import (
+    Response,
+    ResponseCompletedEvent,
+    ResponseFunctionToolCall,
+    ResponseOutputItemDoneEvent,
+    ResponseOutputMessage,
+    ResponseOutputText,
+    ResponseReasoningSummaryTextDeltaEvent,
+    ResponseTextDeltaEvent,
+)
+from rich.console import Console
+
+from synapse.agent.factory import build_synapse_agent, get_agent_preloaded_skills
+from synapse.cli.main import main as cli_main
+from synapse.cli.renderer import RichMissionRenderer, replay_events_file
+from synapse.config.loader import load_settings
+from synapse.config.settings import GitHubSettings, Settings
+from synapse.core.execution import AgentLoopResult, AgentRunContext, run_agent_loop
+from synapse.core.inputs import build_initial_task_input
+from synapse.core.sessions import create_agent_session, scrub_context_images
+from synapse.llm.request_log import RequestLogger, TokenCostLedger
+from synapse.runtime import session_manager
+from synapse.server.events import MissionEventBus
+
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
+
+
+class _InMemorySandboxSession(BaseSandboxSession):
+    """Minimal in-memory BaseSandboxSession for isolated host-side unit tests."""
+
+    def __init__(self, root: Path) -> None:
+        self.state = SandboxSessionState(
+            type="memory",
+            snapshot=NoopSnapshot(id="test"),
+            manifest=Manifest(root=str(root)),
+        )
+        self.files: dict[str, bytes] = {}
+        self.commands: list[tuple[Any, ...]] = []
+
+    def supports_pty(self) -> bool:
+        return False
+
+    async def running(self) -> bool:
+        return True
+
+    async def _exec_internal(
+        self,
+        *command: str | Path,
+        timeout: float | None = None,
+    ) -> ExecResult:
+        self.commands.append(command)
+        joined = " ".join(str(part) for part in command)
+        if "sandbox-pty-ok" in joined:
+            return ExecResult(stdout=b"sandbox-pty-ok\n", stderr=b"", exit_code=0)
+        return ExecResult(stdout=b"ok\n", stderr=b"", exit_code=0)
+
+    async def read(self, path: Path, *, user: Any = None) -> io.IOBase:
+        data = self.files.get(str(path))
+        if data is None:
+            raise FileNotFoundError(str(path))
+        return io.BytesIO(data)
+
+    async def write(self, path: Path, data: io.IOBase, *, user: Any = None) -> None:
+        self.files[str(path)] = data.read()
+
+    async def persist_workspace(self) -> io.IOBase:
+        return io.BytesIO(b"")
+
+    async def hydrate_workspace(self, data: io.IOBase) -> None:
+        return None
+
+
+async def test_event_bus_persistence_subscribe_and_replay(tmp_path) -> None:
+    bus = MissionEventBus(tmp_path, run_id="run-1")
+    e1 = bus.emit(
+        "mission_status",
+        agent_id="a1",
+        agent_name="BREACH-1",
+        role="BREACH",
+        data={"message": "boot"},
+    )
+    e2 = bus.emit(
+        "reasoning_delta",
+        agent_id="a1",
+        agent_name="BREACH-1",
+        role="BREACH",
+        data={"delta": "think-1"},
+    )
+
+    received = []
+
+    async def reader() -> None:
+        received.extend([ev async for ev in bus.subscribe(since_id=e1.id)])
+
+    task = asyncio.create_task(reader())
+    await asyncio.sleep(0.02)
+    e3 = bus.emit(
+        "assistant_delta",
+        agent_id="a1",
+        agent_name="BREACH-1",
+        role="BREACH",
+        data={"delta": "hi"},
+    )
+    bus.close()
+    await task
+
+    assert [ev.id for ev in received] == [e2.id, e3.id]
+    assert [ev.id for ev in bus.replay_since(e1.id)] == [e2.id, e3.id]
+
+    reloaded = MissionEventBus(tmp_path, run_id="run-1")
+    assert [ev.id for ev in reloaded.replay_since(0)] == [e1.id, e2.id, e3.id]
+
+
+async def test_scrub_context_images(tmp_path) -> None:
+    session = create_agent_session(tmp_path, "img-agent")
+    try:
+        items = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": f"shot-{i}"},
+                    {"type": "input_image", "image_url": f"data:image/png;base64,{i}"},
+                ],
+            }
+            for i in range(5)
+        ]
+        await session.add_items(items)  # type: ignore[arg-type]
+        removed = await scrub_context_images(session, max_images=3)
+        assert removed == 2
+        kept = await session.get_items()
+        omitted_count = sum(
+            1
+            for it in kept
+            for part in (it.get("content") or [])
+            if isinstance(part, dict) and "image omitted" in str(part.get("text", ""))
+        )
+        assert omitted_count == 2
+    finally:
+        session.close()
+
+
+async def test_factory_role_and_apply_patch_adaptation(tmp_path) -> None:
+    session = _InMemorySandboxSession(tmp_path)
+
+    responses_agent = build_synapse_agent(
+        name="Breach-Resp",
+        role="BREACH",
+        model_name="gpt-5",
+        run_as=None,
+    )
+    control_names = [
+        t.name for t in responses_agent.tools if t.name in ("think", "agent_finish", "load_skill")
+    ]
+    assert control_names == ["think", "agent_finish", "load_skill"]
+    preloaded = get_agent_preloaded_skills(responses_agent)
+    assert "tooling/python" in preloaded
+    assert "analysis/counterevidence" in preloaded
+
+    fs_tools_resp = []
+    for cap in responses_agent.capabilities:
+        cloned = cap.clone()
+        cloned.bind(session)
+        fs_tools_resp.extend(cloned.tools())
+    patch_resp = next(t for t in fs_tools_resp if t.name == "apply_patch")
+    assert isinstance(patch_resp, CustomTool)
+
+    claude_agent = build_synapse_agent(
+        name="Breach-Claude",
+        role="BREACH",
+        model_name="anthropic/claude-sonnet-4-5",
+        run_as=None,
+    )
+    fs_tools_claude = []
+    for cap in claude_agent.capabilities:
+        cloned = cap.clone()
+        cloned.bind(session)
+        fs_tools_claude.extend(cloned.tools())
+    patch_claude = next(t for t in fs_tools_claude if t.name == "apply_patch")
+    assert isinstance(patch_claude, FunctionTool)
+    openai_tool_param = Converter.tool_to_openai(patch_claude)
+    assert openai_tool_param["function"]["name"] == "apply_patch"  # type: ignore[index]
+
+    core_agent = build_synapse_agent(
+        name="Core-1",
+        role="CORE",
+        model_name="gpt-5",
+        run_as=None,
+    )
+    assert any(t.name == "finish_scan" for t in core_agent.tools)
+
+    gate_agent = build_synapse_agent(
+        name="Gate-1",
+        role="GATE",
+        model_name="gpt-5",
+        run_as=None,
+    )
+    assert len(gate_agent.capabilities) == 1
+
+
+class _FakeStreamingModel(Model):
+    def __init__(self) -> None:
+        self.turn = 0
+
+    async def get_response(self, *args: Any, **kwargs: Any) -> ModelResponse:  # type: ignore[override]
+        return ModelResponse(output=[], usage=Usage(), response_id="resp-sync")
+
+    async def stream_response(
+        self,
+        system_instructions: str | None,
+        input: Any,  # noqa: A002
+        model_settings: Any,
+        tools: Any,
+        output_schema: Any,
+        handoffs: Any,
+        tracing: Any,
+        *,
+        previous_response_id: str | None,
+        conversation_id: str | None,
+        prompt: Any,
+    ) -> AsyncIterator[Any]:
+        self.turn += 1
+        if self.turn == 1:
+            yield ResponseReasoningSummaryTextDeltaEvent(
+                type="response.reasoning_summary_text.delta",
+                delta="Analyzing target directory layout...",
+                item_id="rs_1",
+                output_index=0,
+                summary_index=0,
+                sequence_number=1,
+            )
+            call = ResponseFunctionToolCall(
+                id="fc_1",
+                call_id="call_exec_1",
+                name="exec_command",
+                arguments=json.dumps({"cmd": "echo sandbox-pty-ok"}),
+                type="function_call",
+            )
+            yield ResponseOutputItemDoneEvent(
+                type="response.output_item.done",
+                item=call,
+                output_index=1,
+                sequence_number=2,
+            )
+            resp = Response.model_construct(
+                id="resp_1",
+                created_at=1.0,
+                model="gpt-5",
+                object="response",
+                output=[call],
+                parallel_tool_calls=False,
+                tool_choice="auto",
+                tools=[],
+                usage={"input_tokens": 120, "output_tokens": 40, "total_tokens": 160},
+            )
+            yield ResponseCompletedEvent(
+                type="response.completed",
+                response=resp,
+                sequence_number=3,
+            )
+            return
+
+        yield ResponseTextDeltaEvent(
+            type="response.output_text.delta",
+            delta="Completed local probe cleanly.",
+            item_id="msg_1",
+            output_index=0,
+            content_index=0,
+            logprobs=[],
+            sequence_number=1,
+        )
+        msg = ResponseOutputMessage(
+            id="msg_1",
+            type="message",
+            role="assistant",
+            status="completed",
+            content=[
+                ResponseOutputText(
+                    type="output_text",
+                    text="Completed local probe cleanly.",
+                    annotations=[],
+                )
+            ],
+        )
+        finish_call = ResponseFunctionToolCall(
+            id="fc_2",
+            call_id="call_fin_1",
+            name="agent_finish",
+            arguments=json.dumps({"summary": "All verified", "findings_count": 0}),
+            type="function_call",
+        )
+        yield ResponseOutputItemDoneEvent(
+            type="response.output_item.done",
+            item=msg,
+            output_index=0,
+            sequence_number=2,
+        )
+        yield ResponseOutputItemDoneEvent(
+            type="response.output_item.done",
+            item=finish_call,
+            output_index=1,
+            sequence_number=3,
+        )
+        resp2 = Response.model_construct(
+            id="resp_2",
+            created_at=2.0,
+            model="gpt-5",
+            object="response",
+            output=[msg, finish_call],
+            parallel_tool_calls=False,
+            tool_choice="auto",
+            tools=[],
+            usage={"input_tokens": 150, "output_tokens": 55, "total_tokens": 205},
+        )
+        yield ResponseCompletedEvent(type="response.completed", response=resp2, sequence_number=4)
+
+
+class _FakeProvider(ModelProvider):
+    def __init__(self, model: Model) -> None:
+        self._model = model
+
+    def get_model(self, model_name: str | None) -> Model:
+        return self._model
+
+
+async def test_run_agent_loop_and_rich_renderer(tmp_path) -> None:
+    run_dir = tmp_path / "run"
+    ws_dir = tmp_path / "ws"
+    ws_dir.mkdir()
+
+    sandbox_session = _InMemorySandboxSession(ws_dir)
+    sqlite_session = create_agent_session(run_dir, "breach-root")
+
+    bus = MissionEventBus(run_dir, run_id="agent-loop-test")
+    ledger = TokenCostLedger()
+    req_logger = RequestLogger(run_dir)
+    out_buf = io.StringIO()
+    console = Console(file=out_buf, force_terminal=False, width=120)
+    renderer = RichMissionRenderer(console=console, verbose=True, live_footer=False, ledger=ledger)
+    consumer = asyncio.create_task(renderer.consume(bus))
+
+    try:
+        agent = build_synapse_agent(
+            name="BREACH Tester",
+            role="BREACH",
+            model_name="gpt-5",
+            run_as=None,
+            settings=Settings(),
+        )
+        initial_input = build_initial_task_input(
+            targets=[{"type": "local_code", "original": str(ws_dir), "workspace_subdir": "ws"}],
+            role="BREACH",
+        )
+        run_ctx = AgentRunContext(
+            run_id="agent-loop-test",
+            run_dir=run_dir,
+            agent_id="breach-root",
+            agent_name="BREACH Tester",
+            role="BREACH",
+            event_bus=bus,
+            ledger=ledger,
+            request_logger=req_logger,
+            settings=load_settings(),
+            model_name="gpt-5",
+        )
+        result = await run_agent_loop(
+            agent=agent,
+            session_bundle={"session": sandbox_session, "caido_client": None},
+            run_ctx=run_ctx,
+            initial_input=initial_input,
+            sqlite_session=sqlite_session,
+            provider=_FakeProvider(_FakeStreamingModel()),  # type: ignore[arg-type]
+        )
+        assert result.status == "completed"
+        assert result.requests == 2
+        assert result.input_tokens == 270
+        assert result.output_tokens == 95
+        assert result.cost_usd > 0
+    finally:
+        bus.close()
+        await consumer
+        renderer.stop()
+        sqlite_session.close()
+
+    rendered_text = out_buf.getvalue()
+    assert "Thinking [BREACH | BREACH Tester]" in rendered_text
+    assert "Analyzing target directory layout..." in rendered_text
+    assert "$ echo sandbox-pty-ok" in rendered_text
+    assert "sandbox-pty-ok" in rendered_text
+    assert "agent_finish" in rendered_text
+
+    replay_buf = io.StringIO()
+    count = replay_events_file(bus.events_path, console=Console(file=replay_buf, width=120))
+    assert count >= 6
+    assert "BREACH Tester" in replay_buf.getvalue()
+
+    bus.emit(
+        "tool_call",
+        agent_id="a-fmt",
+        agent_name="BREACH-Fmt",
+        role="BREACH",
+        data={
+            "tool_name": "load_skill",
+            "arguments": {"skills": ["idor"], "resource": "references/r.md"},
+        },
+    )
+    fmt_buf = io.StringIO()
+    fmt_renderer = RichMissionRenderer(
+        console=Console(file=fmt_buf, force_terminal=False, width=120),
+        live_footer=False,
+    )
+    for ev in bus.replay_since(0):
+        fmt_renderer.handle_event(ev)
+    assert "load_skill(['idor'], resource='references/r.md')" in fmt_buf.getvalue()
+
+    assert cli_main(["replay", str(bus.events_path)]) == 0
+
+
+def test_cli_scan_fast_fails_invalid_skills_and_max_turns_before_docker(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    target_dir = tmp_path / "repo"
+    target_dir.mkdir()
+
+    async def _forbid_docker(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        raise AssertionError("Docker must not be invoked when CLI validation fails")
+
+    monkeypatch.setattr(session_manager, "create_or_reuse", _forbid_docker)
+
+    run_dir = tmp_path / "should_not_exist"
+    started = time.monotonic()
+    rc_bad_skill = cli_main(
+        [
+            "scan",
+            str(target_dir),
+            "--role",
+            "CORE",
+            "--skills",
+            "sql_injection",
+            "--run-dir",
+            str(run_dir),
+            "--no-live",
+        ]
+    )
+    elapsed = time.monotonic() - started
+    assert rc_bad_skill == 1
+    assert elapsed < 0.5
+    assert not run_dir.exists()
+
+    rc_bad_turns = cli_main(
+        [
+            "scan",
+            str(target_dir),
+            "--max-turns",
+            "0",
+            "--run-dir",
+            str(run_dir),
+            "--no-live",
+        ]
+    )
+    assert rc_bad_turns == 1
+    assert not run_dir.exists()
+
+
+def test_cli_scan_canonical_run_id_config_passthrough_and_localhost_rewrite(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    import synapse.cli.main as cli_main_mod
+
+    spec_path = tmp_path / "spec.json"
+    spec_path.write_text(
+        json.dumps({"openapi": "3.0.0", "info": {"title": "Demo"}, "paths": {}}),
+        encoding="utf-8",
+    )
+    cloned_dir = tmp_path / "cloned_demo"
+    cloned_dir.mkdir()
+
+    custom_cfg = Settings(github=GitHubSettings(server_url="https://git.corp.local"))
+    load_calls = 0
+
+    def _fake_load_settings() -> Settings:
+        nonlocal load_calls
+        load_calls += 1
+        return custom_cfg
+
+    recorded: dict[str, Any] = {}
+
+    def _fake_clone(repo_url: str, run_name: str, *, token: str | None = None) -> str:
+        recorded["clone_url"] = repo_url
+        recorded["clone_run_id"] = run_name
+        return str(cloned_dir)
+
+    async def _fake_create(scan_id: str, **kwargs: Any) -> dict[str, Any]:
+        recorded["create_scan_id"] = scan_id
+        recorded["create_settings"] = kwargs.get("settings")
+        recorded["local_sources"] = kwargs.get("local_sources")
+        return {"session": None, "caido_client": None}
+
+    async def _fake_cleanup(scan_id: str) -> None:
+        recorded["cleanup_scan_id"] = scan_id
+
+    async def _fake_loop(**kwargs: Any) -> AgentLoopResult:
+        run_ctx = kwargs["run_ctx"]
+        recorded["ctx_run_id"] = run_ctx.run_id
+        recorded["initial_input"] = kwargs["initial_input"]
+        return AgentLoopResult(
+            agent_id=run_ctx.agent_id,
+            agent_name=run_ctx.agent_name,
+            role=run_ctx.role,
+            status="completed",
+        )
+
+    monkeypatch.setattr(cli_main_mod, "load_settings", _fake_load_settings)
+    monkeypatch.setattr(cli_main_mod, "clone_repository", _fake_clone)
+    monkeypatch.setattr(session_manager, "create_or_reuse", _fake_create)
+    monkeypatch.setattr(session_manager, "cleanup", _fake_cleanup)
+    monkeypatch.setattr(cli_main_mod, "run_agent_loop", _fake_loop)
+
+    rc = cli_main(
+        [
+            "scan",
+            "acme/demo-repo",
+            "http://localhost:8000",
+            str(spec_path),
+            "--model",
+            "gpt-5",
+            "--run-dir",
+            str(tmp_path / "run"),
+            "--no-live",
+        ]
+    )
+    assert rc == 0
+    assert load_calls == 1
+    assert recorded["clone_url"] == "https://git.corp.local/acme/demo-repo.git"
+    assert (
+        recorded["clone_run_id"]
+        == recorded["create_scan_id"]
+        == recorded["ctx_run_id"]
+        == recorded["cleanup_scan_id"]
+    )
+    assert recorded["create_settings"] is not None
+    assert recorded["create_settings"].llm.model == "gpt-5"
+    assert "http://host.docker.internal:8000" in recorded["initial_input"]
+    assert "http://localhost:8000" not in recorded["initial_input"]
+    assert "/workspace/api-specs/spec.json" in recorded["initial_input"]
+    staging_dir = Path(tempfile.gettempdir()) / "synapse_api_specs" / recorded["create_scan_id"]
+    assert not staging_dir.exists()
+
+
+class _LoadSkillStreamingModel(Model):
+    def __init__(self) -> None:
+        self.turn = 0
+        self.seen_inputs: list[Any] = []
+
+    async def get_response(self, *args: Any, **kwargs: Any) -> ModelResponse:  # type: ignore[override]
+        return ModelResponse(output=[], usage=Usage(), response_id="resp-sync")
+
+    async def stream_response(
+        self,
+        system_instructions: str | None,
+        input: Any,  # noqa: A002
+        model_settings: Any,
+        tools: Any,
+        output_schema: Any,
+        handoffs: Any,
+        tracing: Any,
+        *,
+        previous_response_id: str | None,
+        conversation_id: str | None,
+        prompt: Any,
+    ) -> AsyncIterator[Any]:
+        self.turn += 1
+        self.seen_inputs.append(input)
+        if self.turn == 1:
+            call = ResponseFunctionToolCall(
+                id="fc_ls",
+                call_id="call_ls_1",
+                name="load_skill",
+                arguments=json.dumps({"skills": ["analysis/source_aware_discovery"]}),
+                type="function_call",
+            )
+            yield ResponseOutputItemDoneEvent(
+                type="response.output_item.done",
+                item=call,
+                output_index=0,
+                sequence_number=1,
+            )
+            resp1 = Response.model_construct(
+                id="resp_ls_1",
+                created_at=1.0,
+                model="gpt-5",
+                object="response",
+                output=[call],
+                parallel_tool_calls=False,
+                tool_choice="auto",
+                tools=[],
+                usage={"input_tokens": 100, "output_tokens": 20, "total_tokens": 120},
+            )
+            yield ResponseCompletedEvent(
+                type="response.completed", response=resp1, sequence_number=2
+            )
+            return
+
+        finish_call = ResponseFunctionToolCall(
+            id="fc_fin_ls",
+            call_id="call_fin_ls_1",
+            name="agent_finish",
+            arguments=json.dumps({"summary": "Done", "findings_count": 0}),
+            type="function_call",
+        )
+        yield ResponseOutputItemDoneEvent(
+            type="response.output_item.done",
+            item=finish_call,
+            output_index=0,
+            sequence_number=1,
+        )
+        resp2 = Response.model_construct(
+            id="resp_ls_2",
+            created_at=2.0,
+            model="gpt-5",
+            object="response",
+            output=[finish_call],
+            parallel_tool_calls=False,
+            tool_choice="auto",
+            tools=[],
+            usage={"input_tokens": 110, "output_tokens": 15, "total_tokens": 125},
+        )
+        yield ResponseCompletedEvent(
+            type="response.completed", response=resp2, sequence_number=2
+        )
+
+
+async def test_run_agent_loop_propagates_tool_flags_to_runtime_load_skill(
+    tmp_path: Path,
+) -> None:
+    run_dir = tmp_path / "run_flags"
+    ws_dir = tmp_path / "ws_flags"
+    ws_dir.mkdir()
+
+    sandbox_session = _InMemorySandboxSession(ws_dir)
+    sqlite_session = create_agent_session(run_dir, "breach-flags")
+    bus = MissionEventBus(run_dir, run_id="loop-flags")
+    ledger = TokenCostLedger()
+    req_logger = RequestLogger(run_dir)
+    model = _LoadSkillStreamingModel()
+
+    try:
+        agent = build_synapse_agent(
+            name="BREACH-LoopFlags",
+            role="BREACH",
+            model_name="gpt-5",
+            run_as=None,
+            settings=Settings(),
+        )
+        run_ctx = AgentRunContext(
+            run_id="loop-flags",
+            run_dir=run_dir,
+            agent_id="breach-flags",
+            agent_name="BREACH-LoopFlags",
+            role="BREACH",
+            event_bus=bus,
+            ledger=ledger,
+            request_logger=req_logger,
+            settings=load_settings(),
+            model_name="gpt-5",
+        )
+        result = await run_agent_loop(
+            agent=agent,
+            session_bundle={"session": sandbox_session, "caido_client": None},
+            run_ctx=run_ctx,
+            initial_input=build_initial_task_input(
+                targets=[{"type": "local_code", "original": str(ws_dir), "workspace_subdir": "ws"}],
+                role="BREACH",
+            ),
+            sqlite_session=sqlite_session,
+            provider=_FakeProvider(model),  # type: ignore[arg-type]
+        )
+    finally:
+        bus.close()
+        sqlite_session.close()
+
+    assert result.status == "completed"
+    assert result.requests == 2
+    assert run_ctx.tool_flags.get("coverage_tools") is False
+    assert run_ctx.tool_flags.get("reporting_tools") is False
+
+    turn2_items = model.seen_inputs[-1]
+    ls_output = next(
+        item["output"]
+        for item in turn2_items
+        if isinstance(item, dict)
+        and item.get("type") == "function_call_output"
+        and item.get("call_id") == "call_ls_1"
+    )
+    payload = json.loads(ls_output)
+    assert payload["success"] is True
+    assert payload["results"][0]["skill"] == "analysis/source_aware_discovery"
+    content = payload["results"][0]["content"]
+    assert "record_coverage" not in content
+    assert "create_vulnerability_report" not in content

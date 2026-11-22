@@ -1,0 +1,1033 @@
+"""Production quality gates for 3-tier skill engine, triggers, caido_api AST, and prompts."""
+
+from __future__ import annotations
+
+import ast
+import inspect
+import json
+import re
+import time
+from typing import TYPE_CHECKING
+
+import pytest
+from agents import function_tool
+from agents.tool_context import ToolContext
+
+from synapse.agent.factory import (
+    build_synapse_agent,
+    get_agent_preloaded_skills,
+    get_agent_tool_flags,
+)
+from synapse.agent.prompt import PROMPTS_DIR, render_scope_prompt, render_system_prompt
+from synapse.config.models import CACHE_POINT_MARKER
+from synapse.skills import (
+    ALLOWED_SKILL_CATEGORIES_BY_ROLE,
+    DEFAULT_SKILL_TOOL_FLAGS,
+    INTERNAL_SKILL_CATEGORIES,
+    SKILLS_DIR_ENV,
+    SKILLS_ROOT,
+    clear_registered_skill_dirs,
+    clear_skill_caches,
+    discover_skills,
+    get_available_skills,
+    list_skill_resources,
+    load_skill_content,
+    load_skill_resource,
+    register_skill_dir,
+    render_skills_catalog_xml,
+    resolve_skill_name,
+    validate_requested_skills,
+)
+from synapse.tools.load_skill import load_skill
+from synapse.tools.proxy import caido_api
+
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from synapse.skills import RoleType
+
+
+def test_skill_catalog_triggers_length_and_internal_hiding() -> None:
+    clear_skill_caches()
+    catalog = discover_skills()
+    assert len(catalog) == 99
+    assert "root/README" not in catalog
+
+    selectable_count = 0
+    for canonical, meta in catalog.items():
+        text = meta.path.read_text(encoding="utf-8")
+        lines = text.splitlines()
+        assert len(lines) >= 25, f"Skill {canonical} unexpectedly short ({len(lines)} lines)"
+        assert text.lstrip().startswith("---"), f"Missing frontmatter in {canonical}"
+        assert meta.description, f"Missing description in {canonical}"
+
+        if meta.category not in INTERNAL_SKILL_CATEGORIES:
+            selectable_count += 1
+            assert len(meta.description) <= 128, (
+                f"Description too long ({len(meta.description)}): {canonical}"
+            )
+            assert re.search(r"\buse (when|for)\b", meta.description, re.I), (
+                f"Skill {canonical} missing explicit 'Use when/for' trigger: {meta.description}"
+            )
+
+    assert selectable_count == 93
+
+    breach_xml = render_skills_catalog_xml("BREACH")
+    assert len(breach_xml) < 16500, f"BREACH Level-1 XML unexpectedly large: {len(breach_xml)}"
+    assert 'count="93"' in breach_xml
+    assert "scan_modes/" not in breach_xml
+    assert "coordination/" not in breach_xml
+
+    breach_excluded = render_skills_catalog_xml(
+        "BREACH",
+        exclude_skills=("vulnerabilities/sql_injection",),
+    )
+    assert "vulnerabilities/sql_injection" not in breach_excluded
+
+    p_idor = render_system_prompt(
+        agent_name="B-IDOR",
+        role="BREACH",
+        skills=["vulnerabilities/idor"],
+        is_whitebox=True,
+    )
+    p_ssrf = render_system_prompt(
+        agent_name="B-SSRF",
+        role="BREACH",
+        skills=["vulnerabilities/ssrf"],
+        is_whitebox=True,
+    )
+    assert p_idor.split(CACHE_POINT_MARKER, 1)[0] == p_ssrf.split(CACHE_POINT_MARKER, 1)[0]
+
+    for alias in (
+        "bfla",
+        "deserialization",
+        "path_traversal",
+        "spring",
+        "oauth_oidc",
+        "aws_iam_s3",
+        "dependency_audit",
+        "endpoint_enumeration",
+    ):
+        assert resolve_skill_name(alias) in catalog
+
+
+def test_three_tier_skill_discovery_and_path_traversal_guards(tmp_path: Path) -> None:
+    catalog = discover_skills()
+    owasp_meta = catalog["vulnerabilities/owasp_top_10"]
+    assert owasp_meta.path.name == "SKILL.md"
+    assert owasp_meta.resources == (
+        "references/owasp_api_matrix.md",
+        "references/owasp_llm_crosswalk.md",
+        "scripts/caido_diff_replay.py",
+    )
+    assert "references/owasp_api_matrix" not in catalog
+    assert "vulnerabilities/owasp_api_matrix" not in catalog
+
+    resources = list_skill_resources("owasp_top_10", "BREACH")
+    assert len(resources) == 3
+
+    canonical, rel, api_ref = load_skill_resource(
+        "owasp_top_10",
+        "references/owasp_api_matrix.md",
+        "BREACH",
+    )
+    assert canonical == "vulnerabilities/owasp_top_10"
+    assert rel == "references/owasp_api_matrix.md"
+    assert "API1 Broken Object Level Authorization" in api_ref
+
+    _, script_rel, replay_src = load_skill_resource(
+        "owasp_top_10",
+        "scripts/caido_diff_replay.py",
+        "BREACH",
+    )
+    assert script_rel == "scripts/caido_diff_replay.py"
+    assert "run_differential_replay" in replay_src
+
+    for bad_rel in (
+        "",
+        "../SKILL.md",
+        "references/../../etc/passwd",
+        "/etc/passwd",
+        "SKILL.md",
+        "references/does_not_exist.md",
+    ):
+        with pytest.raises(ValueError):
+            load_skill_resource("owasp_top_10", bad_rel, "BREACH")
+
+    for bad_role in ("CORE", "MEND", "GATE"):
+        role_val: RoleType = bad_role  # type: ignore[assignment]
+        with pytest.raises(ValueError, match="not permitted"):
+            load_skill_resource("owasp_top_10", "references/owasp_api_matrix.md", role_val)
+
+    clear_registered_skill_dirs()
+    try:
+        outside_file = tmp_path / "secret.txt"
+        outside_file.write_text("SECRET_OUTSIDE", encoding="utf-8")
+
+        custom_root = tmp_path / "skills"
+        skill_dir = custom_root / "vulnerabilities" / "sym_probe"
+        (skill_dir / "references").mkdir(parents=True)
+        (skill_dir / "SKILL.md").write_text(
+            "---\nname: sym-probe\n"
+            "description: Symlink test. Use when verifying resource containment.\n---\n\n"
+            + "\n".join([f"Line {i}" for i in range(30)]),
+            encoding="utf-8",
+        )
+        (skill_dir / "references" / "valid.md").write_text("# Valid Reference", encoding="utf-8")
+        (skill_dir / "references" / "escape.md").symlink_to(outside_file)
+
+        register_skill_dir(custom_root, priority=True)
+        assert list_skill_resources("sym_probe", "BREACH") == ["references/valid.md"]
+        with pytest.raises(ValueError):
+            load_skill_resource("sym_probe", "references/escape.md", "BREACH")
+    finally:
+        clear_registered_skill_dirs()
+
+
+def test_catalog_mtime_cache_speed_and_invalidation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    render_system_prompt(agent_name="warm", role="BREACH", is_whitebox=True)
+    t0 = time.perf_counter()
+    prompt = render_system_prompt(agent_name="warm-2", role="BREACH", is_whitebox=True)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    assert elapsed_ms < 50.0, f"Warm render_system_prompt took {elapsed_ms:.2f} ms (expected <50ms)"
+    assert "<available_skills" in prompt
+
+    clear_registered_skill_dirs()
+    try:
+        custom_dir = tmp_path / "live_skills"
+        probe_path = custom_dir / "vulnerabilities" / "live_probe.md"
+        probe_path.parent.mkdir(parents=True)
+        probe_path.write_text(
+            "---\nname: live-probe\n"
+            "description: Alpha probe. Use when probing live cache alpha.\n---\n\n"
+            + "\n".join([f"Body alpha {i}" for i in range(30)]),
+            encoding="utf-8",
+        )
+        monkeypatch.setenv(SKILLS_DIR_ENV, str(custom_dir))
+
+        cat1 = discover_skills()
+        assert "alpha" in cat1["vulnerabilities/live_probe"].description.lower()
+
+        probe_path.write_text(
+            "---\nname: live-probe\n"
+            "description: Beta probe v2. Use when probing updated cache beta.\n---\n\n"
+            + "\n".join([f"Body beta {i}" for i in range(30)]),
+            encoding="utf-8",
+        )
+        second_path = custom_dir / "vulnerabilities" / "second_probe.md"
+        second_path.write_text(
+            "---\nname: second-probe\n"
+            "description: Second probe. Use when validating additions.\n---\n\n"
+            + "\n".join([f"Body second {i}" for i in range(30)]),
+            encoding="utf-8",
+        )
+
+        cat2 = discover_skills()
+        assert "Beta probe v2" in cat2["vulnerabilities/live_probe"].description
+        assert "vulnerabilities/second_probe" in cat2
+        _, body2 = load_skill_content("vulnerabilities/live_probe", "BREACH")
+        assert "Body beta 1" in body2
+    finally:
+        clear_registered_skill_dirs()
+
+
+def _collect_caido_ast_refs(
+    tree: ast.AST,
+    path: Path,
+    valid_exports: set[str],
+    async_exports: set[str],
+) -> tuple[set[str], set[str], set[int]]:
+    imported_async: set[str] = set()
+    aliases_caido: set[str] = set()
+    awaited_calls: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            aliases_caido.update(
+                a.asname or "caido_api" for a in node.names if a.name == "caido_api"
+            )
+        elif isinstance(node, ast.ImportFrom) and node.module == "caido_api":
+            for alias in node.names:
+                assert alias.name in valid_exports, f"Unknown import {alias.name!r} in {path}"
+                if alias.name in async_exports:
+                    imported_async.add(alias.asname or alias.name)
+        elif isinstance(node, ast.Await) and isinstance(node.value, ast.Call):
+            awaited_calls.add(id(node.value))
+    return imported_async, aliases_caido, awaited_calls
+
+
+def _audit_caido_ast_block(
+    src: str,
+    path: Path,
+    valid_exports: set[str],
+    async_exports: set[str],
+) -> None:
+    tree = ast.parse(src, filename=str(path))
+    imported_async, aliases_caido, awaited_calls = _collect_caido_ast_refs(
+        tree, path, valid_exports, async_exports
+    )
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        target_name: str | None = None
+        if isinstance(func, ast.Name) and func.id in imported_async:
+            target_name = func.id
+        elif (
+            isinstance(func, ast.Attribute)
+            and isinstance(func.value, ast.Name)
+            and func.value.id in aliases_caido
+            and func.attr in async_exports
+        ):
+            target_name = f"caido_api.{func.attr}"
+        if target_name is not None:
+            assert id(node) in awaited_calls, f"Sync call to async {target_name!r} in {path}"
+
+
+def test_caido_api_ground_truth_ast_across_all_skills_and_prompts() -> None:
+    valid_exports = set(caido_api.__all__)
+    async_exports = {
+        name
+        for name in valid_exports
+        if inspect.iscoroutinefunction(getattr(caido_api, name, None))
+    }
+    fence_re = re.compile(r"```python\s*\n(.*?)```", re.DOTALL)
+    inline_import_re = re.compile(
+        r"from\s+caido_api\s+import\s+(?:\(([^)]+)\)|([^\n`]+))",
+        re.DOTALL,
+    )
+    attr_re = re.compile(r"\bcaido_api\.([a-zA-Z_][a-zA-Z0-9_]*)")
+
+    checked_blocks = 0
+    files_to_check = list(SKILLS_ROOT.rglob("*.md")) + list(SKILLS_ROOT.rglob("*.py"))
+    files_to_check.extend(PROMPTS_DIR.rglob("*.jinja"))
+
+    for path in sorted(files_to_check):
+        if path.name.startswith("_"):
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        if "caido_api" not in text:
+            continue
+
+        for imp_match in inline_import_re.finditer(text):
+            raw_list = imp_match.group(1) or imp_match.group(2) or ""
+            cleaned_list = re.sub(r"#[^\n]*", "", raw_list)
+            for sym in cleaned_list.split(","):
+                name = sym.strip().split()[0] if sym.strip() else ""
+                if name:
+                    assert name in valid_exports, f"Invalid export {name!r} in {path}"
+        for attr_match in attr_re.finditer(text):
+            attr = attr_match.group(1)
+            if attr != "py":
+                assert attr in valid_exports, f"Invalid attribute caido_api.{attr} in {path}"
+
+        blocks = [text] if path.suffix == ".py" else fence_re.findall(text)
+        for src in blocks:
+            if "caido_api" not in src:
+                continue
+            checked_blocks += 1
+            _audit_caido_ast_block(src, path, valid_exports, async_exports)
+
+    assert checked_blocks >= 5
+
+
+def test_owasp_and_synapse_exclusive_skills_present() -> None:
+    catalog = discover_skills()
+    for required in (
+        "vulnerabilities/owasp_top_10",
+        "vulnerabilities/agentic_system_security",
+        "vulnerabilities/llm_prompt_injection",
+        "technologies/llm_applications",
+        "analysis/fix_verification",
+        "analysis/mend_remediation",
+        "analysis/gate_review",
+        "analysis/zero_day_hunting",
+        "tooling/caido_proxy",
+        "tooling/interactive_pty",
+        "tooling/ast_grep",
+        "tooling/tree_sitter",
+    ):
+        assert required in catalog
+
+    _, llm_body = load_skill_content("llm_applications", "BREACH")
+    assert "LLM01:2026" in llm_body
+    assert "LLM10:2026" in llm_body
+
+    _, owasp_body = load_skill_content("owasp_top_10", "BREACH")
+    assert "A01 Broken Access Control" in owasp_body
+    _, _, api_matrix = load_skill_resource(
+        "owasp_top_10", "references/owasp_api_matrix.md", "BREACH"
+    )
+    assert "API1 Broken Object Level Authorization" in api_matrix
+
+
+def test_jinja_templated_and_literal_skills_render_correctly() -> None:
+    _, counter_body = load_skill_content("analysis/counterevidence", "BREACH", coverage_tools=True)
+    assert "{% if" not in counter_body
+    assert "record_coverage" in counter_body
+
+    _, no_cov_body = load_skill_content("analysis/counterevidence", "CORE", coverage_tools=False)
+    assert "{% if" not in no_cov_body
+    assert "record_coverage" not in no_cov_body
+
+    _, diff_body = load_skill_content("scan_modes/diff", "BREACH", coverage_tools=True)
+    assert "{% if" not in diff_body
+
+    _, browser_body = load_skill_content("tooling/agent_browser", "BREACH", supports_images=True)
+    assert "{% if" not in browser_body
+
+    # Literal {{ }} payload examples in non-Jinja vulnerability skills must remain intact
+    _, ssti_body = load_skill_content("vulnerabilities/ssti", "BREACH")
+    assert "{{7*7}}" in ssti_body or "{{ 7*7 }}" in ssti_body
+
+
+def test_external_skill_override_and_env_dirs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clear_registered_skill_dirs()
+    try:
+        custom_root = tmp_path / "custom_skills"
+        target_file = custom_root / "vulnerabilities" / "custom_check.md"
+        target_file.parent.mkdir(parents=True)
+        target_file.write_text(
+            "---\nname: custom-check\n"
+            "description: Operator custom rule. Use when checking custom pattern.\n---\n\n"
+            + ("\n".join(["# Custom Check Details"] + [f"Line {i}" for i in range(40)])),
+            encoding="utf-8",
+        )
+        monkeypatch.setenv(SKILLS_DIR_ENV, str(custom_root))
+        catalog = discover_skills()
+        assert "vulnerabilities/custom_check" in catalog
+        assert catalog["vulnerabilities/custom_check"].priority is True
+
+        override_root = tmp_path / "override_skills"
+        override_file = override_root / "tooling" / "python.md"
+        override_file.parent.mkdir(parents=True)
+        override_file.write_text(
+            "---\nname: python\n"
+            "description: Custom Python override. Use when scripting overrides.\n---\n\n"
+            "# Custom Python Guidance\n\n"
+            + "\n".join([f"Rule {i}" for i in range(40)]),
+            encoding="utf-8",
+        )
+        register_skill_dir(override_root, priority=True)
+        canonical, body = load_skill_content("tooling/python", "BREACH")
+        assert canonical == "tooling/python"
+        assert "Custom Python Guidance" in body
+    finally:
+        clear_registered_skill_dirs()
+        assert SKILLS_ROOT.is_dir()
+
+
+def test_role_skill_category_restrictions() -> None:
+    core_skills = get_available_skills("CORE")
+    assert "coordination/root_agent" in core_skills
+    assert "scan_modes/standard" in core_skills
+    assert "analysis/severity_calibration" in core_skills
+    assert "vulnerabilities/sql_injection" not in core_skills
+    assert "tooling/python" not in core_skills
+
+    with pytest.raises(ValueError, match="not permitted for role CORE"):
+        validate_requested_skills(["vulnerabilities/sql_injection"], "CORE")
+
+    breach_skills = get_available_skills("BREACH")
+    assert "vulnerabilities/sql_injection" in breach_skills
+    assert "vulnerabilities/owasp_top_10" in breach_skills
+    assert "frameworks/fastapi" in breach_skills
+    assert "tooling/caido_proxy" in breach_skills
+
+    validated_breach = validate_requested_skills(
+        ["sql_injection", "idor", "fastapi", "bfla", "path_traversal"],
+        "BREACH",
+    )
+    assert validated_breach == [
+        "vulnerabilities/sql_injection",
+        "vulnerabilities/idor",
+        "frameworks/fastapi",
+        "vulnerabilities/broken_function_level_authorization",
+        "vulnerabilities/path_traversal_lfi_rfi",
+    ]
+    with pytest.raises(ValueError, match="maximum allowed is 5"):
+        validate_requested_skills(
+            ["sql_injection", "idor", "ssrf", "xss", "rce", "ssti"],
+            "BREACH",
+            max_skills=5,
+        )
+
+    mend_skills = get_available_skills("MEND")
+    assert {m.category for m in mend_skills.values()} <= ALLOWED_SKILL_CATEGORIES_BY_ROLE["MEND"]
+    assert "analysis/fix_verification" in mend_skills
+    with pytest.raises(ValueError, match="not permitted for role MEND"):
+        load_skill_content("vulnerabilities/rce", "MEND")
+
+    gate_skills = get_available_skills("GATE")
+    assert {m.category for m in gate_skills.values()} == {"analysis"}
+    assert "analysis/gate_review" in gate_skills
+    with pytest.raises(ValueError, match="not permitted for role GATE"):
+        load_skill_content("tooling/python", "GATE")
+
+
+async def test_load_skill_batch_deduplication_resources_and_role_enforcement() -> None:
+    assert "anyOf" not in json.dumps(load_skill.params_json_schema["properties"]["skills"])
+
+    agent = build_synapse_agent(
+        name="BREACH-Preload",
+        role="BREACH",
+        skills=["vulnerabilities/csrf"],
+        model_name="gpt-5",
+        run_as=None,
+    )
+    preloaded = set(get_agent_preloaded_skills(agent))
+    assert "vulnerabilities/csrf" in preloaded
+    assert "tooling/python" in preloaded
+
+    shared_ctx: dict[str, object] = {"role": "BREACH", "preloaded_skills": preloaded}
+
+    # 1. Batch load two skills cleanly
+    batch_args = json.dumps({"skills": ["sql_injection", "idor"]})
+    batch_res = json.loads(
+        await load_skill.on_invoke_tool(
+            ToolContext(
+                context=shared_ctx,
+                tool_name="load_skill",
+                tool_call_id="c-batch",
+                tool_arguments=batch_args,
+            ),
+            batch_args,
+        )
+    )
+    assert batch_res["success"] is True
+    assert [r["skill"] for r in batch_res["results"]] == [
+        "vulnerabilities/sql_injection",
+        "vulnerabilities/idor",
+    ]
+    assert all(r["status"] == "loaded" for r in batch_res["results"])
+
+    # 2. Repeat call returns compact already_loaded dedup without re-injecting body
+    dup_args = json.dumps({"skills": ["sql_injection", "csrf"]})
+    dup_res = json.loads(
+        await load_skill.on_invoke_tool(
+            ToolContext(
+                context=shared_ctx,
+                tool_name="load_skill",
+                tool_call_id="c-dup",
+                tool_arguments=dup_args,
+            ),
+            dup_args,
+        )
+    )
+    assert dup_res["success"] is True
+    assert all(r["status"] == "already_loaded" and "content" not in r for r in dup_res["results"])
+
+    # 3. Single string, comma-separated coercion, and legacy skill_name compatibility
+    for tool_id, raw_args, expected_names in (
+        ("c-str", json.dumps({"skills": "xss"}), ["vulnerabilities/xss"]),
+        (
+            "c-csv",
+            json.dumps({"skills": "ssti, rce"}),
+            ["vulnerabilities/ssti", "vulnerabilities/rce"],
+        ),
+        ("c-leg", json.dumps({"skill_name": "xxe"}), ["vulnerabilities/xxe"]),
+    ):
+        res = json.loads(
+            await load_skill.on_invoke_tool(
+                ToolContext(
+                    context=shared_ctx,
+                    tool_name="load_skill",
+                    tool_call_id=tool_id,
+                    tool_arguments=raw_args,
+                ),
+                raw_args,
+            )
+        )
+        assert res["success"] is True
+        assert [r["skill"] for r in res["results"]] == expected_names
+
+    # 4. Level-3 resource load + repeat dedup + traversal denial
+    res_args = json.dumps(
+        {"skills": ["owasp_top_10"], "resource": "references/owasp_api_matrix.md"}
+    )
+    res_out = json.loads(
+        await load_skill.on_invoke_tool(
+            ToolContext(
+                context=shared_ctx,
+                tool_name="load_skill",
+                tool_call_id="c-l3-1",
+                tool_arguments=res_args,
+            ),
+            res_args,
+        )
+    )
+    assert res_out["success"] is True
+    assert res_out["status"] == "loaded"
+    assert "API1 Broken Object Level Authorization" in res_out["content"]
+
+    res_dup = json.loads(
+        await load_skill.on_invoke_tool(
+            ToolContext(
+                context=shared_ctx,
+                tool_name="load_skill",
+                tool_call_id="c-l3-2",
+                tool_arguments=res_args,
+            ),
+            res_args,
+        )
+    )
+    assert res_dup["status"] == "already_loaded"
+
+    bad_res = json.dumps({"skills": ["owasp_top_10"], "resource": "../SKILL.md"})
+    bad_out = json.loads(
+        await load_skill.on_invoke_tool(
+            ToolContext(
+                context=shared_ctx,
+                tool_name="load_skill",
+                tool_call_id="c-l3-bad",
+                tool_arguments=bad_res,
+            ),
+            bad_res,
+        )
+    )
+    assert bad_out["success"] is False
+
+    # 5. Exceeding max 5 & role enforcement
+    too_many = json.dumps({"skills": ["sql_injection", "idor", "ssrf", "xss", "rce", "ssti"]})
+    too_many_out = json.loads(
+        await load_skill.on_invoke_tool(
+            ToolContext(
+                context={"role": "BREACH"},
+                tool_name="load_skill",
+                tool_call_id="c-max",
+                tool_arguments=too_many,
+            ),
+            too_many,
+        )
+    )
+    assert too_many_out["success"] is False
+
+    for bad_role, req_skill in (("CORE", "sql_injection"), ("MEND", "rce"), ("GATE", "python")):
+        role_args = json.dumps({"skills": [req_skill]})
+        out = json.loads(
+            await load_skill.on_invoke_tool(
+                ToolContext(
+                    context={"role": bad_role},
+                    tool_name="load_skill",
+                    tool_call_id=f"c-{bad_role}",
+                    tool_arguments=role_args,
+                ),
+                role_args,
+            )
+        )
+        assert out["success"] is False
+        assert f"not permitted for role {bad_role}" in out["error"]
+
+
+def test_render_system_and_scope_prompts_for_all_roles() -> None:
+    role_ceilings = {
+        "CORE": 36_000,
+        "BREACH": 48_000,
+        "MEND": 44_000,
+        "GATE": 36_000,
+    }
+    moved_level2_skills = (
+        "tooling/agent_browser",
+        "tooling/caido_proxy",
+        "tooling/interactive_pty",
+        "tooling/opengrep",
+        "tooling/ast_grep",
+        "tooling/tree_sitter",
+        "custom/source_aware_sast",
+        "analysis/source_aware_discovery",
+    )
+    for role, max_chars in role_ceilings.items():
+        role_typed: RoleType = role  # type: ignore[assignment]
+        sys_prompt = render_system_prompt(
+            agent_name=f"{role}-1",
+            role=role_typed,
+            scan_mode="standard",
+            is_whitebox=True,
+            is_diff_scoped=False,
+        )
+        assert f'<role_directive role="{role}">' in sys_prompt
+        assert CACHE_POINT_MARKER in sys_prompt
+        assert len(sys_prompt.splitlines()) > 220
+        assert len(sys_prompt) < max_chars, (
+            f"{role} white-box prompt exceeded ceiling: {len(sys_prompt)} >= {max_chars}"
+        )
+        assert "{% if" not in sys_prompt
+        if role in ("CORE", "GATE"):
+            assert 'name="vulnerabilities/' not in sys_prompt
+        if role == "BREACH":
+            assert 'name="vulnerabilities/sql_injection"' in sys_prompt
+            assert "ast-grep" in sys_prompt
+            assert "NO_PROXY" in sys_prompt
+            for moved in moved_level2_skills:
+                assert f'name="{moved}"' in sys_prompt
+
+    breach_deep_diff = render_system_prompt(
+        agent_name="BREACH-DeepDiff",
+        role="BREACH",
+        scan_mode="deep",
+        is_whitebox=True,
+        is_diff_scoped=True,
+    )
+    assert len(breach_deep_diff) < 56_000
+    assert 'name="scan_modes/deep"' in breach_deep_diff
+    assert 'name="scan_modes/diff"' in breach_deep_diff
+
+    breach_with_requested = render_system_prompt(
+        agent_name="BREACH-Req",
+        role="BREACH",
+        skills=["vulnerabilities/owasp_top_10", "technologies/llm_applications"],
+        scan_mode="deep",
+        is_whitebox=True,
+    )
+    prefix, suffix = breach_with_requested.split(CACHE_POINT_MARKER, 1)
+    assert "<requested_skills>" not in prefix
+    assert "<requested_skills>" in suffix
+    assert "LLM01:2026" in suffix
+    assert "A01 Broken Access Control" in suffix
+
+    scope = render_scope_prompt(
+        targets=[{"type": "local_code", "original": "/tmp/app", "workspace_subdir": "app"}],
+        workspace_mounts=[{"target": "/workspace/app", "read_only": False}],
+        instruction="Check auth",
+        scan_mode="quick",
+        role="BREACH",
+    )
+    assert "/workspace/app" in scope
+    assert "Check auth" in scope
+    assert CACHE_POINT_MARKER in scope
+
+
+OPTIONAL_MISSION_TOOL_NAMES: tuple[str, ...] = (
+    "amend_threat_model",
+    "create_agent",
+    "create_dependency_report",
+    "create_note",
+    "create_todo",
+    "create_vulnerability_report",
+    "delete_note",
+    "delete_vulnerability_report",
+    "get_note",
+    "get_report",
+    "get_threat_model",
+    "list_coverage",
+    "list_notes",
+    "list_reports",
+    "list_todos",
+    "mark_todo_done",
+    "record_coverage",
+    "save_threat_model",
+    "send_message_to_agent",
+    "stop_agent",
+    "update_coverage",
+    "update_note",
+    "update_todo",
+    "update_vulnerability_report",
+    "view_agent_graph",
+    "wait_for_agents",
+    "wait_for_user",
+    "web_search",
+)
+
+
+def test_unregistered_mission_tools_excluded_from_all_role_prompts() -> None:
+    phantom_re = re.compile(r"\b(" + "|".join(OPTIONAL_MISSION_TOOL_NAMES) + r")\b")
+    for role in ("CORE", "BREACH", "MEND", "GATE"):
+        role_typed: RoleType = role  # type: ignore[assignment]
+        agent = build_synapse_agent(
+            name=f"{role}-minimal",
+            role=role_typed,
+            scan_mode="deep" if role == "BREACH" else "standard",
+            is_whitebox=True,
+            is_diff_scoped=(role in ("CORE", "BREACH")),
+            run_as=None,
+        )
+        hits = sorted(set(phantom_re.findall(agent.instructions)))
+        assert not hits, f"Unregistered tools leaked into {role} prompt: {hits}"
+        if role == "GATE":
+            assert "apply_patch" not in agent.instructions
+
+
+def _make_stub_tool(tool_name: str):
+    @function_tool(name_override=tool_name)
+    def _stub() -> str:
+        """Stub tool for prompt-gating verification."""
+        return "{}"
+
+    return _stub
+
+
+def test_registered_optional_tools_dynamically_unlock_prompt_directives() -> None:
+    core_extra = [
+        _make_stub_tool(name)
+        for name in (
+            "create_agent",
+            "view_agent_graph",
+            "get_threat_model",
+            "save_threat_model",
+            "record_coverage",
+            "list_coverage",
+            "update_coverage",
+            "list_reports",
+            "get_report",
+            "create_note",
+            "create_todo",
+            "web_search",
+        )
+    ]
+    core_agent = build_synapse_agent(
+        name="CORE-full",
+        role="CORE",
+        extra_tools=core_extra,
+        run_as=None,
+    )
+    for expected in (
+        "create_agent",
+        "view_agent_graph",
+        "get_threat_model",
+        "save_threat_model",
+        "list_coverage",
+        "update_coverage",
+        "list_reports",
+        "get_report",
+        "create_note",
+        "create_todo",
+        "web_search",
+    ):
+        assert expected in core_agent.instructions
+
+    breach_extra = [
+        _make_stub_tool(name)
+        for name in (
+            "create_vulnerability_report",
+            "create_dependency_report",
+            "update_vulnerability_report",
+            "record_coverage",
+            "get_threat_model",
+            "create_note",
+            "create_todo",
+            "web_search",
+        )
+    ]
+    breach_agent = build_synapse_agent(
+        name="BREACH-full",
+        role="BREACH",
+        extra_tools=breach_extra,
+        run_as=None,
+    )
+    for expected in (
+        "create_vulnerability_report",
+        "create_dependency_report",
+        "update_vulnerability_report",
+        "record_coverage",
+        "get_threat_model",
+        "create_note",
+        "create_todo",
+        "web_search",
+    ):
+        assert expected in breach_agent.instructions
+
+    mend_extra = [
+        _make_stub_tool(name)
+        for name in ("get_report", "update_vulnerability_report", "create_agent")
+    ]
+    mend_agent = build_synapse_agent(
+        name="MEND-full",
+        role="MEND",
+        extra_tools=mend_extra,
+        run_as=None,
+    )
+    for expected in ("get_report", "update_vulnerability_report", "create_agent"):
+        assert expected in mend_agent.instructions
+
+    interactive_prompt = render_system_prompt(
+        agent_name="Interactive-BREACH",
+        role="BREACH",
+        interactive=True,
+        available_tools=("exec_command", "wait_for_user"),
+    )
+    assert "wait_for_user" in interactive_prompt
+
+
+async def test_runtime_load_skill_respects_agent_tool_flags() -> None:
+    breach_agent = build_synapse_agent(
+        name="BREACH-RuntimeGate",
+        role="BREACH",
+        model_name="gpt-5",
+        run_as=None,
+    )
+    flags = get_agent_tool_flags(breach_agent)
+    assert flags is not None
+    assert flags.has_coverage is False
+    assert flags.has_reporting is False
+
+    target_skills = [
+        "analysis/source_aware_discovery",
+        "tooling/interactive_pty",
+        "tooling/caido_proxy",
+        "custom/source_aware_sast",
+        "tooling/opengrep",
+    ]
+    minimal_ctx: dict[str, object] = {
+        "role": "BREACH",
+        "preloaded_skills": set(get_agent_preloaded_skills(breach_agent)),
+        **flags.to_skill_context(),
+    }
+    raw_args = json.dumps({"skills": target_skills})
+    minimal_out = json.loads(
+        await load_skill.on_invoke_tool(
+            ToolContext(
+                context=minimal_ctx,
+                tool_name="load_skill",
+                tool_call_id="c-flags-minimal",
+                tool_arguments=raw_args,
+            ),
+            raw_args,
+        )
+    )
+    assert minimal_out["success"] is True
+    minimal_content = "\n".join(entry["content"] for entry in minimal_out["results"])
+    for phantom in (
+        "record_coverage",
+        "create_vulnerability_report",
+        "create_dependency_report",
+        "web_search",
+    ):
+        assert phantom not in minimal_content
+
+    enabled_ctx: dict[str, object] = {
+        "role": "BREACH",
+        "coverage_tools": True,
+        "reporting_tools": True,
+        "dependency_reporting_tools": True,
+        "web_search_tools": True,
+    }
+    enabled_out = json.loads(
+        await load_skill.on_invoke_tool(
+            ToolContext(
+                context=enabled_ctx,
+                tool_name="load_skill",
+                tool_call_id="c-flags-enabled",
+                tool_arguments=raw_args,
+            ),
+            raw_args,
+        )
+    )
+    assert enabled_out["success"] is True
+    enabled_content = "\n".join(entry["content"] for entry in enabled_out["results"])
+    for unlocked in (
+        "record_coverage",
+        "create_vulnerability_report",
+        "create_dependency_report",
+        "web_search",
+    ):
+        assert unlocked in enabled_content
+
+
+def test_no_stale_agent_finish_parameters() -> None:
+    stale_re = re.compile(r"\b(result_summary|open_items)\b")
+    prompt_text = (PROMPTS_DIR / "system_prompt.jinja").read_text(encoding="utf-8")
+    assert not stale_re.search(prompt_text)
+
+    for md_path in sorted(SKILLS_ROOT.rglob("*.md")):
+        if "references" in md_path.parts or "scripts" in md_path.parts:
+            continue
+        text = md_path.read_text(encoding="utf-8")
+        assert not stale_re.search(text), f"Stale agent_finish field found in {md_path}"
+
+
+def test_prompt_listed_tools_match_real_registered_tools() -> None:
+    for role in ("CORE", "BREACH", "MEND", "GATE"):
+        role_typed: RoleType = role  # type: ignore[assignment]
+        agent = build_synapse_agent(
+            name=f"{role}-parity",
+            role=role_typed,
+            run_as=None,
+        )
+        for ghost in (
+            "list_proxy_requests",
+            "view_proxy_request",
+            "repeat_proxy_request",
+            "proxy_scope",
+        ):
+            assert ghost not in agent.instructions
+
+        real_tools = (
+            {t.name for t in agent.tools}
+            | {"exec_command", "write_stdin"}
+            | ({"apply_patch", "view_image"} if role != "GATE" else set())
+        )
+        section = re.search(r"\nTOOLS:\n(.*?)\n</execution_guidelines>", agent.instructions, re.S)
+        if role in ("CORE", "BREACH"):
+            assert section is not None
+            listed = set(re.findall(r"`([a-z][a-z0-9_]+)`", section.group(1)))
+            assert listed, f"No tools parsed from TOOLS section for {role}"
+            assert listed <= real_tools, f"{role} lists unregistered tools: {listed - real_tools}"
+            if role == "BREACH":
+                expected_proxy = {
+                    "list_requests",
+                    "view_request",
+                    "repeat_request",
+                    "list_sitemap",
+                    "view_sitemap_entry",
+                    "scope_rules",
+                }
+                assert expected_proxy <= listed
+
+
+def test_all_jinja_skills_render_cleanly_across_capability_flag_modes() -> None:
+    jinja_ctrl_re = re.compile(r"\{%-?\s*(?:if|for|elif|else|endif|endfor|set)\b")
+    minimal_flags: dict[str, bool] = dict.fromkeys(DEFAULT_SKILL_TOOL_FLAGS, False)
+    full_flags: dict[str, bool] = dict.fromkeys(DEFAULT_SKILL_TOOL_FLAGS, True)
+    preferred_roles: tuple[RoleType, ...] = ("BREACH", "CORE", "MEND", "GATE")
+
+    checked = 0
+    for canonical, meta in sorted(discover_skills().items()):
+        raw_text = meta.path.read_text(encoding="utf-8")
+        if not jinja_ctrl_re.search(raw_text):
+            continue
+        role = next(
+            r for r in preferred_roles if meta.category in ALLOWED_SKILL_CATEGORIES_BY_ROLE[r]
+        )
+        _, body_minimal = load_skill_content(
+            canonical,
+            role,
+            supports_images=False,
+            coverage_tools=False,
+            tool_flags=minimal_flags,
+        )
+        _, body_full = load_skill_content(
+            canonical,
+            role,
+            supports_images=True,
+            coverage_tools=True,
+            tool_flags=full_flags,
+        )
+        assert "{%" not in body_minimal and "%}" not in body_minimal, (
+            f"Unrendered Jinja in {canonical}"
+        )
+        assert "{%" not in body_full and "%}" not in body_full, (
+            f"Unrendered Jinja in {canonical}"
+        )
+        checked += 1
+
+    assert checked >= 8
+
+
+def test_namespace_and_sandbox_path_hygiene() -> None:
+    repo_root = SKILLS_ROOT.parents[1]
+    banned = ("STRIX_", "usestrix", "strix-python", "185.199.", "/usr/share/seclists")
+    suffixes = {".py", ".md", ".jinja", ".sh"}
+    scanned = 0
+    for folder in (repo_root / "synapse", repo_root / "containers"):
+        for path in sorted(folder.rglob("*")):
+            if not path.is_file() or "__pycache__" in path.parts or path.suffix not in suffixes:
+                continue
+            text = path.read_text(encoding="utf-8", errors="replace")
+            scanned += 1
+            for needle in banned:
+                assert needle not in text, f"Forbidden token {needle!r} found in {path}"
+    assert scanned >= 100

@@ -1,0 +1,232 @@
+[project]
+name = "synapse-agent"
+version = "0.1.0"
+description = "Autonomous security discovery, validation, and verified remediation platform"
+license = "Apache-2.0"
+requires-python = ">=3.12"
+authors = [
+  { name = "SYNAPSE" },
+]
+keywords = [
+  "cybersecurity",
+  "security",
+  "vulnerability",
+  "scanner",
+  "pentest",
+  "agent",
+  "ai",
+  "remediation",
+  "cli",
+]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Information Technology",
+  "Intended Audience :: Developers",
+  "Topic :: Security",
+  "License :: OSI Approved :: Apache Software License",
+  "Environment :: Console",
+  "Programming Language :: Python",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+]
+dependencies = [
+  "openai-agents[litellm]>=0.19.0,<0.20",
+  "openai>=2.45.0,<3",
+  "litellm>=1.101.0",
+  "httpx>=0.28.0",
+  "google-auth>=2.0.0",
+  "boto3>=1.28.0",
+  "pydantic>=2.11.3",
+  "pydantic-settings>=2.13.0",
+  "pyyaml>=6.0",
+  "jinja2>=3.1.5",
+  "docker>=7.1.0",
+  "caido-sdk-client>=0.2.0",
+  "requests>=2.32.0",
+  "yarl>=1.18.0",
+  "cvss>=3.2",
+  "cryptography>=48.0.1,<49",
+  "fastapi>=0.115.0",
+  "uvicorn>=0.34.0",
+  "rich>=13.9.0",
+  "textual>=1.0.0",
+  "prompt-toolkit>=3.0.50",
+]
+
+[project.scripts]
+synapse = "synapse.cli.main:main"
+
+[dependency-groups]
+dev = [
+  "mypy>=1.16.0",
+  "ruff>=0.11.13",
+  "bandit>=1.8.3",
+  "pytest>=8.3",
+  "pytest-asyncio>=0.24",
+  "types-requests>=2.32",
+  "types-PyYAML>=6.0",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+
+[tool.uv]
+exclude-newer = "5 days"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["synapse"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+strict_optional = true
+warn_redundant_casts = true
+warn_unused_ignores = true
+warn_return_any = true
+warn_unreachable = true
+disallow_untyped_defs = true
+disallow_any_generics = true
+disallow_subclassing_any = true
+disallow_untyped_calls = true
+disallow_incomplete_defs = true
+check_untyped_defs = true
+disallow_untyped_decorators = true
+no_implicit_optional = true
+warn_unused_configs = true
+show_error_codes = true
+show_column_numbers = true
+pretty = true
+
+[[tool.mypy.overrides]]
+module = [
+  "litellm.*",
+  "rich.*",
+  "textual.*",
+  "jinja2.*",
+  "cvss.*",
+  "docker.*",
+  "caido_sdk_client.*",
+  "pydantic_settings.*",
+  "yaml.*",
+  "boto3.*",
+  "google.*",
+]
+ignore_missing_imports = true
+disable_error_code = ["import-untyped"]
+
+[[tool.mypy.overrides]]
+module = ["tests.*"]
+disallow_untyped_decorators = false
+disallow_untyped_defs = false
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+extend-exclude = [
+  ".git",
+  ".mypy_cache",
+  ".ruff_cache",
+  ".venv",
+  "__pycache__",
+  "build",
+  "dist",
+]
+
+[tool.ruff.lint]
+select = [
+  "E",
+  "W",
+  "F",
+  "I",
+  "N",
+  "UP",
+  "YTT",
+  "S",
+  "BLE",
+  "FBT",
+  "B",
+  "A",
+  "COM",
+  "C4",
+  "DTZ",
+  "T10",
+  "EM",
+  "FA",
+  "ISC",
+  "ICN",
+  "G",
+  "INP",
+  "PIE",
+  "T20",
+  "PYI",
+  "Q",
+  "RSE",
+  "RET",
+  "SLF",
+  "SIM",
+  "TID",
+  "TC",
+  "ARG",
+  "PTH",
+  "ERA",
+  "PGH",
+  "PL",
+  "TRY",
+  "FLY",
+  "PERF",
+  "RUF",
+]
+ignore = [
+  "S101",
+  "S104",
+  "S301",
+  "COM812",
+  "ISC001",
+  "PLR0913",
+  "TRY003",
+  "EM101",
+  "EM102",
+  "FBT001",
+  "FBT002",
+  "G004",
+  "PLR2004",
+  "SLF001",
+]
+
+[tool.ruff.lint.per-file-ignores]
+"synapse/runtime/backends.py" = ["PLC0415"]
+"synapse/runtime/docker_client.py" = ["TC002", "TC003"]
+"synapse/runtime/caido_bootstrap.py" = ["PLC0415"]
+"synapse/runtime/intake.py" = ["PLR0911", "PLR0912", "BLE001", "PLC0415"]
+"synapse/tools/**/*.py" = ["ARG001"]
+"synapse/tools/proxy/tools.py" = ["TC001", "TC002", "PLR0911"]
+"synapse/tools/proxy/caido_api.py" = ["PLC0415"]
+"tests/**/*.py" = ["S105", "S106", "S108", "S603", "S607", "ARG001", "ARG002", "N802", "PLC0415", "PLR0915"]
+
+[tool.ruff.lint.isort]
+force-single-line = false
+lines-after-imports = 2
+known-first-party = ["synapse"]
+known-third-party = ["pydantic"]
+
+[tool.ruff.lint.pylint]
+max-args = 8
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+skip-magic-trailing-comma = false
+line-ending = "auto"
+
+[tool.bandit]
+exclude_dirs = ["docs", "build", "dist", "tests"]
+skips = ["B101", "B601", "B404", "B603", "B607"]
+severity = "medium"

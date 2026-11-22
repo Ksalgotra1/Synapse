@@ -1,0 +1,212 @@
+"""Role-scoped batch & Level-3 resource ``load_skill`` agent tool."""
+
+from __future__ import annotations
+
+import json
+from typing import TYPE_CHECKING, Any, cast
+
+from agents import RunContextWrapper, function_tool
+
+from synapse.skills import (
+    DEFAULT_SKILL_TOOL_FLAGS,
+    RoleType,
+    discover_skills,
+    load_skill_content,
+    load_skill_resource,
+    validate_requested_skills,
+)
+from synapse.tools.nullish import clean_optional
+
+
+if TYPE_CHECKING:
+    from agents.tool_context import ToolContext
+
+
+def _extract_role(inner: dict[str, Any]) -> RoleType:
+    raw_role = str(inner.get("role") or "BREACH").upper()
+    return cast(
+        "RoleType",
+        raw_role if raw_role in ("CORE", "BREACH", "MEND", "GATE") else "BREACH",
+    )
+
+
+def _seed_loaded_set(inner: dict[str, Any]) -> set[str]:
+    loaded = inner.get("loaded_skills")
+    if not isinstance(loaded, set):
+        loaded = set(loaded) if isinstance(loaded, list | tuple) else set()
+        inner["loaded_skills"] = loaded
+    preloaded = inner.get("preloaded_skills")
+    if isinstance(preloaded, list | tuple | set):
+        for name in preloaded:
+            if isinstance(name, str) and name:
+                loaded.add(name)
+    return loaded
+
+
+def _load_resource_payload(
+    canonical: str,
+    resource: str,
+    role: RoleType,
+    loaded: set[str],
+) -> dict[str, Any]:
+    try:
+        resolved_skill, clean_rel, content = load_skill_resource(canonical, resource, role)
+    except ValueError as exc:
+        return {"success": False, "error": str(exc)}
+
+    res_key = f"{resolved_skill}::{clean_rel}"
+    if res_key in loaded:
+        return {
+            "success": True,
+            "skill": resolved_skill,
+            "resource": clean_rel,
+            "role": role,
+            "status": "already_loaded",
+            "message": (
+                "Resource already loaded in this session context; "
+                "refer to the earlier tool output."
+            ),
+        }
+
+    loaded.add(res_key)
+    return {
+        "success": True,
+        "skill": resolved_skill,
+        "resource": clean_rel,
+        "role": role,
+        "status": "loaded",
+        "content": content,
+    }
+
+
+@function_tool(strict_mode=False)
+def load_skill(
+    ctx: RunContextWrapper[Any],
+    skills: list[str],
+    resource: str | None = None,
+) -> str:
+    """Load 1-5 specialized skills or a Level-3 skill resource permitted for the active role."""
+    inner: dict[str, Any] = ctx.context if isinstance(ctx.context, dict) else {}
+    role = _extract_role(inner)
+    supports_images = bool(inner.get("supports_images", True))
+    coverage_tools = bool(inner.get("coverage_tools", True))
+    skill_tool_flags = {
+        key: bool(inner.get(key, default)) for key, default in DEFAULT_SKILL_TOOL_FLAGS.items()
+    }
+    clean_resource = clean_optional(resource)
+
+    cleaned_inputs = [s.strip() for s in skills if isinstance(s, str) and s.strip()]
+    if not cleaned_inputs:
+        return json.dumps(
+            {"success": False, "error": "Specify 1 to 5 skill names to load."},
+            ensure_ascii=False,
+        )
+
+    try:
+        validated = validate_requested_skills(cleaned_inputs, role, max_skills=5)
+    except ValueError as exc:
+        return json.dumps({"success": False, "error": str(exc)}, ensure_ascii=False)
+
+    loaded = _seed_loaded_set(inner)
+
+    if clean_resource is not None:
+        if len(validated) != 1:
+            return json.dumps(
+                {
+                    "success": False,
+                    "error": "Specify exactly one skill when loading a Level-3 resource.",
+                },
+                ensure_ascii=False,
+            )
+        return json.dumps(
+            _load_resource_payload(validated[0], clean_resource, role, loaded),
+            ensure_ascii=False,
+        )
+
+    catalog = discover_skills()
+    results: list[dict[str, Any]] = []
+    for canonical in validated:
+        if canonical in loaded:
+            results.append(
+                {
+                    "skill": canonical,
+                    "status": "already_loaded",
+                    "message": "Already loaded in context; reuse existing guidance above.",
+                }
+            )
+            continue
+
+        _, body = load_skill_content(
+            canonical,
+            role,
+            supports_images=supports_images,
+            coverage_tools=coverage_tools,
+            tool_flags=skill_tool_flags,
+        )
+        loaded.add(canonical)
+        entry: dict[str, Any] = {
+            "skill": canonical,
+            "status": "loaded",
+            "content": body,
+        }
+        meta = catalog.get(canonical)
+        if meta is not None and meta.resources:
+            entry["resources"] = list(meta.resources)
+        results.append(entry)
+
+    payload: dict[str, Any] = {"success": True, "role": role, "results": results}
+    if len(results) == 1:
+        single = results[0]
+        payload["skill"] = single["skill"]
+        payload["status"] = single["status"]
+        if "content" in single:
+            payload["content"] = single["content"]
+        if "message" in single:
+            payload["message"] = single["message"]
+        if "resources" in single:
+            payload["resources"] = single["resources"]
+    return json.dumps(payload, ensure_ascii=False)
+
+
+_ORIG_LOAD_SKILL_INVOKE = load_skill.on_invoke_tool
+
+
+def _coerce_load_skill_args(raw_input: str) -> str:
+    try:
+        payload = json.loads(raw_input)
+    except ValueError:
+        return raw_input
+    if not isinstance(payload, dict):
+        return raw_input
+
+    raw_skills = payload.get("skills")
+    if raw_skills is None and "skill_name" in payload:
+        raw_skills = payload.pop("skill_name")
+    else:
+        payload.pop("skill_name", None)
+
+    if raw_skills is None:
+        payload["skills"] = []
+    elif isinstance(raw_skills, str):
+        payload["skills"] = [s.strip() for s in raw_skills.split(",") if s.strip()]
+    elif isinstance(raw_skills, list):
+        expanded: list[str] = []
+        for item in raw_skills:
+            if isinstance(item, str):
+                expanded.extend(s.strip() for s in item.split(",") if s.strip())
+        payload["skills"] = expanded
+
+    if "resource" in payload:
+        payload["resource"] = clean_optional(
+            str(payload["resource"]) if payload["resource"] is not None else None
+        )
+    return json.dumps(payload, ensure_ascii=False)
+
+
+async def _coerced_load_skill_invoke(ctx: ToolContext[Any], raw_input: str) -> Any:
+    return await _ORIG_LOAD_SKILL_INVOKE(ctx, _coerce_load_skill_args(raw_input))
+
+
+load_skill.on_invoke_tool = _coerced_load_skill_invoke
+
+__all__ = ["load_skill"]
