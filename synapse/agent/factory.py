@@ -1,0 +1,384 @@
+"""Single ``SandboxAgent`` engine factory for CORE, BREACH, MEND, and GATE."""
+
+from __future__ import annotations
+
+import json
+import logging
+import weakref
+from typing import TYPE_CHECKING, Any, cast
+
+from agents import FunctionTool, StopAtTools, function_tool
+from agents.sandbox import SandboxAgent
+from agents.sandbox.capabilities import Filesystem, Shell
+
+from synapse.agent.prompt import (
+    ToolCapabilityFlags,
+    render_system_prompt,
+    resolve_preloaded_skill_names,
+    resolve_tool_flags,
+)
+from synapse.config.loader import load_settings
+from synapse.config.models import DEFAULT_MODEL, is_responses_api_model
+from synapse.config.tool_call_arguments import (
+    describe_malformed_arguments,
+    repair_json_arguments,
+)
+from synapse.skills import RoleType, validate_requested_skills
+from synapse.tools.load_skill import load_skill
+from synapse.tools.output_store import bound_and_store
+from synapse.tools.proxy import PROXY_TOOLS
+
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from agents.sandbox.capabilities import Capability
+    from agents.sandbox.capabilities.filesystem import FilesystemToolSet
+    from agents.sandbox.capabilities.shell import ShellToolSet
+    from agents.tool import Tool
+    from agents.tool_context import ToolContext
+
+    from synapse.config.settings import ContextSettings, Settings
+
+
+logger = logging.getLogger(__name__)
+
+_ESCAPE_MAP: tuple[tuple[str, str], ...] = (
+    ("\\u0003", "\x03"),
+    ("\\x03", "\x03"),
+    ("\\r", "\r"),
+    ("\\n", "\n"),
+    ("\\t", "\t"),
+)
+
+
+@function_tool
+def think(thought: str) -> str:
+    """Record explicit structured reasoning or hypothesis evaluation cleanly."""
+    return json.dumps({"recorded": True, "characters": len(thought or "")})
+
+
+@function_tool
+def agent_finish(summary: str, findings_count: int = 0) -> str:
+    """Complete a BREACH, MEND, or GATE agent assignment and hand back the summary."""
+    return json.dumps(
+        {
+            "finished": True,
+            "summary": summary,
+            "findings_count": findings_count,
+        },
+        ensure_ascii=False,
+    )
+
+
+@function_tool
+def finish_scan(executive_summary: str) -> str:
+    """Conclude the root CORE orchestration mission after all children finish."""
+    return json.dumps(
+        {
+            "scan_finished": True,
+            "executive_summary": executive_summary,
+        },
+        ensure_ascii=False,
+    )
+
+
+def _decode_stdin_escapes(chars: str) -> str:
+    decoded = chars
+    for escaped, literal in _ESCAPE_MAP:
+        if escaped in decoded:
+            decoded = decoded.replace(escaped, literal)
+    return decoded
+
+
+def _configure_shell_tools(
+    toolset: ShellToolSet,
+    *,
+    context_settings: ContextSettings,
+) -> None:
+    max_lines = context_settings.tool_output_max_lines
+    max_bytes = context_settings.tool_output_max_bytes
+    max_tokens = context_settings.tool_output_max_tokens
+
+    orig_exec = toolset.exec_command.on_invoke_tool
+
+    async def wrapped_exec(ctx: ToolContext[Any], raw_input: str) -> str:
+        repaired, warning = repair_json_arguments(raw_input)
+        try:
+            payload = json.loads(repaired)
+        except ValueError as exc:
+            return describe_malformed_arguments("exec_command", raw_input, exc)
+        if not isinstance(payload, dict):
+            return "Invalid arguments for `exec_command`: expected a JSON object."
+
+        if warning:
+            logger.debug("Repaired exec_command arguments (%s)", warning)
+        payload.setdefault("shell", "bash")
+        raw_max = payload.get("max_output_tokens")
+        payload["max_output_tokens"] = (
+            min(int(raw_max), max_tokens)
+            if isinstance(raw_max, int) and raw_max > 0
+            else max_tokens
+        )
+        result = await orig_exec(ctx, json.dumps(payload, ensure_ascii=False))
+        result_str = str(result)
+        if not payload.get("tty") and "Command timed out" in result_str:
+            result_str += (
+                "\n[SYNAPSE hint] If starting a background daemon or interactive prompt, "
+                "re-run with `tty=true` and interact via `write_stdin`."
+            )
+        return await bound_and_store(result_str, max_lines=max_lines, max_bytes=max_bytes)
+
+    toolset.exec_command.on_invoke_tool = wrapped_exec
+
+    if toolset.write_stdin is not None:
+        orig_stdin = toolset.write_stdin.on_invoke_tool
+
+        async def wrapped_stdin(ctx: ToolContext[Any], raw_input: str) -> str:
+            repaired, _ = repair_json_arguments(raw_input)
+            try:
+                payload = json.loads(repaired)
+            except ValueError as exc:
+                return describe_malformed_arguments("write_stdin", raw_input, exc)
+            if not isinstance(payload, dict):
+                return "Invalid arguments for `write_stdin`: expected a JSON object."
+
+            chars = payload.get("chars")
+            if isinstance(chars, str) and chars:
+                payload["chars"] = _decode_stdin_escapes(chars)
+            raw_max = payload.get("max_output_tokens")
+            payload["max_output_tokens"] = (
+                min(int(raw_max), max_tokens)
+                if isinstance(raw_max, int) and raw_max > 0
+                else max_tokens
+            )
+            result = await orig_stdin(ctx, json.dumps(payload, ensure_ascii=False))
+            return await bound_and_store(
+                str(result),
+                max_lines=max_lines,
+                max_bytes=max_bytes,
+            )
+
+        toolset.write_stdin.on_invoke_tool = wrapped_stdin
+
+
+def _configure_filesystem_tools(
+    toolset: FilesystemToolSet,
+    *,
+    context_settings: ContextSettings,
+    use_responses_api: bool,
+) -> None:
+    max_lines = context_settings.tool_output_max_lines
+    max_bytes = context_settings.tool_output_max_bytes
+    orig_patch = toolset.apply_patch
+    orig_patch_invoke = orig_patch.on_invoke_tool
+
+    async def bounded_patch_invoke(ctx: ToolContext[Any], raw_input: str) -> str:
+        try:
+            result = await orig_patch_invoke(ctx, raw_input)
+        except ValueError as exc:
+            return f"apply_patch error: {exc}"
+        return await bound_and_store(str(result), max_lines=max_lines, max_bytes=max_bytes)
+
+    if use_responses_api:
+        orig_patch.on_invoke_tool = bounded_patch_invoke
+        return
+
+    patch_schema: dict[str, Any] = {
+        "type": "object",
+        "properties": {
+            "patch": {
+                "type": "string",
+                "description": (
+                    "Patch text framed with '*** Begin Patch' and '*** End Patch' using "
+                    "'*** Add File:', '*** Update File:', or '*** Delete File:', or a JSON "
+                    "operation object."
+                ),
+            }
+        },
+        "required": ["patch"],
+        "additionalProperties": False,
+    }
+
+    async def function_patch_invoke(ctx: ToolContext[Any], raw_input: str) -> str:
+        repaired, _ = repair_json_arguments(raw_input)
+        try:
+            payload = json.loads(repaired)
+        except ValueError:
+            patch_str = raw_input
+        else:
+            if isinstance(payload, dict) and isinstance(payload.get("patch"), str):
+                patch_str = payload["patch"]
+            elif isinstance(payload, dict) and "type" in payload and "path" in payload:
+                patch_str = json.dumps(payload, ensure_ascii=False)
+            else:
+                patch_str = repaired
+        return await bounded_patch_invoke(ctx, patch_str)
+
+    toolset.apply_patch = cast(
+        "Any",
+        FunctionTool(
+            name="apply_patch",
+            description=orig_patch.description,
+            params_json_schema=patch_schema,
+            on_invoke_tool=function_patch_invoke,
+            strict_json_schema=False,
+            needs_approval=False,
+        ),
+    )
+
+
+_COERCED_TOOL_IDS: set[int] = set()
+
+
+_AGENT_RUNTIME_META: dict[
+    int, tuple[weakref.ref[SandboxAgent[Any]], tuple[str, ...], ToolCapabilityFlags]
+] = {}
+
+
+def _remember_agent_meta(
+    agent: SandboxAgent[Any],
+    names: tuple[str, ...],
+    tool_flags: ToolCapabilityFlags,
+) -> None:
+    aid = id(agent)
+
+    def _cleanup(_ref: weakref.ref[SandboxAgent[Any]]) -> None:
+        _AGENT_RUNTIME_META.pop(aid, None)
+
+    _AGENT_RUNTIME_META[aid] = (weakref.ref(agent, _cleanup), names, tool_flags)
+
+
+def get_agent_preloaded_skills(agent: SandboxAgent[Any]) -> tuple[str, ...]:
+    """Return canonical skill names preloaded into *agent*'s initial system prompt."""
+    entry = _AGENT_RUNTIME_META.get(id(agent))
+    if entry is None or entry[0]() is not agent:
+        return ()
+    return entry[1]
+
+
+def get_agent_tool_flags(agent: SandboxAgent[Any]) -> ToolCapabilityFlags | None:
+    """Return resolved ``ToolCapabilityFlags`` recorded when *agent* was built."""
+    entry = _AGENT_RUNTIME_META.get(id(agent))
+    if entry is None or entry[0]() is not agent:
+        return None
+    return entry[2]
+
+
+def _with_coerced_arguments(tool: Tool) -> Tool:
+    if not isinstance(tool, FunctionTool):
+        return tool
+    if id(tool) in _COERCED_TOOL_IDS:
+        return tool
+
+    orig_invoke = tool.on_invoke_tool
+    tool_name = tool.name
+
+    async def coerced_invoke(ctx: ToolContext[Any], raw_input: str) -> Any:
+        repaired, _ = repair_json_arguments(raw_input)
+        try:
+            json.loads(repaired)
+        except ValueError as exc:
+            return describe_malformed_arguments(tool_name, raw_input, exc)
+        return await orig_invoke(ctx, repaired)
+
+    tool.on_invoke_tool = coerced_invoke
+    _COERCED_TOOL_IDS.add(id(tool))
+    return tool
+
+
+def build_synapse_agent(
+    *,
+    name: str,
+    role: RoleType = "BREACH",
+    skills: Sequence[str] | None = None,
+    scan_mode: str = "standard",
+    is_whitebox: bool = True,
+    is_diff_scoped: bool = False,
+    model_name: str | None = None,
+    extra_tools: Sequence[Tool] | None = None,
+    extra_context: str | None = None,
+    settings: Settings | None = None,
+    run_as: str | None = "pentester",
+) -> SandboxAgent[Any]:
+    """Construct a configured ``SandboxAgent`` for *role* on the unified engine."""
+    cfg = settings or load_settings()
+    validated_skills = validate_requested_skills(skills, role, max_skills=5)
+    target_model = (model_name or cfg.llm.model_for_role(role) or DEFAULT_MODEL).strip()
+    use_responses = is_responses_api_model(target_model, cfg)
+
+    shell_cap = Shell(
+        configure_tools=lambda toolset: _configure_shell_tools(
+            toolset,
+            context_settings=cfg.context,
+        )
+    )
+    capabilities: list[Capability] = [shell_cap]
+    if role != "GATE":
+        capabilities.append(
+            Filesystem(
+                configure_tools=lambda toolset: _configure_filesystem_tools(
+                    toolset,
+                    context_settings=cfg.context,
+                    use_responses_api=use_responses,
+                )
+            )
+        )
+
+    finish_tool: FunctionTool = finish_scan if role == "CORE" else agent_finish
+    raw_tools: list[Tool] = [think, finish_tool, load_skill, *PROXY_TOOLS]
+    if extra_tools:
+        existing_names = {t.name for t in raw_tools}
+        for extra in extra_tools:
+            if extra.name not in existing_names:
+                raw_tools.append(extra)
+                existing_names.add(extra.name)
+
+    registered_tool_names: frozenset[str] = frozenset(
+        {t.name for t in raw_tools}
+        | {"exec_command", "write_stdin"}
+        | ({"apply_patch", "view_image"} if role != "GATE" else set())
+    )
+    tool_flags = resolve_tool_flags(registered_tool_names, role=role)
+    system_prompt = render_system_prompt(
+        agent_name=name,
+        role=role,
+        skills=validated_skills,
+        scan_mode=scan_mode,
+        is_whitebox=is_whitebox,
+        is_diff_scoped=is_diff_scoped,
+        parallel_tool_calls=cfg.llm.parallel_tool_calls,
+        available_tools=registered_tool_names,
+        extra_context=extra_context,
+    )
+
+    tools = [_with_coerced_arguments(t) for t in raw_tools]
+
+    agent = SandboxAgent(
+        name=name,
+        model=target_model,
+        instructions=system_prompt,
+        tools=tools,
+        capabilities=capabilities,
+        tool_use_behavior=StopAtTools(stop_at_tool_names=[finish_tool.name]),
+        run_as=run_as,
+    )
+    preloaded_names = resolve_preloaded_skill_names(
+        role,
+        requested_skills=validated_skills,
+        scan_mode=scan_mode,
+        is_whitebox=is_whitebox,
+        is_diff_scoped=is_diff_scoped,
+    )
+    _remember_agent_meta(agent, preloaded_names, tool_flags)
+    return agent
+
+
+__all__ = [
+    "agent_finish",
+    "build_synapse_agent",
+    "finish_scan",
+    "get_agent_preloaded_skills",
+    "get_agent_tool_flags",
+    "think",
+]

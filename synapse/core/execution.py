@@ -1,0 +1,545 @@
+"""Streaming agent execution loop with real-time event emission and error recovery."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import io
+import json
+import logging
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Literal
+
+from agents import RunConfig, Runner, SQLiteSession
+from agents.items import MessageOutputItem, ToolCallItem, ToolCallOutputItem
+from agents.sandbox import SandboxRunConfig
+from agents.stream_events import RawResponsesStreamEvent, RunItemStreamEvent
+
+from synapse.agent.factory import get_agent_preloaded_skills, get_agent_tool_flags
+from synapse.config.loader import load_settings
+from synapse.config.models import DEFAULT_MODEL, SynapseProvider
+from synapse.core.inputs import make_model_settings
+from synapse.core.sessions import scrub_context_images
+from synapse.llm.compaction import is_context_overflow, maybe_compact_session
+from synapse.llm.reasoning_stream import (
+    KeyPoolManager,
+    extract_retry_after,
+    extract_stream_deltas,
+    failure_text,
+    is_content_policy_error,
+    is_transient_model_error,
+    rewrite_history_neutral_framing,
+)
+from synapse.tools.output_store import (
+    WORKSPACE_SPILL_DIR,
+    configure_spill_writer,
+    reset_spill_writer,
+)
+
+
+if TYPE_CHECKING:
+    from agents.sandbox import SandboxAgent
+    from agents.sandbox.session import BaseSandboxSession
+
+    from synapse.config.settings import Settings
+    from synapse.llm.request_log import RequestLogger, TokenCostLedger
+    from synapse.server.events import MissionEventBus
+    from synapse.skills import RoleType
+
+
+logger = logging.getLogger(__name__)
+
+_MAX_TRANSIENT_ATTEMPTS = 4
+
+
+@dataclass
+class AgentRunContext:
+    """Shared runtime context passed through ``RunContextWrapper`` & event emitters."""
+
+    run_id: str
+    run_dir: Path
+    agent_id: str
+    agent_name: str
+    role: RoleType = "BREACH"
+    caido_client: Any = None
+    event_bus: MissionEventBus | None = None
+    ledger: TokenCostLedger | None = None
+    request_logger: RequestLogger | None = None
+    settings: Settings | None = None
+    model_name: str | None = None
+    loaded_skills: set[str] = field(default_factory=set)
+    tool_flags: dict[str, bool] = field(default_factory=dict)
+    extra: dict[str, Any] = field(default_factory=dict)
+
+    def to_tool_context(self) -> dict[str, Any]:
+        """Return mapping exposed to ``@function_tool`` functions via ``ctx.context``."""
+        return {
+            "run_id": self.run_id,
+            "run_dir": str(self.run_dir),
+            "agent_id": self.agent_id,
+            "agent_name": self.agent_name,
+            "role": self.role,
+            "caido_client": self.caido_client,
+            "event_bus": self.event_bus,
+            "loaded_skills": self.loaded_skills,
+            **self.tool_flags,
+            **self.extra,
+        }
+
+
+@dataclass(frozen=True)
+class AgentLoopResult:
+    """Outcome summary and accumulated usage metrics returned by ``run_agent_loop``."""
+
+    agent_id: str
+    agent_name: str
+    role: RoleType
+    status: Literal["completed", "failed", "stopped"]
+    final_output: Any = None
+    error: str | None = None
+    requests: int = 0
+    input_tokens: int = 0
+    cached_input_tokens: int = 0
+    output_tokens: int = 0
+    reasoning_tokens: int = 0
+    cost_usd: float = 0.0
+
+
+def _emit_event(
+    ctx: AgentRunContext,
+    event_type: Literal[
+        "reasoning_delta",
+        "assistant_delta",
+        "assistant_message",
+        "agent_lifecycle",
+        "tool_call",
+        "tool_result",
+    ],
+    data: dict[str, Any],
+) -> None:
+    if ctx.event_bus is None:
+        return
+    ctx.event_bus.emit(
+        event_type,
+        agent_id=ctx.agent_id,
+        agent_name=ctx.agent_name,
+        role=ctx.role,
+        data=data,
+    )
+
+
+def _extract_call_details(item: ToolCallItem) -> tuple[str, str, Any]:
+    raw = item.raw_item
+    name = item.tool_name or "tool"
+    call_id = str(item.call_id or "")
+    raw_args: Any = None
+    if isinstance(raw, dict):
+        raw_args = raw.get("arguments") or raw.get("input") or raw.get("action")
+    else:
+        raw_args = (
+            getattr(raw, "arguments", None)
+            or getattr(raw, "input", None)
+            or getattr(raw, "action", None)
+        )
+    parsed_args: Any = raw_args
+    if isinstance(raw_args, str):
+        try:
+            parsed_args = json.loads(raw_args)
+        except ValueError:
+            parsed_args = raw_args
+    return name, call_id, parsed_args
+
+
+def _extract_message_text(item: MessageOutputItem) -> str:
+    raw = item.raw_item
+    content = getattr(raw, "content", None)
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for part in content:
+            text = getattr(part, "text", None) or (
+                part.get("text") if isinstance(part, dict) else None
+            )
+            if isinstance(text, str):
+                parts.append(text)
+        return "".join(parts)
+    return ""
+
+
+def _make_spill_writer(sandbox_session: BaseSandboxSession | None) -> Any:
+    if sandbox_session is None:
+        return None
+
+    async def _write_spill(spill_id: str, content: str) -> str | None:
+        dest = Path(WORKSPACE_SPILL_DIR) / f"{spill_id}.txt"
+        try:
+            await sandbox_session.exec("mkdir", "-p", WORKSPACE_SPILL_DIR, timeout=15)
+            await sandbox_session.write(
+                dest,
+                io.BytesIO(content.encode("utf-8", errors="replace")),
+            )
+        except Exception:
+            logger.debug("Container spill write failed for %s", dest, exc_info=True)
+            return None
+        return str(dest)
+
+    return _write_spill
+
+
+def _record_completed_usage(
+    ctx: AgentRunContext,
+    raw_event: RawResponsesStreamEvent,
+    *,
+    model_name: str,
+    started_at: float,
+) -> None:
+    data = raw_event.data
+    if getattr(data, "type", None) != "response.completed":
+        return
+    resp = getattr(data, "response", None)
+    usage = getattr(resp, "usage", None) if resp is not None else None
+    if usage is None:
+        return
+
+    in_tokens = int(getattr(usage, "input_tokens", 0) or 0)
+    out_tokens = int(getattr(usage, "output_tokens", 0) or 0)
+    in_details = getattr(usage, "input_tokens_details", None)
+    cached_tokens = int(getattr(in_details, "cached_tokens", 0) or 0) if in_details else 0
+    out_details = getattr(usage, "output_tokens_details", None)
+    reason_tokens = int(getattr(out_details, "reasoning_tokens", 0) or 0) if out_details else 0
+
+    cost = 0.0
+    if ctx.ledger is not None:
+        cost = ctx.ledger.record(
+            model=model_name,
+            input_tokens=in_tokens,
+            cached_input_tokens=cached_tokens,
+            output_tokens=out_tokens,
+            reasoning_tokens=reason_tokens,
+        )
+    if ctx.request_logger is not None:
+        ctx.request_logger.log(
+            agent_id=ctx.agent_id,
+            role=ctx.role,
+            model=model_name,
+            latency_ms=(time.monotonic() - started_at) * 1000.0,
+            status="ok",
+            input_tokens=in_tokens,
+            cached_input_tokens=cached_tokens,
+            output_tokens=out_tokens,
+            reasoning_tokens=reason_tokens,
+            cost_usd=cost,
+        )
+
+
+async def _rewrite_session_neutral(sqlite_session: SQLiteSession) -> None:
+    items = await sqlite_session.get_items()
+    rewritten = rewrite_history_neutral_framing(items)
+    await sqlite_session.clear_session()
+    await sqlite_session.add_items(rewritten)
+
+
+def _snapshot_metrics(ctx: AgentRunContext) -> tuple[int, int, int, int, int, float]:
+    if ctx.ledger is None:
+        return 0, 0, 0, 0, 0, 0.0
+    snap = ctx.ledger.snapshot()
+    return (
+        snap.requests,
+        snap.input_tokens,
+        snap.cached_input_tokens,
+        snap.output_tokens,
+        snap.reasoning_tokens,
+        snap.total_cost_usd,
+    )
+
+
+def _dispatch_run_item_event(
+    stream_event: RunItemStreamEvent,
+    *,
+    run_ctx: AgentRunContext,
+    call_id_to_name: dict[str, str],
+) -> None:
+    item = stream_event.item
+    if stream_event.name == "tool_called" and isinstance(item, ToolCallItem):
+        t_name, cid, parsed_args = _extract_call_details(item)
+        if cid:
+            call_id_to_name[cid] = t_name
+        _emit_event(
+            run_ctx,
+            "tool_call",
+            {"tool_name": t_name, "call_id": cid, "arguments": parsed_args},
+        )
+        if t_name == "think" and isinstance(parsed_args, dict):
+            thought_txt = parsed_args.get("thought")
+            if isinstance(thought_txt, str) and thought_txt.strip():
+                _emit_event(
+                    run_ctx,
+                    "reasoning_delta",
+                    {"delta": f"{thought_txt}\n", "source": "think_tool"},
+                )
+        return
+
+    if stream_event.name == "tool_output" and isinstance(item, ToolCallOutputItem):
+        cid = str(item.call_id or "")
+        _emit_event(
+            run_ctx,
+            "tool_result",
+            {
+                "tool_name": call_id_to_name.get(cid, ""),
+                "call_id": cid,
+                "output": str(item.output),
+            },
+        )
+        return
+
+    if stream_event.name == "message_output_created" and isinstance(item, MessageOutputItem):
+        msg_text = _extract_message_text(item)
+        if msg_text:
+            _emit_event(run_ctx, "assistant_message", {"content": msg_text})
+
+
+async def _attempt_recovery(
+    exc: Exception,
+    *,
+    attempt: int,
+    cfg: Settings,
+    sqlite_session: SQLiteSession | None,
+    policy_retried: bool,
+    pool: KeyPoolManager,
+    last_leased_key: str | None,
+) -> tuple[bool, bool, str | None]:
+    """Return ``(should_retry, next_policy_retried, next_input)`` for an execution error."""
+    if attempt >= _MAX_TRANSIENT_ATTEMPTS:
+        return False, policy_retried, None
+
+    if (
+        is_context_overflow(exc)
+        and sqlite_session is not None
+        and await maybe_compact_session(sqlite_session, context_settings=cfg.context, force=True)
+    ):
+        return (
+            True,
+            policy_retried,
+            "Continue your assessment from the compacted session history.",
+        )
+
+    if is_content_policy_error(exc) and not policy_retried and sqlite_session is not None:
+        await _rewrite_session_neutral(sqlite_session)
+        return True, True, "Continue the authorized defensive security verification cleanly."
+
+    if is_transient_model_error(exc):
+        err_msg = failure_text(exc)
+        delay = extract_retry_after(exc, default=min(2.0**attempt, 15.0))
+        if "429" in err_msg or "rate" in err_msg.lower():
+            pool.mark_rate_limited(last_leased_key, retry_after=delay)
+        logger.warning(
+            "Transient LLM error on attempt %d/%d (%s); retrying in %.1fs",
+            attempt,
+            _MAX_TRANSIENT_ATTEMPTS,
+            err_msg,
+            delay,
+        )
+        await asyncio.sleep(min(delay, 30.0))
+        resume_msg = (
+            "Resume from where your previous turn stopped." if sqlite_session is not None else None
+        )
+        return True, policy_retried, resume_msg
+
+    return False, policy_retried, None
+
+
+async def _stream_single_attempt(
+    *,
+    agent: SandboxAgent[Any],
+    current_input: str,
+    run_ctx: AgentRunContext,
+    run_cfg: RunConfig,
+    sqlite_session: SQLiteSession | None,
+    max_turns: int,
+    model_name: str,
+    call_id_to_name: dict[str, str],
+    turn_started: float,
+) -> Any:
+    """Run one streamed Runner execution and forward reasoning/tool/usage events."""
+    stream_res = Runner.run_streamed(
+        agent,
+        input=current_input,
+        context=run_ctx.to_tool_context(),
+        max_turns=max_turns,
+        run_config=run_cfg,
+        session=sqlite_session,
+    )
+    async for stream_event in stream_res.stream_events():
+        if isinstance(stream_event, RawResponsesStreamEvent):
+            r_delta, t_delta = extract_stream_deltas(stream_event)
+            if r_delta:
+                _emit_event(
+                    run_ctx,
+                    "reasoning_delta",
+                    {"delta": r_delta, "source": "model"},
+                )
+            if t_delta:
+                _emit_event(run_ctx, "assistant_delta", {"delta": t_delta})
+            if getattr(stream_event.data, "type", None) == "response.completed":
+                _record_completed_usage(
+                    run_ctx,
+                    stream_event,
+                    model_name=model_name,
+                    started_at=turn_started,
+                )
+                turn_started = time.monotonic()
+        elif isinstance(stream_event, RunItemStreamEvent):
+            _dispatch_run_item_event(
+                stream_event,
+                run_ctx=run_ctx,
+                call_id_to_name=call_id_to_name,
+            )
+    return stream_res.final_output
+
+
+def _seed_run_context_from_agent(agent: SandboxAgent[Any], run_ctx: AgentRunContext) -> None:
+    run_ctx.loaded_skills.update(get_agent_preloaded_skills(agent))
+    resolved_flags = get_agent_tool_flags(agent)
+    if resolved_flags is not None:
+        for flag_key, flag_val in resolved_flags.to_skill_context().items():
+            run_ctx.tool_flags.setdefault(flag_key, flag_val)
+
+
+async def run_agent_loop(
+    *,
+    agent: SandboxAgent[Any],
+    run_ctx: AgentRunContext,
+    initial_input: str,
+    session_bundle: dict[str, Any] | None = None,
+    sqlite_session: SQLiteSession | None = None,
+    max_turns: int = 500,
+    provider: SynapseProvider | None = None,
+    key_pool: KeyPoolManager | None = None,
+) -> AgentLoopResult:
+    """Execute *agent* cleanly with live reasoning/tool events and retry recovery."""
+    cfg: Settings = run_ctx.settings or load_settings()
+    model_name = (
+        run_ctx.model_name
+        or (agent.model if isinstance(agent.model, str) else None)
+        or cfg.llm.model_for_role(run_ctx.role)
+        or DEFAULT_MODEL
+    )
+    pool = key_pool or KeyPoolManager(cfg.llm.resolved_api_keys(model_name))
+    last_leased_key: list[str | None] = [None]
+
+    def _lease(_model: str | None) -> str | None:
+        key = pool.lease_key()
+        last_leased_key[0] = key
+        return key
+
+    model_provider = provider or SynapseProvider(cfg, key_provider=_lease)
+    model_settings = make_model_settings(cfg, role=run_ctx.role, model_name=model_name)
+    sandbox_session: BaseSandboxSession | None = (
+        session_bundle.get("session") if session_bundle is not None else None
+    )
+
+    _seed_run_context_from_agent(agent, run_ctx)
+    spill_token = configure_spill_writer(_make_spill_writer(sandbox_session))
+    _emit_event(run_ctx, "agent_lifecycle", {"status": "running", "model": model_name})
+
+    call_id_to_name: dict[str, str] = {}
+    current_input = initial_input
+    policy_retried = False
+    final_output: Any = None
+    last_error: str | None = None
+    succeeded = False
+
+    try:
+        for attempt in range(1, _MAX_TRANSIENT_ATTEMPTS + 1):
+            turn_started = time.monotonic()
+            if sqlite_session is not None:
+                await scrub_context_images(
+                    sqlite_session,
+                    max_images=cfg.runtime.max_context_images,
+                )
+                await maybe_compact_session(sqlite_session, context_settings=cfg.context)
+
+            run_cfg = RunConfig(
+                model_provider=model_provider,
+                model_settings=model_settings,
+                tracing_disabled=True,
+                sandbox=(
+                    SandboxRunConfig(session=sandbox_session)
+                    if sandbox_session is not None
+                    else None
+                ),
+            )
+            try:
+                final_output = await _stream_single_attempt(
+                    agent=agent,
+                    current_input=current_input,
+                    run_ctx=run_ctx,
+                    run_cfg=run_cfg,
+                    sqlite_session=sqlite_session,
+                    max_turns=max_turns,
+                    model_name=model_name,
+                    call_id_to_name=call_id_to_name,
+                    turn_started=turn_started,
+                )
+                succeeded = True
+                break
+            except Exception as exc:
+                err_msg = failure_text(exc)
+                last_error = err_msg
+                if run_ctx.request_logger is not None:
+                    run_ctx.request_logger.log(
+                        agent_id=run_ctx.agent_id,
+                        role=run_ctx.role,
+                        model=model_name,
+                        latency_ms=(time.monotonic() - turn_started) * 1000.0,
+                        status="error",
+                        error=err_msg,
+                    )
+                retry, policy_retried, next_input = await _attempt_recovery(
+                    exc,
+                    attempt=attempt,
+                    cfg=cfg,
+                    sqlite_session=sqlite_session,
+                    policy_retried=policy_retried,
+                    pool=pool,
+                    last_leased_key=last_leased_key[0],
+                )
+                if retry:
+                    if next_input is not None:
+                        current_input = next_input
+                    continue
+                logger.exception("Agent %s failed: %s", run_ctx.agent_name, err_msg)
+                break
+    finally:
+        with contextlib.suppress(Exception):
+            reset_spill_writer(spill_token)
+
+    reqs, in_t, cached_t, out_t, reason_t, cost = _snapshot_metrics(run_ctx)
+    status: Literal["completed", "failed"] = "completed" if succeeded else "failed"
+    _emit_event(
+        run_ctx,
+        "agent_lifecycle",
+        {
+            "status": status,
+            "error": None if succeeded else last_error,
+            "cost_usd": cost,
+            "requests": reqs,
+        },
+    )
+    return AgentLoopResult(
+        agent_id=run_ctx.agent_id,
+        agent_name=run_ctx.agent_name,
+        role=run_ctx.role,
+        status=status,
+        final_output=final_output,
+        error=None if succeeded else last_error,
+        requests=reqs,
+        input_tokens=in_t,
+        cached_input_tokens=cached_t,
+        output_tokens=out_t,
+        reasoning_tokens=reason_t,
+        cost_usd=cost,
+    )

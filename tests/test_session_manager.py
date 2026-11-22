@@ -1,0 +1,158 @@
+"""Unit tests for session_manager bind mounts, extra-file PAX tar, Docker client & Caido handle."""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import tarfile
+from types import SimpleNamespace
+from typing import TYPE_CHECKING
+
+from synapse.runtime.caido_handle import CaidoBootstrapHandle
+from synapse.runtime.docker_client import SynapseDockerSandboxClient
+from synapse.runtime.session_manager import (
+    build_bind_mounts,
+    build_extra_file_archive,
+)
+
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+
+def test_build_bind_mounts_protects_metadata_and_worktree_gitdir(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / ".git").mkdir()
+    (repo / ".agents").mkdir()
+    (repo / ".codex").mkdir()
+
+    mounts = build_bind_mounts(
+        [
+            {
+                "source_path": str(repo),
+                "workspace_subdir": "repo",
+                "protect_metadata": True,
+                "read_only": False,
+            }
+        ]
+    )
+    by_target = {m["target"]: m for m in mounts}
+    assert by_target["/workspace/repo"]["read_only"] is False
+    assert by_target["/workspace/repo/.git"]["read_only"] is True
+    assert by_target["/workspace/repo/.agents"]["read_only"] is True
+    assert by_target["/workspace/repo/.codex"]["read_only"] is True
+
+    worktree = tmp_path / "wt"
+    worktree.mkdir()
+    actual_git = worktree / ".real-git"
+    actual_git.mkdir()
+    (worktree / ".git").write_text("gitdir: ./.real-git\n", encoding="utf-8")
+
+    wt_mounts = build_bind_mounts(
+        [
+            {
+                "source_path": str(worktree),
+                "workspace_subdir": "wt",
+                "protect_metadata": True,
+                "read_only": False,
+            }
+        ]
+    )
+    wt_targets = {m["target"]: m for m in wt_mounts}
+    assert wt_targets["/workspace/wt/.git"]["read_only"] is True
+    assert wt_targets["/workspace/wt/.real-git"]["read_only"] is True
+
+
+def test_build_extra_file_archive_validates_paths_and_collisions(tmp_path: Path) -> None:
+    local = tmp_path / "app"
+    local.mkdir()
+    archive_bytes = build_extra_file_archive(
+        [
+            {"workspace_path": "/etc/passwd", "content": "bad"},
+            {"workspace_path": "/workspace/../escape", "content": "bad"},
+            {"workspace_path": "/workspace/app/override.txt", "content": "collide"},
+            {"workspace_path": "/workspace/notes\nbad.txt", "content": "bad-ctrl"},
+            {"workspace_path": "/workspace/extra/spec.json", "content": '{"ok":1}'},
+        ],
+        local_sources=[{"workspace_subdir": "app", "source_path": str(local)}],
+    )
+    assert archive_bytes is not None
+    with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:*") as tf:
+        names = tf.getnames()
+        assert names == ["extra/spec.json"]
+        member = tf.extractfile("extra/spec.json")
+        assert member is not None
+        assert member.read() == b'{"ok":1}'
+
+
+class _FakeContainers:
+    def __init__(self) -> None:
+        self.created_kwargs: dict | None = None
+
+    def create(self, **kwargs):
+        self.created_kwargs = kwargs
+        return SimpleNamespace(id="cid-123", short_id="cid-123")
+
+
+class _FakeImages:
+    def get(self, image: str):
+        return SimpleNamespace(id="img-1", tags=[image])
+
+
+class _FakeDocker:
+    def __init__(self) -> None:
+        self.containers = _FakeContainers()
+        self.images = _FakeImages()
+
+
+async def test_synapse_docker_sandbox_client_preserves_entrypoint_and_injects_caps(
+    monkeypatch,
+) -> None:
+    fake_docker = _FakeDocker()
+    client = SynapseDockerSandboxClient(fake_docker)
+    client.synapse_bind_mounts = [
+        {"source": "/tmp/a/.git", "target": "/workspace/a/.git", "read_only": True},
+        {"source": "/tmp/a", "target": "/workspace/a", "read_only": False},
+    ]
+
+    monkeypatch.setenv("SYNAPSE_RUN_ID", "run-42")
+    container = await client._create_container(
+        "synapse-sandbox:latest",
+        exposed_ports=(48080,),
+    )
+    assert container.id == "cid-123"
+    kwargs = fake_docker.containers.created_kwargs
+    assert kwargs is not None
+    assert "entrypoint" not in kwargs
+    assert kwargs["command"] == ["tail", "-f", "/dev/null"]
+    assert "NET_ADMIN" in kwargs["cap_add"]
+    assert "NET_RAW" in kwargs["cap_add"]
+    assert kwargs["extra_hosts"]["host.docker.internal"] == "host-gateway"
+    assert kwargs["labels"]["synapse-run-id"] == "run-42"
+    assert kwargs["log_config"].config["max-size"] == "50m"
+    targets = [m["Target"] for m in kwargs["mounts"]]
+    assert targets == ["/workspace/a", "/workspace/a/.git"]
+
+
+async def test_caido_bootstrap_handle_shield_and_close() -> None:
+    closed = False
+
+    class _FakeClient:
+        async def aclose(self) -> None:
+            nonlocal closed
+            closed = True
+
+    fake = _FakeClient()
+
+    async def _boot():
+        await asyncio.sleep(0.01)
+        return fake
+
+    handle = CaidoBootstrapHandle(asyncio.create_task(_boot()))
+    assert handle.peek() is None
+    got = await handle.get()
+    assert got is fake
+    assert handle.peek() is fake
+    await handle.aclose()
+    assert closed is True

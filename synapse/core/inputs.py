@@ -1,0 +1,166 @@
+"""ModelSettings construction, prompt-cache routing, and scope task-input builders."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any, Literal
+
+from agents import ModelSettings
+from litellm.utils import supports_prompt_caching
+from openai.types.shared import Reasoning
+
+from synapse.agent.prompt import render_scope_prompt
+from synapse.config.loader import load_settings
+from synapse.config.models import (
+    DEFAULT_MODEL,
+    is_responses_api_model,
+    normalize_litellm_model_name,
+    uses_litellm,
+)
+
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
+
+    from synapse.config.settings import Settings
+    from synapse.skills import RoleType
+
+
+_CLAUDE_CACHE_INJECTION_POINTS: tuple[dict[str, Any], ...] = (
+    {"location": "message", "role": "system"},
+    {"location": "message", "index": -1},
+)
+_CLAUDE_CACHE_UNSUPPORTED_SUBSTRINGS: tuple[str, ...] = (
+    "claude-2",
+    "claude-instant",
+    "claude-3-sonnet-20240229",
+    "claude-3-opus-20240229",
+)
+_CLAUDE_CACHE_PROVIDERS: tuple[str, ...] = (
+    "anthropic/",
+    "openrouter/",
+    "vertex_ai/",
+    "bedrock/",
+)
+
+
+def _bedrock_supports_prompt_caching(normalized_model: str) -> bool:
+    try:
+        return bool(supports_prompt_caching(normalized_model))
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return False
+
+
+def _supports_claude_cache_injection(raw: str, api_base: str | None) -> bool:
+    if not uses_litellm(raw, api_base):
+        return False
+    normalized = normalize_litellm_model_name(raw)
+    lowered = normalized.lower()
+    if "claude" not in lowered:
+        return False
+    if any(bad in lowered for bad in _CLAUDE_CACHE_UNSUPPORTED_SUBSTRINGS):
+        return False
+    if not lowered.startswith(_CLAUDE_CACHE_PROVIDERS):
+        return False
+    return not (
+        lowered.startswith("bedrock/") and not _bedrock_supports_prompt_caching(normalized)
+    )
+
+
+def prompt_cache_extra_args(
+    model_name: str,
+    settings: Settings,
+    *,
+    role: RoleType = "BREACH",
+) -> dict[str, Any] | None:
+    """Return provider-native prompt-cache request kwargs for *model_name* or ``None``."""
+    if not settings.llm.prompt_cache:
+        return None
+
+    raw = model_name.strip()
+    if _supports_claude_cache_injection(raw, settings.llm.api_base):
+        return {
+            "cache_control_injection_points": [
+                dict(point) for point in _CLAUDE_CACHE_INJECTION_POINTS
+            ]
+        }
+
+    if is_responses_api_model(raw, settings):
+        api_base = (settings.llm.api_base or "").strip().lower()
+        if not api_base or "api.openai.com" in api_base:
+            return {"prompt_cache_key": f"synapse:{role.lower()}"}
+
+    return None
+
+
+def _build_extra_headers(cfg: Settings, target_model: str) -> dict[str, str] | None:
+    headers: dict[str, str] | None = dict(cfg.llm.extra_headers) if cfg.llm.extra_headers else None
+    is_openrouter = "openrouter" in target_model.lower() or bool(
+        cfg.llm.api_base and "openrouter" in cfg.llm.api_base.lower()
+    )
+    if cfg.llm.openrouter_sticky_sessions and is_openrouter:
+        headers = dict(headers or {})
+        headers.setdefault("x-session-affinity", "true")
+    return headers
+
+
+def make_model_settings(
+    settings: Settings | None = None,
+    *,
+    role: RoleType = "BREACH",
+    model_name: str | None = None,
+) -> ModelSettings:
+    """Build SDK ``ModelSettings`` for *role* from application settings."""
+    cfg = settings or load_settings()
+    target_model = (model_name or cfg.llm.model_for_role(role) or DEFAULT_MODEL).strip()
+    effort = cfg.llm.reasoning_effort
+
+    reasoning_cfg: Reasoning | None = None
+    extra_body: dict[str, Any] | None = dict(cfg.llm.extra_body) if cfg.llm.extra_body else None
+
+    if effort != "none":
+        reasoning_cfg = (
+            Reasoning(effort=effort, summary="auto")
+            if is_responses_api_model(target_model, cfg)
+            else Reasoning(effort=effort)
+        )
+
+    tool_choice: Literal["required"] | None = (
+        "required" if cfg.llm.force_required_tool_choice else None
+    )
+
+    return ModelSettings(
+        parallel_tool_calls=cfg.llm.parallel_tool_calls,
+        include_usage=True,
+        reasoning=reasoning_cfg,
+        tool_choice=tool_choice,
+        extra_headers=_build_extra_headers(cfg, target_model),
+        extra_body=extra_body,
+        extra_args=prompt_cache_extra_args(target_model, cfg, role=role),
+    )
+
+
+def build_initial_task_input(
+    *,
+    targets: Sequence[Mapping[str, Any]],
+    workspace_mounts: Sequence[Mapping[str, Any]] = (),
+    instruction: str | None = None,
+    scan_mode: str = "standard",
+    role: RoleType = "BREACH",
+    diff_scope: str | None = None,
+) -> str:
+    """Render initial authorized scope prompt text for an agent run."""
+    return render_scope_prompt(
+        targets=targets,
+        workspace_mounts=workspace_mounts,
+        instruction=instruction,
+        scan_mode=scan_mode,
+        role=role,
+        diff_scope=diff_scope,
+    )
+
+
+__all__ = [
+    "build_initial_task_input",
+    "make_model_settings",
+    "prompt_cache_extra_args",
+]

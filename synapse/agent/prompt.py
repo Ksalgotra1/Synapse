@@ -1,0 +1,428 @@
+"""Role-aware Jinja system and scope prompt rendering."""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+import jinja2
+
+
+if TYPE_CHECKING:
+    from collections.abc import Collection, Mapping, Sequence
+
+    from synapse.skills import SkillMetadata
+
+from synapse.skills import (
+    RoleType,
+    _render_skill_entry,
+    _resolve_in_catalog,
+    _validate_in_catalog,
+    discover_skills,
+    render_skills_catalog_xml,
+)
+
+
+PROMPTS_DIR = Path(__file__).resolve().parent / "prompts"
+
+_JINJA_ENV = jinja2.Environment(
+    loader=jinja2.FileSystemLoader(str(PROMPTS_DIR)),
+    autoescape=False,  # nosec B701  # noqa: S701 - LLM text, not HTML
+    trim_blocks=True,
+    lstrip_blocks=True,
+)
+
+_PROXY_TOOL_NAMES: frozenset[str] = frozenset(
+    {
+        "list_requests",
+        "view_request",
+        "repeat_request",
+        "list_sitemap",
+        "view_sitemap_entry",
+        "scope_rules",
+    }
+)
+_AGENT_GRAPH_TOOL_NAMES: frozenset[str] = frozenset(
+    {"create_agent", "view_agent_graph", "send_message_to_agent", "wait_for_agents", "stop_agent"}
+)
+_THREAT_MODEL_TOOL_NAMES: frozenset[str] = frozenset(
+    {"get_threat_model", "save_threat_model", "amend_threat_model"}
+)
+_COVERAGE_TOOL_NAMES: frozenset[str] = frozenset(
+    {"record_coverage", "update_coverage", "list_coverage"}
+)
+_REPORT_READ_TOOL_NAMES: frozenset[str] = frozenset({"get_report", "list_reports"})
+_NOTE_TOOL_NAMES: frozenset[str] = frozenset(
+    {"create_note", "list_notes", "get_note", "update_note", "delete_note"}
+)
+_TODO_TOOL_NAMES: frozenset[str] = frozenset(
+    {"create_todo", "list_todos", "update_todo", "mark_todo_done"}
+)
+
+
+@dataclass(frozen=True)
+class ToolCapabilityFlags:
+    """Boolean prompt/skill capability flags derived from actually registered tools."""
+
+    has_shell: bool = True
+    has_filesystem: bool = True
+    has_view_image: bool = True
+    has_proxy: bool = True
+    has_agent_graph: bool = False
+    has_threat_model: bool = False
+    has_coverage: bool = False
+    has_reporting: bool = False
+    has_report_read: bool = False
+    has_report_update: bool = False
+    has_report_delete: bool = False
+    has_dependency_reporting: bool = False
+    has_notes: bool = False
+    has_todos: bool = False
+    has_web_search: bool = False
+    has_wait_for_user: bool = False
+
+    def to_skill_context(self) -> dict[str, bool]:
+        """Return template context flags consumed by ``template: jinja`` skills."""
+        return {
+            "coverage_tools": self.has_coverage,
+            "threat_model_tools": self.has_threat_model,
+            "agent_graph_tools": self.has_agent_graph,
+            "reporting_tools": self.has_reporting,
+            "report_read_tools": self.has_report_read,
+            "report_update_tools": self.has_report_update,
+            "dependency_reporting_tools": self.has_dependency_reporting,
+            "web_search_tools": self.has_web_search,
+        }
+
+    def to_prompt_context(self) -> dict[str, bool]:
+        """Return template context flags consumed by ``system_prompt.jinja``."""
+        return {**asdict(self), "coverage_tools": self.has_coverage}
+
+
+def resolve_tool_flags(
+    available_tools: Collection[str] | None,
+    *,
+    role: RoleType,
+    report_tool: str = "create_vulnerability_report",
+    coverage_tools: bool | None = None,
+) -> ToolCapabilityFlags:
+    """Derive ``ToolCapabilityFlags`` from registered tool names or default core capabilities."""
+    if available_tools is None:
+        return ToolCapabilityFlags(
+            has_shell=True,
+            has_filesystem=(role != "GATE"),
+            has_view_image=(role != "GATE"),
+            has_proxy=True,
+            has_coverage=bool(coverage_tools) if coverage_tools is not None else False,
+        )
+
+    tool_set = frozenset(available_tools)
+    return ToolCapabilityFlags(
+        has_shell="exec_command" in tool_set,
+        has_filesystem="apply_patch" in tool_set,
+        has_view_image="view_image" in tool_set,
+        has_proxy=bool(tool_set & _PROXY_TOOL_NAMES),
+        has_agent_graph=bool(tool_set & _AGENT_GRAPH_TOOL_NAMES),
+        has_threat_model=bool(tool_set & _THREAT_MODEL_TOOL_NAMES),
+        has_coverage=(
+            bool(coverage_tools)
+            if coverage_tools is not None
+            else bool(tool_set & _COVERAGE_TOOL_NAMES)
+        ),
+        has_reporting=(report_tool in tool_set) or ("create_vulnerability_report" in tool_set),
+        has_report_read=bool(tool_set & _REPORT_READ_TOOL_NAMES),
+        has_report_update="update_vulnerability_report" in tool_set,
+        has_report_delete="delete_vulnerability_report" in tool_set,
+        has_dependency_reporting="create_dependency_report" in tool_set,
+        has_notes=bool(tool_set & _NOTE_TOOL_NAMES),
+        has_todos=bool(tool_set & _TODO_TOOL_NAMES),
+        has_web_search="web_search" in tool_set,
+        has_wait_for_user="wait_for_user" in tool_set,
+    )
+
+
+def _safe_load_from_catalog(
+    name: str,
+    role: RoleType,
+    catalog: dict[str, SkillMetadata],
+    *,
+    supports_images: bool = True,
+    coverage_tools: bool = False,
+    tool_flags: Mapping[str, bool] | None = None,
+) -> tuple[str, str] | None:
+    resolved = _resolve_in_catalog(name, catalog)
+    if resolved is None:
+        return None
+    try:
+        canonical = _validate_in_catalog([resolved], role, max_skills=1, catalog=catalog)[0]
+    except ValueError:
+        return None
+    return _render_skill_entry(
+        canonical,
+        catalog[canonical],
+        role,
+        supports_images=supports_images,
+        coverage_tools=coverage_tools,
+        tool_flags=tool_flags,
+    )
+
+
+def _default_shared_skill_names(
+    role: RoleType,
+    *,
+    scan_mode: str,
+    is_whitebox: bool,
+    is_diff_scoped: bool,
+) -> list[str]:
+    """Return ordered baseline shared skills preloaded before ``<cache_point>``."""
+    normalized_mode = (scan_mode or "standard").strip().lower()
+    if normalized_mode not in ("quick", "standard", "deep"):
+        normalized_mode = "standard"
+
+    names: list[str] = []
+    if role == "CORE":
+        names.extend(
+            [
+                f"scan_modes/{normalized_mode}",
+                "coordination/root_agent",
+                "analysis/severity_calibration",
+            ]
+        )
+        if is_diff_scoped:
+            names.append("scan_modes/diff")
+        if is_whitebox:
+            names.append("coordination/source_aware_whitebox")
+    elif role == "BREACH":
+        names.extend(
+            [
+                f"scan_modes/{normalized_mode}",
+                "tooling/python",
+                "analysis/counterevidence",
+                "analysis/severity_calibration",
+            ]
+        )
+        if is_diff_scoped:
+            names.append("scan_modes/diff")
+        if is_whitebox:
+            names.append("coordination/source_aware_whitebox")
+    elif role == "MEND":
+        names.extend(
+            [
+                "analysis/fix_verification",
+                "analysis/mend_remediation",
+                "tooling/python",
+            ]
+        )
+    elif role == "GATE":
+        names.extend(
+            [
+                "analysis/fix_verification",
+                "analysis/gate_review",
+            ]
+        )
+    return names
+
+
+def resolve_preloaded_skill_names(
+    role: RoleType,
+    *,
+    requested_skills: Sequence[str] | None = None,
+    scan_mode: str = "standard",
+    is_whitebox: bool = True,
+    is_diff_scoped: bool = False,
+    skills_dir: Path | None = None,
+) -> tuple[str, ...]:
+    """Return deduplicated canonical names for shared + requested skills of *role*."""
+    catalog = discover_skills(skills_dir)
+    ordered: list[str] = []
+    seen: set[str] = set()
+    for name in _default_shared_skill_names(
+        role,
+        scan_mode=scan_mode,
+        is_whitebox=is_whitebox,
+        is_diff_scoped=is_diff_scoped,
+    ):
+        resolved = _resolve_in_catalog(name, catalog)
+        if resolved is not None and resolved not in seen:
+            seen.add(resolved)
+            ordered.append(resolved)
+    if requested_skills:
+        for canonical in _validate_in_catalog(
+            requested_skills, role, max_skills=5, catalog=catalog
+        ):
+            if canonical not in seen:
+                seen.add(canonical)
+                ordered.append(canonical)
+    return tuple(ordered)
+
+
+def resolve_preloaded_skills(
+    role: RoleType,
+    *,
+    requested_skills: Sequence[str] | None = None,
+    scan_mode: str = "standard",
+    is_whitebox: bool = True,
+    is_diff_scoped: bool = False,
+    skills_dir: Path | None = None,
+    supports_images: bool = True,
+    coverage_tools: bool | None = None,
+    available_tools: Collection[str] | None = None,
+) -> list[tuple[str, str]]:
+    """Resolve role-permitted ``(canonical_name, markdown_body)`` preloads (requested first)."""
+    catalog = discover_skills(skills_dir)
+    flags = resolve_tool_flags(available_tools, role=role, coverage_tools=coverage_tools)
+    skill_ctx = flags.to_skill_context()
+    candidate_names: list[str] = []
+    if requested_skills:
+        candidate_names.extend(
+            _validate_in_catalog(requested_skills, role, max_skills=5, catalog=catalog)
+        )
+    candidate_names.extend(
+        _default_shared_skill_names(
+            role,
+            scan_mode=scan_mode,
+            is_whitebox=is_whitebox,
+            is_diff_scoped=is_diff_scoped,
+        )
+    )
+
+    loaded: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for name in candidate_names:
+        pair = _safe_load_from_catalog(
+            name,
+            role,
+            catalog,
+            supports_images=supports_images,
+            coverage_tools=flags.has_coverage,
+            tool_flags=skill_ctx,
+        )
+        if pair is not None and pair[0] not in seen:
+            seen.add(pair[0])
+            loaded.append(pair)
+    return loaded
+
+
+def render_system_prompt(
+    *,
+    agent_name: str,
+    role: RoleType = "BREACH",
+    skills: Sequence[str] | None = None,
+    scan_mode: str = "standard",
+    is_whitebox: bool = True,
+    is_diff_scoped: bool = False,
+    parallel_tool_calls: bool = False,
+    interactive: bool = False,
+    report_tool: str = "create_vulnerability_report",
+    coverage_tools: bool | None = None,
+    available_tools: Collection[str] | None = None,
+    supports_images: bool = True,
+    extra_context: str | None = None,
+    skills_dir: Path | None = None,
+) -> str:
+    """Render ``system_prompt.jinja`` for *role* with shared prefix + ``<cache_point>``."""
+    catalog = discover_skills(skills_dir)
+    flags = resolve_tool_flags(
+        available_tools,
+        role=role,
+        report_tool=report_tool,
+        coverage_tools=coverage_tools,
+    )
+    skill_ctx = flags.to_skill_context()
+
+    shared_pairs: list[tuple[str, str]] = []
+    shared_seen: set[str] = set()
+    for name in _default_shared_skill_names(
+        role,
+        scan_mode=scan_mode,
+        is_whitebox=is_whitebox,
+        is_diff_scoped=is_diff_scoped,
+    ):
+        pair = _safe_load_from_catalog(
+            name,
+            role,
+            catalog,
+            supports_images=supports_images,
+            coverage_tools=flags.has_coverage,
+            tool_flags=skill_ctx,
+        )
+        if pair is not None and pair[0] not in shared_seen:
+            shared_seen.add(pair[0])
+            shared_pairs.append(pair)
+
+    shared_only_seen = set(shared_seen)
+    requested_pairs: list[tuple[str, str]] = []
+    if skills:
+        validated = _validate_in_catalog(skills, role, max_skills=5, catalog=catalog)
+        for canonical in validated:
+            if canonical in shared_seen:
+                continue
+            pair = _safe_load_from_catalog(
+                canonical,
+                role,
+                catalog,
+                supports_images=supports_images,
+                coverage_tools=flags.has_coverage,
+                tool_flags=skill_ctx,
+            )
+            if pair is not None and pair[0] not in shared_seen:
+                shared_seen.add(pair[0])
+                requested_pairs.append(pair)
+
+    catalog_xml = render_skills_catalog_xml(
+        role,
+        skills_dir=skills_dir,
+        exclude_skills=shared_only_seen,
+        catalog=catalog,
+    )
+    template = _JINJA_ENV.get_template("system_prompt.jinja")
+    return template.render(
+        agent_name=agent_name,
+        role=role,
+        scan_mode=scan_mode,
+        is_whitebox=is_whitebox,
+        is_diff_scoped=is_diff_scoped,
+        parallel_tool_calls=parallel_tool_calls,
+        interactive=interactive,
+        report_tool=report_tool,
+        extra_context=extra_context,
+        shared_skills=shared_pairs,
+        requested_skills=requested_pairs,
+        skills_catalog_xml=catalog_xml,
+        **flags.to_prompt_context(),
+    )
+
+
+def render_scope_prompt(
+    *,
+    targets: Sequence[Mapping[str, Any]],
+    workspace_mounts: Sequence[Mapping[str, Any]] = (),
+    instruction: str | None = None,
+    scan_mode: str = "standard",
+    role: RoleType = "BREACH",
+    diff_scope: str | None = None,
+    mcp_connections: Sequence[Mapping[str, Any]] = (),
+) -> str:
+    """Render ``scope.jinja`` as the initial user mission task prompt."""
+    template = _JINJA_ENV.get_template("scope.jinja")
+    return template.render(
+        targets=targets,
+        workspace_mounts=workspace_mounts,
+        instruction=instruction,
+        scan_mode=scan_mode,
+        role=role,
+        diff_scope=diff_scope,
+        mcp_connections=mcp_connections,
+    )
+
+
+__all__ = [
+    "PROMPTS_DIR",
+    "ToolCapabilityFlags",
+    "render_scope_prompt",
+    "render_system_prompt",
+    "resolve_preloaded_skill_names",
+    "resolve_preloaded_skills",
+    "resolve_tool_flags",
+]
