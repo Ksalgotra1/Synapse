@@ -81,6 +81,8 @@ class RichMissionRenderer:
         self.caido_count = 0
         self.tool_calls = 0
         self.findings_count = 0
+        self.gate_approved_count = 0
+        self.pr_count = 0
         self.severity_counts: dict[str, int] = {
             "critical": 0,
             "high": 0,
@@ -391,6 +393,51 @@ class RichMissionRenderer:
         line.append(msg, style=style)
         self._print(line)
 
+    def _render_gate_verdict(self, event: MissionEvent) -> None:
+        decision = str(event.data.get("decision") or "").upper()
+        rid = str(event.data.get("report_id") or "")
+        digest = str(event.data.get("diff_sha256") or "")[:12]
+        scope = str(event.data.get("scope") or "").strip()
+        reason = str(event.data.get("reason") or "").strip()
+        if decision == "APPROVE":
+            self.gate_approved_count += 1
+        text_style = "bold green" if decision == "APPROVE" else "bold red"
+        border_style = "green" if decision == "APPROVE" else "red"
+        body = Text(f"⚖ [GATE {decision}] {rid} diff={digest}", style=text_style)
+        if scope:
+            body.append(f"\nScope: {scope}", style="white")
+        if reason:
+            shown_reason = reason if self.verbose else reason[:240]
+            body.append(f"\nReason: {shown_reason}", style="dim")
+        self._print(Panel(body, border_style=border_style, padding=(0, 1)))
+
+    def _render_pr_status(self, event: MissionEvent) -> None:
+        status_val = str(event.data.get("status") or "staged")
+        rid = str(event.data.get("report_id") or "")
+        branch = str(event.data.get("branch") or "")
+        pr_url = str(event.data.get("pr_url") or "")
+        proposal_path = str(event.data.get("proposal_md_path") or "")
+        msg = str(event.data.get("message") or "")
+        draft_tag = " [DRAFT]" if event.data.get("draft") else ""
+        if status_val == "published":
+            self.pr_count += 1
+            style, border = "bold green", "green"
+        elif status_val == "blocked_by_security_policy":
+            style, border = "bold yellow", "yellow"
+        else:
+            style, border = "bold cyan", "cyan"
+        body = Text(
+            f"⎇ [PR {status_val.upper()}{draft_tag}] {rid} branch={branch}",
+            style=style,
+        )
+        if pr_url:
+            body.append(f"\nURL: {pr_url}", style="bold green")
+        if proposal_path:
+            body.append(f"\nProposal: {proposal_path}", style="dim")
+        if msg:
+            body.append(f"\nNote: {msg}", style="yellow")
+        self._print(Panel(body, border_style=border, padding=(0, 1)))
+
     def _render_report_event(self, event: MissionEvent) -> None:
         etype = event.type
         if etype == "finding_reported":
@@ -438,11 +485,10 @@ class RichMissionRenderer:
             self._print(Text(f"  ✕ Retracted {rid}: {reason}", style="dim yellow"))
             return
         if etype == "gate_verdict":
-            decision = str(event.data.get("decision") or "").upper()
-            rid = str(event.data.get("report_id") or "")
-            digest = str(event.data.get("diff_sha256") or "")[:12]
-            style = "bold green" if decision == "APPROVE" else "bold red"
-            self._print(Text(f"  ⚖ [GATE {decision}] {rid} diff={digest}", style=style))
+            self._render_gate_verdict(event)
+            return
+        if etype == "pr_status":
+            self._render_pr_status(event)
 
     def _handle_assistant_message(self, event: MissionEvent) -> None:
         self._flush_thinking(event.agent_id)
@@ -478,7 +524,13 @@ class RichMissionRenderer:
             self._render_tool_result(event)
         elif etype == "agent_lifecycle":
             self._handle_lifecycle_event(event)
-        elif etype in ("finding_reported", "finding_updated", "finding_deleted", "gate_verdict"):
+        elif etype in (
+            "finding_reported",
+            "finding_updated",
+            "finding_deleted",
+            "gate_verdict",
+            "pr_status",
+        ):
             self._render_report_event(event)
         elif etype == "mission_status":
             msg = str(event.data.get("message") or event.data.get("status") or "")

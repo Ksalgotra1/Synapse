@@ -22,9 +22,12 @@ cd /tmp/synapse-scratch/<report_id>
 rg -n "<vulnerable_helper_or_model>" .
 sg run -p '<structural_pattern>' .
 
-# 2. Compute clean diff and SHA-256 provenance digest AFTER final edits + tests
+# 2. Stage only newly created files (e.g., new regression tests) explicitly — never `git add -A` so logs/DBs stay untracked
+git add <new_test_or_helper_files_if_any>
+
+# 3. Compute canonical diff and SHA-256 provenance digest AFTER final edits + tests
 git status --short
-git diff > /tmp/mend-<report_id>.patch
+git diff --binary --no-ext-diff synapse-base > /tmp/mend-<report_id>.patch
 sha256sum /tmp/mend-<report_id>.patch
 ```
 

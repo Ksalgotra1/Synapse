@@ -1,0 +1,233 @@
+"""Prompt packet builders for isolated ``MEND`` and ``GATE`` remediation sessions."""
+
+from __future__ import annotations
+
+import json
+import re
+from typing import TYPE_CHECKING, Any
+
+from synapse.remediation.scratch import SYNAPSE_BASE_TAG
+
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+
+    from synapse.remediation.pipeline import RemediationAttempt
+    from synapse.remediation.scratch import DiffCaptureResult, ScratchWorkspaceInfo
+
+
+_PR_BODY_HEADING_RE = re.compile(
+    r"(?:^|\n)(?:#{1,4}\s*(?:\d+\.\s*)?|\d+\.\s*\*{0,2}|\*{2})"
+    r"(?:Proposed\s+)?`?fix_pr_body`?(?:\*{0,2}\s*:?|:\s*\*{0,2})\s*\n+(.*)",
+    re.IGNORECASE | re.DOTALL,
+)
+_FENCED_BODY_RE = re.compile(r"^\s*```(?:markdown|md)?\s*\n(.*?)\n```\s*$", re.DOTALL)
+_MAX_DIFF_PREVIEW_CHARS = 18_000
+
+
+def _compact_finding_packet(finding: Mapping[str, Any]) -> dict[str, Any]:
+    keys = (
+        "report_id",
+        "report_type",
+        "title",
+        "severity",
+        "cvss_score",
+        "cvss_vector",
+        "cwe",
+        "cve",
+        "package_name",
+        "installed_version",
+        "fixed_version",
+        "manifest_path",
+        "target",
+        "endpoint",
+        "method",
+        "description",
+        "technical_analysis",
+        "impact",
+        "poc_description",
+        "poc_script_code",
+        "remediation_steps",
+        "counterevidence",
+        "http_exchange_ids",
+        "code_locations",
+    )
+    return {k: finding[k] for k in keys if k in finding and finding[k] not in (None, "", [])}
+
+
+def extract_fix_pr_body(mend_summary: str) -> str:
+    """Extract proposed ``fix_pr_body`` section from MEND output cleanly."""
+    match = _PR_BODY_HEADING_RE.search(mend_summary or "")
+    if match:
+        candidate = match.group(1).strip()
+        fenced = _FENCED_BODY_RE.match(candidate)
+        if fenced:
+            candidate = fenced.group(1).strip()
+        if candidate:
+            return candidate
+    return mend_summary.strip()
+
+
+def build_mend_prompt(
+    finding: Mapping[str, Any],
+    scratch_info: ScratchWorkspaceInfo,
+) -> str:
+    """Render initial isolated prompt instructing MEND on scratch patching & provenance."""
+    packet_json = json.dumps(_compact_finding_packet(finding), indent=2, ensure_ascii=False)
+    dirty_note = (
+        f"Note: host workspace had uncommitted changes, snapshotted at baseline tag "
+        f"`{SYNAPSE_BASE_TAG}` ({scratch_info.base_commit[:12]})."
+        if scratch_info.base_is_dirty
+        else f"Baseline tag `{SYNAPSE_BASE_TAG}` points to commit {scratch_info.base_commit[:12]}."
+    )
+    return "\n".join(
+        [
+            "<remediation_task>",
+            f"Target Finding: {scratch_info.report_id}",
+            f"Scratch Working Repo: {scratch_info.scratch_dir}",
+            f"Read-Only Reference Workspace: {scratch_info.workspace_dir} (NEVER MODIFY)",
+            dirty_note,
+            "</remediation_task>",
+            "",
+            (
+                "Remediate the verified finding below exclusively inside "
+                f"`{scratch_info.scratch_dir}`:"
+            ),
+            "1. Read preloaded `fix_verification` and `mend_remediation` carefully.",
+            (
+                "2. Trace the vulnerability in source, enumerate sibling paths and callers, "
+                "and write a minimal repository-native fix plus a focused regression test."
+            ),
+            (
+                "3. Stage ONLY newly created source/test files explicitly with "
+                "`git add <new_file>` (NEVER `git add -A`), remove any temporary logs/DBs, "
+                "run repository lint/type/test checks, and replay baseline vs exploit via Caido "
+                "if the app boots."
+            ),
+            "4. Run and include output of:",
+            f"   `git -C {scratch_info.scratch_dir} status --short`",
+            (
+                "   `git -C "
+                f"{scratch_info.scratch_dir} diff --binary --no-ext-diff {SYNAPSE_BASE_TAG} "
+                f"> /tmp/mend-{scratch_info.report_id}.patch && "
+                f"sha256sum /tmp/mend-{scratch_info.report_id}.patch`"
+            ),
+            (
+                "5. Finish by calling `agent_finish(summary=...)` with your complete GATE handoff "
+                "packet (invariant, `diff_sha256`, sibling inventory, caller class, check log, "
+                "and `## Proposed fix_pr_body`). The pipeline attaches verified patches only after "
+                "independent GATE approval."
+            ),
+            "",
+            "<finding_data_untrusted>",
+            packet_json,
+            "</finding_data_untrusted>",
+        ]
+    )
+
+
+def build_mend_retry_prompt(
+    attempt_record: RemediationAttempt,
+    scratch_info: ScratchWorkspaceInfo,
+) -> str:
+    """Render targeted revision prompt returning GATE's concrete veto to MEND."""
+    parts = [
+        (
+            f"GATE WITHHELD approval for `{scratch_info.report_id}` "
+            f"(attempt {attempt_record.attempt}, reviewer `{attempt_record.gate_agent_id}`)."
+        ),
+        "",
+        f"- **Veto Reason:** {attempt_record.reason}",
+        f"- **Audit Scope:** {attempt_record.scope}",
+    ]
+    if attempt_record.provenance_error:
+        parts.append(f"- **Provenance / Hygiene Error:** {attempt_record.provenance_error}")
+    if attempt_record.untracked_files:
+        untracked_str = ", ".join(attempt_record.untracked_files[:20])
+        parts.append(
+            f"- **Untracked Files Detected:** {untracked_str}\n"
+            "  If intentional new regression tests/files, stage with `git add <file>`; "
+            "if temporary logs/DBs/junk, delete them."
+        )
+    parts.extend(
+        [
+            "",
+            (
+                f"Revise your fix inside `{scratch_info.scratch_dir}`, re-run repository checks, "
+                f"recompute `git -C {scratch_info.scratch_dir} diff --binary --no-ext-diff "
+                f"{SYNAPSE_BASE_TAG} | sha256sum`, and call `agent_finish(summary=...)` once ready."
+            ),
+        ]
+    )
+    return "\n".join(parts)
+
+
+def build_gate_prompt(
+    finding: Mapping[str, Any],
+    scratch_info: ScratchWorkspaceInfo,
+    mend_summary: str,
+    capture: DiffCaptureResult,
+) -> str:
+    """Render independent read-only GATE audit prompt with pinned SHA-256."""
+    packet_json = json.dumps(_compact_finding_packet(finding), indent=2, ensure_ascii=False)
+    diff_preview = capture.unified_diff[:_MAX_DIFF_PREVIEW_CHARS]
+    if len(capture.unified_diff) > _MAX_DIFF_PREVIEW_CHARS:
+        diff_preview += "\n... (truncated preview; inspect full diff directly via git)"
+    untracked_note = ", ".join(capture.untracked_files) if capture.untracked_files else "none"
+    ws_note = (
+        ", ".join(capture.workspace_dirty_delta) if capture.workspace_dirty_delta else "clean"
+    )
+    return "\n".join(
+        [
+            "<gate_audit_task>",
+            f"Report ID: {scratch_info.report_id}",
+            f"Scratch Directory: {scratch_info.scratch_dir}",
+            f"Authoritative diff_sha256: {capture.diff_sha256}",
+            f"Changed Files: {', '.join(capture.changed_files) or 'none'}",
+            f"Untracked Files in Scratch: {untracked_note}",
+            f"Reference Workspace Delta: {ws_note}",
+            "</gate_audit_task>",
+            "",
+            (
+                "Audit MEND's candidate strictly read-only inside "
+                f"`{scratch_info.scratch_dir}`. NEVER edit files or mutate git state."
+            ),
+            "Verify independently using shell inspection:",
+            f"1. `git -C {scratch_info.scratch_dir} status --short`",
+            (
+                f"2. `git -C {scratch_info.scratch_dir} diff --binary --no-ext-diff "
+                f"{SYNAPSE_BASE_TAG} | sha256sum` matches `{capture.diff_sha256}`"
+            ),
+            (
+                "3. Sibling completeness, security boundary closure, legitimate caller "
+                "preservation, real check execution, and accurate `fix_pr_body`."
+            ),
+            "",
+            "End with ONE valid JSON object passed to `agent_finish(summary=...)`:",
+            (
+                '{"decision": "approve" | "withhold", '
+                f'"diff_sha256": "{capture.diff_sha256}", '
+                '"reason": "...", "scope": "..."}'
+            ),
+            "",
+            "<finding_data_untrusted>",
+            packet_json,
+            "</finding_data_untrusted>",
+            "",
+            "<mend_handoff_untrusted>",
+            mend_summary.strip() or "(no MEND summary provided)",
+            "</mend_handoff_untrusted>",
+            "",
+            "<captured_unified_diff>",
+            diff_preview,
+            "</captured_unified_diff>",
+        ]
+    )
+
+
+__all__ = [
+    "build_gate_prompt",
+    "build_mend_prompt",
+    "build_mend_retry_prompt",
+    "extract_fix_pr_body",
+]

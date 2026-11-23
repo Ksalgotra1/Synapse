@@ -103,6 +103,7 @@ async def run_synapse_scan(
     caido_client: Any = None,
     provider: ModelProvider | None = None,
     run_as: str | None = None,
+    ledger: TokenCostLedger | None = None,
 ) -> ScanRunResult:
     """Execute a complete single- or multi-agent SYNAPSE scan and persist final reports."""
     cfg = settings or load_settings()
@@ -124,13 +125,14 @@ async def run_synapse_scan(
         },
     )
 
-    ledger = TokenCostLedger()
+    active_ledger = ledger or TokenCostLedger()
     req_logger = RequestLogger(resolved_run_dir)
     report_state = ReportState(
         resolved_run_dir,
         run_id=resolved_run_id,
         event_bus=bus,
         targets=targets,
+        workspace_mounts=workspace_mounts,
         scan_mode=scan_mode,
     )
     threat_model_store = ThreatModelStore(resolved_run_dir)
@@ -167,7 +169,7 @@ async def run_synapse_scan(
             coverage_store=coverage_store,
             session_bundle=session_bundle,
             caido_client=caido_client,
-            ledger=ledger,
+            ledger=active_ledger,
             request_logger=req_logger,
             targets=targets,
             workspace_mounts=workspace_mounts,
@@ -222,7 +224,7 @@ async def run_synapse_scan(
         role=role,
         caido_client=caido_client,
         event_bus=bus,
-        ledger=ledger,
+        ledger=active_ledger,
         request_logger=req_logger,
         settings=cfg,
         model_name=model_name,
@@ -266,7 +268,7 @@ async def run_synapse_scan(
     )
     severity_counts = report_state.severity_counts()
     total_findings = len(report_state.list_findings())
-    total_cost = ledger.snapshot().total_cost_usd
+    total_cost = active_ledger.snapshot().total_cost_usd
 
     bus.emit(
         "mission_status",

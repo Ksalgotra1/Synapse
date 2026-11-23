@@ -550,10 +550,16 @@ def _closure_nudge_prompt(role: str) -> str:
 async def _next_coordination_input(
     *,
     run_ctx: AgentRunContext,
-    coord: AgentCoordinator,
+    coord: AgentCoordinator | None,
     closure_nudges: int,
+    require_finish_tool: bool = False,
 ) -> tuple[str | None, int]:
-    """Resolve wakeup/inbox input or 2-turn closure nudge; return ``(None, nudges)`` to stop."""
+    """Resolve wakeup/inbox input or closure nudge; return ``(None, nudges)`` to stop."""
+    if coord is None:
+        if require_finish_tool and closure_nudges < _MAX_CLOSURE_NUDGES:
+            return _closure_nudge_prompt(run_ctx.role), closure_nudges + 1
+        return None, closure_nudges
+
     if coord.is_waiting(run_ctx.agent_id):
         _emit_event(run_ctx, "agent_lifecycle", {"status": "waiting"})
         wake_payload = await coord.await_wakeup(run_ctx.agent_id)
@@ -588,6 +594,7 @@ async def run_agent_loop(
     max_turns: int = 500,
     provider: ModelProvider | None = None,
     key_pool: KeyPoolManager | None = None,
+    require_finish_tool: bool = False,
 ) -> AgentLoopResult:
     """Execute *agent* cleanly with wait/mailbox resume, reasoning/tool events, and retries."""
     cfg: Settings = run_ctx.settings or load_settings()
@@ -643,7 +650,7 @@ async def run_agent_loop(
             if not ok:
                 status = "failed"
                 break
-            if finish_ok or coord is None:
+            if finish_ok:
                 status = "completed"
                 break
 
@@ -651,6 +658,7 @@ async def run_agent_loop(
                 run_ctx=run_ctx,
                 coord=coord,
                 closure_nudges=closure_nudges,
+                require_finish_tool=require_finish_tool,
             )
             if next_input is None:
                 status = "completed"

@@ -86,23 +86,40 @@ def _approved_fixes(finding: Mapping[str, Any]) -> list[dict[str, Any]]:
     if not finding.get("gate_approved"):
         return []
     artifact_changes: list[dict[str, Any]] = []
-    for loc in finding.get("code_locations") or ():
+    fix_entries = finding.get("fix_locations") or finding.get("code_locations") or ()
+    for loc in fix_entries:
         if not isinstance(loc, Mapping):
             continue
+        if loc.get("fix_truncated"):
+            continue
         fix_after = str(loc.get("fix_after") or "")
-        if not fix_after:
+        fix_before = str(loc.get("fix_before") or "")
+        if not fix_after and not fix_before:
             continue
         start = max(1, int(loc.get("start_line") or 1))
         end = max(start, int(loc.get("end_line") or start))
+        if loc.get("fix_mode") == "insert":
+            inserted_text = (
+                fix_after + ("\n" if fix_after and not fix_after.endswith("\n") else "")
+            )
+            replacement = {
+                "deletedRegion": {
+                    "startLine": start,
+                    "startColumn": 1,
+                    "endLine": start,
+                    "endColumn": 1,
+                },
+                "insertedContent": {"text": inserted_text},
+            }
+        else:
+            replacement = {
+                "deletedRegion": {"startLine": start, "endLine": end},
+                "insertedContent": {"text": fix_after},
+            }
         artifact_changes.append(
             {
                 "artifactLocation": {"uri": _artifact_uri(str(loc.get("file") or ""))},
-                "replacements": [
-                    {
-                        "deletedRegion": {"startLine": start, "endLine": end},
-                        "insertedContent": {"text": fix_after},
-                    }
-                ],
+                "replacements": [replacement],
             }
         )
     if not artifact_changes:
