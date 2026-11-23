@@ -40,6 +40,7 @@ from synapse.skills import (
 )
 from synapse.tools.load_skill import load_skill
 from synapse.tools.proxy import caido_api
+from synapse.tools.registry import build_mission_tools
 
 
 if TYPE_CHECKING:
@@ -1031,3 +1032,40 @@ def test_namespace_and_sandbox_path_hygiene() -> None:
             for needle in banned:
                 assert needle not in text, f"Forbidden token {needle!r} found in {path}"
     assert scanned >= 100
+
+
+def test_full_mission_tools_match_prompt_listed_tools_across_all_roles() -> None:
+    max_chars_by_role = {
+        "CORE": 32_000,
+        "BREACH": 52_000,
+        "MEND": 44_000,
+        "GATE": 34_000,
+    }
+    for role in ("CORE", "BREACH", "MEND", "GATE"):
+        role_typed: RoleType = role  # type: ignore[assignment]
+        agent = build_synapse_agent(
+            name=f"{role}-full-mission",
+            role=role_typed,
+            extra_tools=build_mission_tools(role=role_typed, has_web_search=True),
+            include_proxy_tools=(role in ("BREACH", "MEND")),
+            run_as=None,
+        )
+        real_tools = (
+            {t.name for t in agent.tools}
+            | {"exec_command", "write_stdin"}
+            | ({"apply_patch", "view_image"} if role != "GATE" else set())
+        )
+        section = re.search(
+            r"\nTOOLS:\n(.*?)\n</execution_guidelines>",
+            agent.instructions,
+            re.S,
+        )
+        if role in ("CORE", "BREACH"):
+            assert section is not None
+            listed = set(re.findall(r"`([a-z][a-z0-9_]+)`", section.group(1)))
+            assert listed, f"No tools parsed for {role}"
+            assert listed <= real_tools, f"{role} phantom tools: {listed - real_tools}"
+
+        assert len(agent.instructions) < max_chars_by_role[role], (
+            f"{role} full-mission prompt too large: {len(agent.instructions)}"
+        )

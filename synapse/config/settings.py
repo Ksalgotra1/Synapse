@@ -287,6 +287,9 @@ class RuntimeSettings(BaseSettings):
     )
     backend: str = Field(default="docker", alias="SYNAPSE_RUNTIME_BACKEND")
     max_context_images: int = Field(default=3, ge=0, alias="SYNAPSE_MAX_CONTEXT_IMAGES")
+    max_agents: int = Field(default=25, ge=1, le=200, alias="SYNAPSE_MAX_AGENTS")
+    max_concurrency: int = Field(default=6, ge=1, le=32, alias="SYNAPSE_MAX_CONCURRENCY")
+    max_agent_depth: int = Field(default=4, ge=1, le=10, alias="SYNAPSE_MAX_AGENT_DEPTH")
 
 
 class RemediationSettings(BaseSettings):

@@ -1,0 +1,671 @@
+"""Shared mission blackboard stores & tools: notes, todos, and coverage ledger."""
+
+from __future__ import annotations
+
+import json
+import threading
+import uuid
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, Literal
+
+from agents import RunContextWrapper, function_tool
+
+from synapse.report.writer import atomic_write_json
+from synapse.tools.nullish import clean_optional
+
+
+CoverageOutcome = Literal[
+    "reported",
+    "ruled_out",
+    "needs_follow_up",
+    "no_issue_found",
+    "not_applicable",
+]
+TodoStatus = Literal["pending", "in_progress", "done", "blocked"]
+TodoPriority = Literal["low", "medium", "high"]
+
+
+def _actor_meta(ctx: RunContextWrapper[Any]) -> tuple[str, str, str]:
+    inner = ctx.context if isinstance(ctx.context, dict) else {}
+    return (
+        str(inner.get("agent_id") or "agent"),
+        str(inner.get("agent_name") or "SYNAPSE"),
+        str(inner.get("role") or "BREACH"),
+    )
+
+
+def _resolve_run_dir(ctx: RunContextWrapper[Any]) -> Path:
+    inner = ctx.context if isinstance(ctx.context, dict) else {}
+    return Path(str(inner.get("run_dir") or "."))
+
+
+class NotesStore:
+    """Thread-safe shared scratchpad persisted at ``<run_dir>/state/notes.json``."""
+
+    def __init__(self, run_dir: Path | str) -> None:
+        self.path = Path(run_dir) / "state" / "notes.json"
+        self._lock = threading.RLock()
+        self._notes: dict[str, dict[str, Any]] = {}
+        self._load()
+
+    def _load(self) -> None:
+        if not self.path.is_file():
+            return
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                self._notes = {str(k): dict(v) for k, v in raw.items() if isinstance(v, dict)}
+        except ValueError:
+            self._notes = {}
+
+    def create(
+        self,
+        *,
+        title: str,
+        content: str,
+        category: str,
+        tags: list[str] | None,
+        agent_id: str,
+        agent_name: str,
+        role: str,
+    ) -> dict[str, Any]:
+        """Create and persist a shared note."""
+        clean_title = str(title or "").strip()
+        clean_content = str(content or "").strip()
+        if not clean_title or not clean_content:
+            raise ValueError("Both title and content are required.")
+
+        now = datetime.now(UTC).isoformat()
+        note_id = f"note-{uuid.uuid4().hex[:8]}"
+        entry = {
+            "note_id": note_id,
+            "title": clean_title,
+            "content": clean_content,
+            "category": (category or "general").strip() or "general",
+            "tags": [str(t).strip() for t in (tags or []) if str(t).strip()],
+            "created_by": {"agent_id": agent_id, "agent_name": agent_name, "role": role},
+            "created_at": now,
+            "updated_at": now,
+        }
+        with self._lock:
+            self._notes[note_id] = entry
+            atomic_write_json(self.path, self._notes)
+        return dict(entry)
+
+    def get(self, note_id: str) -> dict[str, Any] | None:
+        """Return a note by *note_id* or ``None``."""
+        with self._lock:
+            item = self._notes.get(note_id)
+            return dict(item) if item is not None else None
+
+    def list_notes(
+        self,
+        *,
+        category: str | None = None,
+        search: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """List shared notes filtered optionally by *category* or substring *search*."""
+        with self._lock:
+            items = list(self._notes.values())
+        if category:
+            cat = category.strip().lower()
+            items = [n for n in items if str(n.get("category") or "").lower() == cat]
+        if search:
+            q = search.strip().lower()
+            items = [
+                n
+                for n in items
+                if q in str(n.get("title") or "").lower()
+                or q in str(n.get("content") or "").lower()
+                or any(q in str(t).lower() for t in (n.get("tags") or []))
+            ]
+        return [dict(n) for n in items]
+
+    def update(
+        self,
+        note_id: str,
+        *,
+        title: str | None = None,
+        content: str | None = None,
+        category: str | None = None,
+        tags: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Update fields on an existing note."""
+        with self._lock:
+            existing = self._notes.get(note_id)
+            if existing is None:
+                raise KeyError(f"Note {note_id!r} not found.")
+            if title is not None and title.strip():
+                existing["title"] = title.strip()
+            if content is not None and content.strip():
+                existing["content"] = content.strip()
+            if category is not None and category.strip():
+                existing["category"] = category.strip()
+            if tags is not None:
+                existing["tags"] = [str(t).strip() for t in tags if str(t).strip()]
+            existing["updated_at"] = datetime.now(UTC).isoformat()
+            atomic_write_json(self.path, self._notes)
+            return dict(existing)
+
+    def delete(self, note_id: str) -> bool:
+        """Delete a note by *note_id*."""
+        with self._lock:
+            if note_id not in self._notes:
+                return False
+            del self._notes[note_id]
+            atomic_write_json(self.path, self._notes)
+            return True
+
+
+class TodosStore:
+    """Thread-safe per-agent checklist store at ``<run_dir>/state/todos.json``."""
+
+    def __init__(self, run_dir: Path | str) -> None:
+        self.path = Path(run_dir) / "state" / "todos.json"
+        self._lock = threading.RLock()
+        self._by_agent: dict[str, dict[str, dict[str, Any]]] = {}
+        self._load()
+
+    def _load(self) -> None:
+        if not self.path.is_file():
+            return
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                self._by_agent = {
+                    str(aid): {
+                        str(tid): dict(item)
+                        for tid, item in items.items()
+                        if isinstance(item, dict)
+                    }
+                    for aid, items in raw.items()
+                    if isinstance(items, dict)
+                }
+        except ValueError:
+            self._by_agent = {}
+
+    def create(
+        self,
+        *,
+        agent_id: str,
+        title: str,
+        description: str | None = None,
+        priority: TodoPriority = "medium",
+    ) -> dict[str, Any]:
+        """Add a todo item scoped to *agent_id*."""
+        clean_title = str(title or "").strip()
+        if not clean_title:
+            raise ValueError("Todo title is required.")
+        now = datetime.now(UTC).isoformat()
+        todo_id = f"todo-{uuid.uuid4().hex[:8]}"
+        entry = {
+            "todo_id": todo_id,
+            "agent_id": agent_id,
+            "title": clean_title,
+            "description": clean_optional(description) or "",
+            "priority": priority,
+            "status": "pending",
+            "created_at": now,
+            "updated_at": now,
+        }
+        with self._lock:
+            bucket = self._by_agent.setdefault(agent_id, {})
+            bucket[todo_id] = entry
+            atomic_write_json(self.path, self._by_agent)
+        return dict(entry)
+
+    def list_todos(
+        self,
+        *,
+        agent_id: str,
+        status: TodoStatus | None = None,
+        include_all_agents: bool = False,
+    ) -> list[dict[str, Any]]:
+        """List checklist items for *agent_id* or across all agents."""
+        with self._lock:
+            if include_all_agents:
+                items = [
+                    dict(item)
+                    for bucket in self._by_agent.values()
+                    for item in bucket.values()
+                ]
+            else:
+                items = [dict(item) for item in self._by_agent.get(agent_id, {}).values()]
+        if status is not None:
+            items = [i for i in items if i.get("status") == status]
+        return items
+
+    def update(
+        self,
+        *,
+        agent_id: str,
+        todo_id: str,
+        title: str | None = None,
+        description: str | None = None,
+        status: TodoStatus | None = None,
+        priority: TodoPriority | None = None,
+    ) -> dict[str, Any]:
+        """Update fields on an agent's todo item."""
+        with self._lock:
+            bucket = self._by_agent.get(agent_id, {})
+            existing = bucket.get(todo_id)
+            if existing is None:
+                raise KeyError(f"Todo {todo_id!r} not found for agent {agent_id!r}.")
+            if title is not None and title.strip():
+                existing["title"] = title.strip()
+            if description is not None:
+                existing["description"] = description.strip()
+            if status is not None:
+                existing["status"] = status
+            if priority is not None:
+                existing["priority"] = priority
+            existing["updated_at"] = datetime.now(UTC).isoformat()
+            atomic_write_json(self.path, self._by_agent)
+            return dict(existing)
+
+
+class CoverageStore:
+    """Shared coverage ledger at ``<run_dir>/state/coverage.json`` with immutable history."""
+
+    def __init__(self, run_dir: Path | str) -> None:
+        self.path = Path(run_dir) / "state" / "coverage.json"
+        self._lock = threading.RLock()
+        self._entries: dict[str, dict[str, Any]] = {}
+        self._seq = 1
+        self._load()
+
+    def _load(self) -> None:
+        if not self.path.is_file():
+            return
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+            if isinstance(raw, list):
+                for item in raw:
+                    if isinstance(item, dict) and item.get("coverage_id"):
+                        cid = str(item["coverage_id"])
+                        self._entries[cid] = dict(item)
+                        if cid.startswith("cov-") and cid[4:].isdigit():
+                            self._seq = max(self._seq, int(cid[4:]) + 1)
+        except ValueError:
+            self._entries = {}
+
+    def _persist_locked(self) -> None:
+        atomic_write_json(self.path, list(self._entries.values()))
+
+    def record(
+        self,
+        *,
+        surface: str,
+        outcome: CoverageOutcome,
+        evidence: str,
+        category: str = "general",
+        target: str | None = None,
+        report_id: str | None = None,
+        agent_id: str,
+        agent_name: str,
+        role: str,
+    ) -> dict[str, Any]:
+        """Record a newly tested attack surface or hypothesis in the shared ledger."""
+        clean_surface = str(surface or "").strip()
+        clean_evidence = str(evidence or "").strip()
+        if not clean_surface or not clean_evidence:
+            raise ValueError("Both surface and evidence are required.")
+
+        now = datetime.now(UTC).isoformat()
+        actor = {"agent_id": agent_id, "agent_name": agent_name, "role": role}
+        with self._lock:
+            cid = f"cov-{self._seq:04d}"
+            self._seq += 1
+            entry: dict[str, Any] = {
+                "coverage_id": cid,
+                "surface": clean_surface,
+                "category": (category or "general").strip() or "general",
+                "target": clean_optional(target),
+                "outcome": outcome,
+                "evidence": clean_evidence,
+                "report_id": clean_optional(report_id),
+                "created_by": actor,
+                "updated_by": actor,
+                "created_at": now,
+                "updated_at": now,
+                "history": [
+                    {
+                        "outcome": outcome,
+                        "evidence": clean_evidence,
+                        "report_id": clean_optional(report_id),
+                        "timestamp": now,
+                        **actor,
+                    }
+                ],
+            }
+            self._entries[cid] = entry
+            self._persist_locked()
+            return dict(entry)
+
+    def update(
+        self,
+        coverage_id: str,
+        *,
+        outcome: CoverageOutcome,
+        evidence: str,
+        report_id: str | None = None,
+        agent_id: str,
+        agent_name: str,
+        role: str,
+    ) -> dict[str, Any]:
+        """Update an existing coverage row while appending to its immutable ``history``."""
+        clean_evidence = str(evidence or "").strip()
+        if not clean_evidence:
+            raise ValueError("Updated evidence is required.")
+
+        now = datetime.now(UTC).isoformat()
+        actor = {"agent_id": agent_id, "agent_name": agent_name, "role": role}
+        with self._lock:
+            existing = self._entries.get(coverage_id)
+            if existing is None:
+                raise KeyError(f"Coverage entry {coverage_id!r} not found.")
+            resolved_report = clean_optional(report_id) or existing.get("report_id")
+            history = list(existing.get("history") or [])
+            history.append(
+                {
+                    "outcome": outcome,
+                    "evidence": clean_evidence,
+                    "report_id": resolved_report,
+                    "timestamp": now,
+                    **actor,
+                }
+            )
+            existing["outcome"] = outcome
+            existing["evidence"] = clean_evidence
+            existing["report_id"] = resolved_report
+            existing["updated_by"] = actor
+            existing["updated_at"] = now
+            existing["history"] = history
+            self._persist_locked()
+            return dict(existing)
+
+    def list_entries(
+        self,
+        *,
+        outcome: CoverageOutcome | None = None,
+        category: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """List all shared coverage rows filtered optionally by *outcome* or *category*."""
+        with self._lock:
+            items = list(self._entries.values())
+        if outcome is not None:
+            items = [i for i in items if i.get("outcome") == outcome]
+        if category:
+            cat = category.strip().lower()
+            items = [i for i in items if str(i.get("category") or "").lower() == cat]
+        return [dict(i) for i in items]
+
+
+def _get_store[T](ctx: RunContextWrapper[Any], key: str, cls: type[T]) -> T:
+    inner = ctx.context if isinstance(ctx.context, dict) else {}
+    cache_key = f"_cached_{key}"
+    store = inner.get(key) or inner.get(cache_key)
+    if isinstance(store, cls):
+        return store
+    created = cls(_resolve_run_dir(ctx))  # type: ignore[call-arg]
+    if isinstance(ctx.context, dict):
+        ctx.context[cache_key] = created
+    return created
+
+
+@function_tool
+def create_note(
+    ctx: RunContextWrapper[Any],
+    title: str,
+    content: str,
+    category: str = "general",
+    tags: list[str] | None = None,
+) -> str:
+    """Create a shared note visible to sibling and parent agents in the same mission."""
+    agent_id, agent_name, role = _actor_meta(ctx)
+    try:
+        entry = _get_store(ctx, "notes_store", NotesStore).create(
+            title=title,
+            content=content,
+            category=category,
+            tags=tags,
+            agent_id=agent_id,
+            agent_name=agent_name,
+            role=role,
+        )
+    except ValueError as exc:
+        return json.dumps({"success": False, "error": str(exc)}, ensure_ascii=False)
+    return json.dumps({"success": True, **entry}, ensure_ascii=False)
+
+
+@function_tool
+def list_notes(
+    ctx: RunContextWrapper[Any],
+    category: str | None = None,
+    search: str | None = None,
+) -> str:
+    """List shared notes, optionally filtered by category or search substring."""
+    notes = _get_store(ctx, "notes_store", NotesStore).list_notes(
+        category=clean_optional(category),
+        search=clean_optional(search),
+    )
+    return json.dumps({"success": True, "count": len(notes), "notes": notes}, ensure_ascii=False)
+
+
+@function_tool
+def get_note(ctx: RunContextWrapper[Any], note_id: str) -> str:
+    """Fetch a single shared note by *note_id*."""
+    note = _get_store(ctx, "notes_store", NotesStore).get(note_id.strip())
+    if note is None:
+        return json.dumps({"success": False, "error": f"Note {note_id!r} not found."})
+    return json.dumps({"success": True, **note}, ensure_ascii=False)
+
+
+@function_tool
+def update_note(
+    ctx: RunContextWrapper[Any],
+    note_id: str,
+    title: str | None = None,
+    content: str | None = None,
+    category: str | None = None,
+    tags: list[str] | None = None,
+) -> str:
+    """Update an existing shared note."""
+    try:
+        updated = _get_store(ctx, "notes_store", NotesStore).update(
+            note_id.strip(),
+            title=clean_optional(title),
+            content=clean_optional(content),
+            category=clean_optional(category),
+            tags=tags,
+        )
+    except KeyError as exc:
+        return json.dumps({"success": False, "error": str(exc)}, ensure_ascii=False)
+    return json.dumps({"success": True, **updated}, ensure_ascii=False)
+
+
+@function_tool
+def delete_note(ctx: RunContextWrapper[Any], note_id: str) -> str:
+    """Delete a shared note by *note_id*."""
+    deleted = _get_store(ctx, "notes_store", NotesStore).delete(note_id.strip())
+    if not deleted:
+        return json.dumps({"success": False, "error": f"Note {note_id!r} not found."})
+    return json.dumps({"success": True, "deleted": note_id.strip()}, ensure_ascii=False)
+
+
+@function_tool
+def create_todo(
+    ctx: RunContextWrapper[Any],
+    title: str,
+    description: str | None = None,
+    priority: TodoPriority = "medium",
+) -> str:
+    """Create a checklist task scoped to the calling agent."""
+    agent_id, _, _ = _actor_meta(ctx)
+    try:
+        item = _get_store(ctx, "todos_store", TodosStore).create(
+            agent_id=agent_id,
+            title=title,
+            description=description,
+            priority=priority,
+        )
+    except ValueError as exc:
+        return json.dumps({"success": False, "error": str(exc)}, ensure_ascii=False)
+    return json.dumps({"success": True, **item}, ensure_ascii=False)
+
+
+@function_tool
+def list_todos(
+    ctx: RunContextWrapper[Any],
+    status: TodoStatus | None = None,
+    include_all_agents: bool = False,
+) -> str:
+    """List checklist tasks for this agent (or across all agents when requested)."""
+    agent_id, _, _ = _actor_meta(ctx)
+    items = _get_store(ctx, "todos_store", TodosStore).list_todos(
+        agent_id=agent_id,
+        status=status,
+        include_all_agents=include_all_agents,
+    )
+    return json.dumps({"success": True, "count": len(items), "todos": items}, ensure_ascii=False)
+
+
+@function_tool
+def update_todo(
+    ctx: RunContextWrapper[Any],
+    todo_id: str,
+    title: str | None = None,
+    description: str | None = None,
+    status: TodoStatus | None = None,
+    priority: TodoPriority | None = None,
+) -> str:
+    """Update a todo item belonging to the calling agent."""
+    agent_id, _, _ = _actor_meta(ctx)
+    try:
+        updated = _get_store(ctx, "todos_store", TodosStore).update(
+            agent_id=agent_id,
+            todo_id=todo_id.strip(),
+            title=clean_optional(title),
+            description=description,
+            status=status,
+            priority=priority,
+        )
+    except KeyError as exc:
+        return json.dumps({"success": False, "error": str(exc)}, ensure_ascii=False)
+    return json.dumps({"success": True, **updated}, ensure_ascii=False)
+
+
+@function_tool
+def mark_todo_done(ctx: RunContextWrapper[Any], todo_id: str) -> str:
+    """Mark one of the calling agent's todo items as ``done``."""
+    agent_id, _, _ = _actor_meta(ctx)
+    try:
+        updated = _get_store(ctx, "todos_store", TodosStore).update(
+            agent_id=agent_id,
+            todo_id=todo_id.strip(),
+            status="done",
+        )
+    except KeyError as exc:
+        return json.dumps({"success": False, "error": str(exc)}, ensure_ascii=False)
+    return json.dumps({"success": True, **updated}, ensure_ascii=False)
+
+
+@function_tool
+def record_coverage(
+    ctx: RunContextWrapper[Any],
+    surface: str,
+    outcome: CoverageOutcome,
+    evidence: str,
+    category: str = "general",
+    target: str | None = None,
+    report_id: str | None = None,
+) -> str:
+    """Record a tested surface or follow-up item in the shared coverage ledger."""
+    agent_id, agent_name, role = _actor_meta(ctx)
+    try:
+        entry = _get_store(ctx, "coverage_store", CoverageStore).record(
+            surface=surface,
+            outcome=outcome,
+            evidence=evidence,
+            category=category,
+            target=target,
+            report_id=report_id,
+            agent_id=agent_id,
+            agent_name=agent_name,
+            role=role,
+        )
+    except ValueError as exc:
+        return json.dumps({"success": False, "error": str(exc)}, ensure_ascii=False)
+    return json.dumps({"success": True, **entry}, ensure_ascii=False)
+
+
+@function_tool
+def update_coverage(
+    ctx: RunContextWrapper[Any],
+    coverage_id: str,
+    outcome: CoverageOutcome,
+    evidence: str,
+    report_id: str | None = None,
+) -> str:
+    """Update an existing shared coverage row and append to its audit history."""
+    agent_id, agent_name, role = _actor_meta(ctx)
+    try:
+        entry = _get_store(ctx, "coverage_store", CoverageStore).update(
+            coverage_id.strip(),
+            outcome=outcome,
+            evidence=evidence,
+            report_id=report_id,
+            agent_id=agent_id,
+            agent_name=agent_name,
+            role=role,
+        )
+    except (KeyError, ValueError) as exc:
+        return json.dumps({"success": False, "error": str(exc)}, ensure_ascii=False)
+    return json.dumps({"success": True, **entry}, ensure_ascii=False)
+
+
+@function_tool
+def list_coverage(
+    ctx: RunContextWrapper[Any],
+    outcome: CoverageOutcome | None = None,
+    category: str | None = None,
+) -> str:
+    """List shared coverage ledger entries, optionally filtering by outcome or category."""
+    entries = _get_store(ctx, "coverage_store", CoverageStore).list_entries(
+        outcome=outcome,
+        category=clean_optional(category),
+    )
+    return json.dumps(
+        {"success": True, "count": len(entries), "entries": entries},
+        ensure_ascii=False,
+    )
+
+
+NOTE_TOOLS = [create_note, list_notes, get_note, update_note, delete_note]
+TODO_TOOLS = [create_todo, list_todos, update_todo, mark_todo_done]
+COVERAGE_TOOLS = [record_coverage, update_coverage, list_coverage]
+
+__all__ = [
+    "COVERAGE_TOOLS",
+    "NOTE_TOOLS",
+    "TODO_TOOLS",
+    "CoverageOutcome",
+    "CoverageStore",
+    "NotesStore",
+    "TodoPriority",
+    "TodoStatus",
+    "TodosStore",
+    "create_note",
+    "create_todo",
+    "delete_note",
+    "get_note",
+    "list_coverage",
+    "list_notes",
+    "list_todos",
+    "mark_todo_done",
+    "record_coverage",
+    "update_coverage",
+    "update_note",
+    "update_todo",
+]

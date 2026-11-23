@@ -488,6 +488,7 @@ def test_cli_scan_canonical_run_id_config_passthrough_and_localhost_rewrite(
     tmp_path: Path, monkeypatch: Any
 ) -> None:
     import synapse.cli.main as cli_main_mod
+    import synapse.core.runner as runner_mod
 
     spec_path = tmp_path / "spec.json"
     spec_path.write_text(
@@ -524,6 +525,7 @@ def test_cli_scan_canonical_run_id_config_passthrough_and_localhost_rewrite(
     async def _fake_loop(**kwargs: Any) -> AgentLoopResult:
         run_ctx = kwargs["run_ctx"]
         recorded["ctx_run_id"] = run_ctx.run_id
+        recorded["ctx_role"] = run_ctx.role
         recorded["initial_input"] = kwargs["initial_input"]
         return AgentLoopResult(
             agent_id=run_ctx.agent_id,
@@ -536,8 +538,9 @@ def test_cli_scan_canonical_run_id_config_passthrough_and_localhost_rewrite(
     monkeypatch.setattr(cli_main_mod, "clone_repository", _fake_clone)
     monkeypatch.setattr(session_manager, "create_or_reuse", _fake_create)
     monkeypatch.setattr(session_manager, "cleanup", _fake_cleanup)
-    monkeypatch.setattr(cli_main_mod, "run_agent_loop", _fake_loop)
+    monkeypatch.setattr(runner_mod, "run_agent_loop", _fake_loop)
 
+    run_dir = tmp_path / "run"
     rc = cli_main(
         [
             "scan",
@@ -547,12 +550,13 @@ def test_cli_scan_canonical_run_id_config_passthrough_and_localhost_rewrite(
             "--model",
             "gpt-5",
             "--run-dir",
-            str(tmp_path / "run"),
+            str(run_dir),
             "--no-live",
         ]
     )
     assert rc == 0
     assert load_calls == 1
+    assert recorded["ctx_role"] == "CORE"
     assert recorded["clone_url"] == "https://git.corp.local/acme/demo-repo.git"
     assert (
         recorded["clone_run_id"]
@@ -565,8 +569,109 @@ def test_cli_scan_canonical_run_id_config_passthrough_and_localhost_rewrite(
     assert "http://host.docker.internal:8000" in recorded["initial_input"]
     assert "http://localhost:8000" not in recorded["initial_input"]
     assert "/workspace/api-specs/spec.json" in recorded["initial_input"]
+    assert (run_dir / "penetration_test_report.md").is_file()
+    assert (run_dir / "results.sarif").is_file()
     staging_dir = Path(tempfile.gettempdir()) / "synapse_api_specs" / recorded["create_scan_id"]
     assert not staging_dir.exists()
+
+
+def test_cli_parser_core_default_single_agent_and_renderer_multi_agent(tmp_path: Path) -> None:
+    from synapse.cli.main import _build_parser, _resolve_scan_role
+
+    parser = _build_parser()
+    default_args = parser.parse_args(["scan", "./repo"])
+    assert default_args.role == "CORE"
+    assert default_args.single_agent is False
+    assert _resolve_scan_role(default_args) == "CORE"
+
+    single_args = parser.parse_args(
+        [
+            "scan",
+            "./repo",
+            "--single-agent",
+            "--max-agents",
+            "10",
+            "--max-concurrency",
+            "3",
+            "--no-dedupe",
+        ]
+    )
+    assert single_args.single_agent is True
+    assert _resolve_scan_role(single_args) == "BREACH"
+    assert single_args.max_agents == 10
+    assert single_args.max_concurrency == 3
+    assert single_args.no_dedupe is True
+
+    explicit_core_single = parser.parse_args(["scan", "./repo", "--single-agent", "--role", "CORE"])
+    assert _resolve_scan_role(explicit_core_single) == "CORE"
+
+    bus = MissionEventBus(tmp_path / "ev", run_id="multi-ev")
+    bus.emit(
+        "agent_lifecycle",
+        agent_id="core-root",
+        agent_name="Core",
+        role="CORE",
+        data={"status": "running"},
+    )
+    bus.emit(
+        "agent_lifecycle",
+        agent_id="b1",
+        agent_name="B1",
+        role="BREACH",
+        data={"status": "queued"},
+    )
+    bus.emit(
+        "agent_lifecycle",
+        agent_id="core-root",
+        agent_name="Core",
+        role="CORE",
+        data={"status": "waiting"},
+    )
+    bus.emit(
+        "finding_reported",
+        agent_id="b1",
+        agent_name="B1",
+        role="BREACH",
+        data={
+            "report_id": "vuln-0001",
+            "title": "RCE via SSTI",
+            "severity": "critical",
+            "cvss_score": 9.8,
+            "endpoint": "/render",
+        },
+    )
+    bus.emit(
+        "finding_updated",
+        agent_id="b1",
+        agent_name="B1",
+        role="BREACH",
+        data={
+            "report_id": "vuln-0001",
+            "previous_severity": "critical",
+            "severity": "high",
+            "gate_approved": True,
+        },
+    )
+    bus.emit(
+        "gate_verdict",
+        agent_id="g1",
+        agent_name="GATE",
+        role="GATE",
+        data={"report_id": "vuln-0001", "decision": "approve", "diff_sha256": "abcdef1234567890"},
+    )
+    out = io.StringIO()
+    renderer = RichMissionRenderer(
+        console=Console(file=out, force_terminal=False, width=120),
+        live_footer=False,
+    )
+    for ev in bus.replay_since(0):
+        renderer.handle_event(ev)
+    assert renderer.findings_count == 1
+    assert renderer.severity_counts["critical"] == 0
+    assert renderer.severity_counts["high"] == 1
+    rendered = out.getvalue()
+    assert "RCE via SSTI" in rendered
+    assert "GATE APPROVE" in rendered
 
 
 class _LoadSkillStreamingModel(Model):
