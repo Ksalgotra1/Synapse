@@ -12,6 +12,8 @@ from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 ReasoningEffort = Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"]
 ApiType = Literal["responses", "chat_completions"]
+NetworkPolicyMode = Literal["scoped", "offline", "open"]
+BudgetPolicy = Literal["stop", "pause"]
 
 DEFAULT_MAX_TURNS = 500
 
@@ -170,8 +172,15 @@ class LlmSettings(BaseSettings):
         ge=0,
         alias="LLM_MAX_TOOL_CALLS_PER_TURN",
     )
+    max_budget_usd: float | None = Field(
+        default=None,
+        gt=0,
+        allow_inf_nan=False,
+        alias="SYNAPSE_MAX_BUDGET_USD",
+    )
+    budget_policy: BudgetPolicy = Field(default="stop", alias="SYNAPSE_BUDGET_POLICY")
 
-    @field_validator("api_type", "reasoning_effort", mode="before")
+    @field_validator("api_type", "reasoning_effort", "budget_policy", mode="before")
     @classmethod
     def _normalize_case(cls, value: object) -> object:
         return _lowercase(value)
@@ -286,10 +295,37 @@ class RuntimeSettings(BaseSettings):
         alias="SYNAPSE_IMAGE",
     )
     backend: str = Field(default="docker", alias="SYNAPSE_RUNTIME_BACKEND")
+    network_policy: NetworkPolicyMode = Field(
+        default="scoped",
+        alias="SYNAPSE_NETWORK_POLICY",
+    )
+    allow_registries: bool = Field(default=True, alias="SYNAPSE_ALLOW_REGISTRIES")
+    allow_domains: Annotated[list[str], NoDecode] = Field(
+        default_factory=list,
+        alias="SYNAPSE_ALLOW_DOMAINS",
+    )
+    allow_oob: bool = Field(default=False, alias="SYNAPSE_ALLOW_OOB")
+    enable_raw_sockets: bool = Field(default=False, alias="SYNAPSE_ENABLE_RAW_SOCKETS")
+    docker_network: str | None = Field(
+        default=None,
+        alias="SYNAPSE_DOCKER_SANDBOX_NETWORK",
+    )
+    mcp_config: str | None = Field(default=None, alias="SYNAPSE_MCP_CONFIG")
+    pids_limit: int = Field(default=512, ge=64, alias="SYNAPSE_SANDBOX_PIDS_LIMIT")
     max_context_images: int = Field(default=3, ge=0, alias="SYNAPSE_MAX_CONTEXT_IMAGES")
     max_agents: int = Field(default=25, ge=1, le=200, alias="SYNAPSE_MAX_AGENTS")
     max_concurrency: int = Field(default=6, ge=1, le=32, alias="SYNAPSE_MAX_CONCURRENCY")
     max_agent_depth: int = Field(default=4, ge=1, le=10, alias="SYNAPSE_MAX_AGENT_DEPTH")
+
+    @field_validator("network_policy", mode="before")
+    @classmethod
+    def _normalize_network_policy(cls, value: object) -> object:
+        return _lowercase(value)
+
+    @field_validator("allow_domains", mode="before")
+    @classmethod
+    def _normalize_allow_domains(cls, value: object) -> list[str]:
+        return _parse_key_list(value)
 
 
 class RemediationSettings(BaseSettings):

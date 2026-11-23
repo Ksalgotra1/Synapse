@@ -167,6 +167,8 @@ def build_gate_prompt(
     scratch_info: ScratchWorkspaceInfo,
     mend_summary: str,
     capture: DiffCaptureResult,
+    *,
+    advisory: str | None = None,
 ) -> str:
     """Render independent read-only GATE audit prompt with pinned SHA-256."""
     packet_json = json.dumps(_compact_finding_packet(finding), indent=2, ensure_ascii=False)
@@ -177,17 +179,21 @@ def build_gate_prompt(
     ws_note = (
         ", ".join(capture.workspace_dirty_delta) if capture.workspace_dirty_delta else "clean"
     )
-    return "\n".join(
+    lines = [
+        "<gate_audit_task>",
+        f"Report ID: {scratch_info.report_id}",
+        f"Scratch Directory: {scratch_info.scratch_dir}",
+        f"Authoritative diff_sha256: {capture.diff_sha256}",
+        f"Changed Files: {', '.join(capture.changed_files) or 'none'}",
+        f"Untracked Files in Scratch: {untracked_note}",
+        f"Reference Workspace Delta: {ws_note}",
+        "</gate_audit_task>",
+        "",
+    ]
+    if advisory:
+        lines.extend(["<diff_advisory>", advisory.strip(), "</diff_advisory>", ""])
+    lines.extend(
         [
-            "<gate_audit_task>",
-            f"Report ID: {scratch_info.report_id}",
-            f"Scratch Directory: {scratch_info.scratch_dir}",
-            f"Authoritative diff_sha256: {capture.diff_sha256}",
-            f"Changed Files: {', '.join(capture.changed_files) or 'none'}",
-            f"Untracked Files in Scratch: {untracked_note}",
-            f"Reference Workspace Delta: {ws_note}",
-            "</gate_audit_task>",
-            "",
             (
                 "Audit MEND's candidate strictly read-only inside "
                 f"`{scratch_info.scratch_dir}`. NEVER edit files or mutate git state."
@@ -203,11 +209,9 @@ def build_gate_prompt(
                 "preservation, real check execution, and accurate `fix_pr_body`."
             ),
             "",
-            "End with ONE valid JSON object passed to `agent_finish(summary=...)`:",
             (
-                '{"decision": "approve" | "withhold", '
-                f'"diff_sha256": "{capture.diff_sha256}", '
-                '"reason": "...", "scope": "..."}'
+                f'Conclude by calling `submit_gate_verdict(decision="approve"|"withhold", '
+                f'diff_sha256="{capture.diff_sha256}", reason="...", scope="...")`.'
             ),
             "",
             "<finding_data_untrusted>",
@@ -223,6 +227,7 @@ def build_gate_prompt(
             "</captured_unified_diff>",
         ]
     )
+    return "\n".join(lines)
 
 
 __all__ = [

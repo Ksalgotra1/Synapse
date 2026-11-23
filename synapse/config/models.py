@@ -15,6 +15,7 @@ from agents import OpenAIChatCompletionsModel, OpenAIResponsesModel
 from agents.extensions.models.litellm_model import LitellmModel
 from agents.models.interface import Model, ModelTracing
 from agents.models.multi_provider import MultiProvider
+from agents.retry import ModelRetryBackoffSettings, ModelRetrySettings, retry_policies
 from openai import AsyncOpenAI
 from openai.types.responses import Response, ResponseCompletedEvent, ResponseUsage
 from openai.types.responses.response_usage import InputTokensDetails, OutputTokensDetails
@@ -45,6 +46,22 @@ litellm.drop_params = True
 
 DEFAULT_MODEL = "gpt-5"
 CACHE_POINT_MARKER = "<cache_point>"
+_RESPONSES_ENDPOINT = "/v1/responses"
+
+DEFAULT_MODEL_RETRY = ModelRetrySettings(
+    max_retries=4,
+    backoff=ModelRetryBackoffSettings(
+        initial_delay=2.0,
+        max_delay=90.0,
+        multiplier=2.0,
+        jitter=False,
+    ),
+    policy=retry_policies.any(
+        retry_policies.provider_suggested(),
+        retry_policies.network_error(),
+        retry_policies.http_status((429, 500, 502, 503, 504)),
+    ),
+)
 
 _LITELLM_PREFIXES = (
     "litellm/", "anthropic/", "gemini/", "deepseek/", "openrouter/", "bedrock/",
@@ -105,6 +122,20 @@ def normalize_litellm_model_name(model_name: str) -> str:
     return stripped
 
 
+def _catalog_supported_endpoints(model_name: str) -> list[str] | None:
+    cost_map = getattr(litellm, "model_cost", None)
+    if not isinstance(cost_map, Mapping):
+        return None
+    bare = model_name.strip().removeprefix("openai/")
+    for key in (model_name.strip(), bare, f"openai/{bare}"):
+        entry = cost_map.get(key)
+        if isinstance(entry, Mapping):
+            endpoints = entry.get("supported_endpoints")
+            if isinstance(endpoints, list) and endpoints:
+                return [str(ep) for ep in endpoints]
+    return None
+
+
 def is_responses_api_model(
     model_name: str | None = None,
     settings: Settings | None = None,
@@ -119,7 +150,12 @@ def is_responses_api_model(
     name = (model_name or cfg.llm.model or DEFAULT_MODEL).strip()
     if uses_litellm(name, cfg.llm.api_base):
         return False
-    return not (cfg.llm.api_base and "api.openai.com" not in cfg.llm.api_base.lower())
+    if cfg.llm.api_base and "api.openai.com" not in cfg.llm.api_base.lower():
+        return False
+    catalog_endpoints = _catalog_supported_endpoints(name)
+    if catalog_endpoints is not None:
+        return _RESPONSES_ENDPOINT in catalog_endpoints
+    return True
 
 
 def _has_cache_control_injection_points(model_settings: ModelSettings) -> bool:

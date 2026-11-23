@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from synapse.config.loader import load_settings
+from synapse.core.hooks import MissionBudgetController
 from synapse.core.mission_handle import LiveMissionHandle
 from synapse.core.mission_setup import (
     PreparedMissionTargets,
@@ -38,17 +39,20 @@ from synapse.runtime import session_manager
 from synapse.server.events import MissionEventBus
 from synapse.server.schemas import (
     BlackboardResponse,
+    BudgetUpdateRequest,
     CreateMissionRequest,
     CreatePRRequest,
     CreatePRResponse,
     FindingDetailResponse,
     FindingsListResponse,
     LedgerSummary,
+    MissionBudgetStatusResponse,
     MissionDetailResponse,
     MissionSummaryResponse,
     RemediateAttemptSummary,
     RemediateFindingRequest,
     RemediateFindingResponse,
+    ResumeMissionRequest,
     SteerAgentRequest,
     SteerAgentResponse,
 )
@@ -142,12 +146,62 @@ class MissionManager:
             return candidate
         raise FileNotFoundError(f"Mission {mission_id!r} not found under {root}.")
 
-    def _effective_settings(self, model_override: str | None) -> Settings:
-        if not model_override:
-            return self.settings
-        return self.settings.model_copy(
-            update={"llm": self.settings.llm.model_copy(update={"model": model_override})}
-        )
+    @staticmethod
+    def _mission_llm_updates(
+        model_override: str | None,
+        req: CreateMissionRequest | None,
+    ) -> dict[str, Any]:
+        updates: dict[str, Any] = {}
+        if model_override:
+            updates["model"] = model_override
+        if req is None:
+            return updates
+        if req.max_budget_usd is not None:
+            updates["max_budget_usd"] = req.max_budget_usd
+        if req.budget_policy is not None:
+            updates["budget_policy"] = req.budget_policy
+        return updates
+
+    @staticmethod
+    def _mission_runtime_updates(cfg: Settings, req: CreateMissionRequest | None) -> dict[str, Any]:
+        if req is None:
+            return {}
+        rt_updates: dict[str, Any] = {}
+        for field_name in (
+            "network_policy",
+            "allow_registries",
+            "allow_oob",
+            "enable_raw_sockets",
+            "docker_network",
+        ):
+            val = getattr(req, field_name)
+            if val is not None:
+                rt_updates[field_name] = val
+        if req.allow_domains:
+            rt_updates["allow_domains"] = list(
+                dict.fromkeys([*cfg.runtime.allow_domains, *req.allow_domains])
+            )
+        if req.mcp_config is not None:
+            mcp_path = Path(req.mcp_config).expanduser()
+            if not mcp_path.is_file():
+                raise FileNotFoundError(f"MCP config file not found: {mcp_path}")
+            rt_updates["mcp_config"] = str(mcp_path)
+        return rt_updates
+
+    def _effective_settings(
+        self,
+        model_override: str | None,
+        req: CreateMissionRequest | None = None,
+    ) -> Settings:
+        cfg = self.settings
+        llm_updates = self._mission_llm_updates(model_override, req)
+        rt_updates = self._mission_runtime_updates(cfg, req)
+        updates: dict[str, Any] = {}
+        if llm_updates:
+            updates["llm"] = cfg.llm.model_copy(update=llm_updates)
+        if rt_updates:
+            updates["runtime"] = cfg.runtime.model_copy(update=rt_updates)
+        return cfg.model_copy(update=updates) if updates else cfg
 
     def _allocate_run_id(self, base_id: str) -> tuple[str, Path]:
         candidate_id = base_id
@@ -164,7 +218,7 @@ class MissionManager:
             "BREACH" if req.single_agent and "role" not in req.model_fields_set else req.role
         )
         validated_skills = validate_requested_skills(req.skills, role, max_skills=5)
-        cfg = self._effective_settings(req.model)
+        cfg = self._effective_settings(req.model, req)
         prepared = await prepare_mission_targets(
             req.targets,
             cfg=cfg,
@@ -184,6 +238,10 @@ class MissionManager:
 
         bus = MissionEventBus(run_dir, run_id=run_id)
         ledger = TokenCostLedger(cfg.llm)
+        budget_ctrl = MissionBudgetController(
+            max_budget_usd=cfg.llm.max_budget_usd,
+            budget_policy=cfg.llm.budget_policy,
+        )
         handle = LiveMissionHandle(
             run_id=run_id,
             run_dir=run_dir,
@@ -195,6 +253,7 @@ class MissionManager:
             model_name=(req.model or cfg.llm.model_for_role(role)),
             targets=prepared.scope_targets,
             workspace_mounts=prepared.persisted_mounts,
+            budget_controller=budget_ctrl,
         )
         managed = ManagedMission(mission_id=run_id, run_dir=run_dir, bus=bus, handle=handle)
         self._missions[run_id] = managed
@@ -257,6 +316,7 @@ class MissionManager:
                 local_sources=prepared.local_sources,
                 status_sink=_status_sink,
                 settings=cfg,
+                targets=prepared.scope_targets,
             )
             if session_bundle.get("host_caido_url"):
                 handle.caido_url = str(session_bundle["host_caido_url"])
@@ -586,6 +646,54 @@ class MissionManager:
         with contextlib.suppress(asyncio.CancelledError, Exception):
             await managed.task
         return self._summary_from_live(managed)
+
+    def _require_live_mission(self, mission_id: str) -> ManagedMission:
+        safe_id = validate_safe_identifier(mission_id, label="mission_id")
+        managed = self._missions.get(safe_id)
+        if managed is None or not managed.active:
+            self.resolve_mission_dir(safe_id)
+            raise RuntimeError(f"Mission {safe_id!r} is not currently running.")
+        return managed
+
+    def get_budget_status(self, mission_id: str) -> MissionBudgetStatusResponse:
+        """Return live budget & pause status for an active mission."""
+        managed = self._require_live_mission(mission_id)
+        return MissionBudgetStatusResponse(
+            mission_id=managed.mission_id,
+            **managed.handle.budget_status(),
+        )
+
+    def pause_mission(self, mission_id: str) -> MissionBudgetStatusResponse:
+        """Pause a live mission cleanly before the next LLM request."""
+        managed = self._require_live_mission(mission_id)
+        return MissionBudgetStatusResponse(
+            mission_id=managed.mission_id,
+            **managed.handle.pause(),
+        )
+
+    def resume_mission(
+        self,
+        mission_id: str,
+        req: ResumeMissionRequest,
+    ) -> MissionBudgetStatusResponse:
+        """Resume a paused mission, optionally raising ``max_budget_usd``."""
+        managed = self._require_live_mission(mission_id)
+        return MissionBudgetStatusResponse(
+            mission_id=managed.mission_id,
+            **managed.handle.resume(max_budget_usd=req.max_budget_usd),
+        )
+
+    def update_mission_budget(
+        self,
+        mission_id: str,
+        req: BudgetUpdateRequest,
+    ) -> MissionBudgetStatusResponse:
+        """Update shared mission spend ceiling and optionally resume paused execution."""
+        managed = self._require_live_mission(mission_id)
+        return MissionBudgetStatusResponse(
+            mission_id=managed.mission_id,
+            **managed.handle.set_budget(req.max_budget_usd, auto_resume=req.auto_resume),
+        )
 
     def get_live_bus_or_events_path(self, mission_id: str) -> tuple[MissionEventBus | None, Path]:
         """Return an open live event bus and the mission ``events.jsonl`` path."""

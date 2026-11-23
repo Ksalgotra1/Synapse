@@ -104,9 +104,12 @@ class _FakeDocker:
     def __init__(self) -> None:
         self.containers = _FakeContainers()
         self.images = _FakeImages()
+        self.api = SimpleNamespace(
+            create_endpoint_config=lambda aliases: {"Aliases": list(aliases)},
+        )
 
 
-async def test_synapse_docker_sandbox_client_preserves_entrypoint_and_injects_caps(
+async def test_synapse_docker_sandbox_client_preserves_entrypoint_and_caps(
     monkeypatch,
 ) -> None:
     fake_docker = _FakeDocker()
@@ -117,6 +120,7 @@ async def test_synapse_docker_sandbox_client_preserves_entrypoint_and_injects_ca
     ]
 
     monkeypatch.setenv("SYNAPSE_RUN_ID", "run-42")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-never-in-container")
     container = await client._create_container(
         "synapse-sandbox:latest",
         exposed_ports=(48080,),
@@ -126,13 +130,35 @@ async def test_synapse_docker_sandbox_client_preserves_entrypoint_and_injects_ca
     assert kwargs is not None
     assert "entrypoint" not in kwargs
     assert kwargs["command"] == ["tail", "-f", "/dev/null"]
-    assert "NET_ADMIN" in kwargs["cap_add"]
-    assert "NET_RAW" in kwargs["cap_add"]
+    assert kwargs["cap_drop"] == ["ALL"]
+    assert "no-new-privileges:true" in kwargs["security_opt"]
+    assert kwargs["pids_limit"] == 512
     assert kwargs["extra_hosts"]["host.docker.internal"] == "host-gateway"
     assert kwargs["labels"]["synapse-run-id"] == "run-42"
     assert kwargs["log_config"].config["max-size"] == "50m"
     targets = [m["Target"] for m in kwargs["mounts"]]
     assert targets == ["/workspace/a", "/workspace/a/.git"]
+
+    # Explicit open mode + raw sockets opt-in enables NET_ADMIN / NET_RAW.
+    open_client = SynapseDockerSandboxClient(fake_docker)
+    open_client.synapse_network_policy = "open"
+    open_client.synapse_enable_raw_sockets = True
+    await open_client._create_container("synapse-sandbox:latest", exposed_ports=(48080,))
+    open_kwargs = fake_docker.containers.created_kwargs
+    assert open_kwargs is not None
+    assert "NET_ADMIN" in open_kwargs["cap_add"]
+    assert "NET_RAW" in open_kwargs["cap_add"]
+
+    # Internal network mode omits host ports and passes top-level endpoint aliases.
+    int_client = SynapseDockerSandboxClient(fake_docker)
+    int_client.synapse_internal_network = "synapse-int-1"
+    int_client.synapse_network_aliases = ["synapse-kali"]
+    await int_client._create_container("synapse-sandbox:latest", exposed_ports=(48080,))
+    int_kwargs = fake_docker.containers.created_kwargs
+    assert int_kwargs is not None
+    assert "ports" not in int_kwargs
+    assert int_kwargs["network"] == "synapse-int-1"
+    assert int_kwargs["networking_config"] == {"synapse-int-1": {"Aliases": ["synapse-kali"]}}
 
 
 async def test_caido_bootstrap_handle_shield_and_close() -> None:

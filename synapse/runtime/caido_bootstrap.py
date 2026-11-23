@@ -10,6 +10,8 @@ from typing import TYPE_CHECKING
 
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from agents.sandbox.session import BaseSandboxSession
     from caido_sdk_client import Client
 
@@ -20,6 +22,16 @@ logger = logging.getLogger(__name__)
 _LOGIN_AS_GUEST_BODY = (
     '{"query":"mutation LoginAsGuest { loginAsGuest { token { accessToken } } }"}'
 )
+_CREATE_UPSTREAM_PROXY_HTTP = """
+mutation CreateUpstreamProxyHttp($input: CreateUpstreamProxyHttpInput!) {
+  createUpstreamProxyHttp(input: $input) {
+    proxy {
+      id
+      enabled
+    }
+  }
+}
+"""
 
 
 async def _login_as_guest(
@@ -76,11 +88,42 @@ async def _login_as_guest(
     raise RuntimeError(f"loginAsGuest failed after {attempts} attempts: {last_err}")
 
 
+async def configure_caido_upstream_proxy(
+    client: Client,
+    *,
+    proxy_host: str,
+    proxy_port: int,
+    denylist: Sequence[str] = ("localhost", "127.0.0.1"),
+) -> str:
+    """Configure Caido's upstream HTTP proxy toward the dual-homed egress gateway."""
+    data = await client.graphql.mutation(
+        _CREATE_UPSTREAM_PROXY_HTTP,
+        {
+            "input": {
+                "enabled": True,
+                "connection": {"host": proxy_host, "port": int(proxy_port), "isTLS": False},
+                "allowlist": ["*"],
+                "denylist": list(denylist),
+            }
+        },
+    )
+    proxy_obj = (data.get("createUpstreamProxyHttp") or {}).get("proxy") or {}
+    proxy_id = str(proxy_obj.get("id") or "")
+    logger.info(
+        "Configured Caido HTTP upstream proxy %s -> %s:%s",
+        proxy_id or "?",
+        proxy_host,
+        proxy_port,
+    )
+    return proxy_id
+
+
 async def bootstrap_caido(
     session: BaseSandboxSession,
     *,
     host_url: str,
     container_url: str,
+    upstream_proxy: tuple[str, int] | None = None,
 ) -> Client:
     """Connect to Caido and create + select the ephemeral ``sandbox`` project."""
     from caido_sdk_client import Client, TokenAuthOptions
@@ -97,6 +140,12 @@ async def bootstrap_caido(
             CreateProjectOptions(name="sandbox", temporary=True),
         )
         await client.project.select(project.id)
+        if upstream_proxy is not None:
+            await configure_caido_upstream_proxy(
+                client,
+                proxy_host=upstream_proxy[0],
+                proxy_port=upstream_proxy[1],
+            )
     except BaseException:
         with contextlib.suppress(Exception):
             await client.aclose()

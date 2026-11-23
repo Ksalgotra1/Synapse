@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from synapse.core.agents import AgentCoordinator
+    from synapse.core.hooks import MissionBudgetController
     from synapse.llm.request_log import TokenCostLedger
     from synapse.report.state import ReportState
     from synapse.server.events import MissionEventBus
@@ -118,6 +119,7 @@ class LiveMissionHandle:
     caido_url: str | None = None
     pending_user_prompt: PendingUserPrompt | None = None
     operator_inbox: OperatorInbox = field(default_factory=OperatorInbox)
+    budget_controller: MissionBudgetController | None = None
     root_agent_id: str = "core-root"
     root_agent_name: str = "SYNAPSE Core"
     error: str | None = None
@@ -132,6 +134,7 @@ class LiveMissionHandle:
         todos_store: TodosStore,
         coverage_store: CoverageStore,
         session_bundle: dict[str, Any] | None,
+        budget_controller: MissionBudgetController | None = None,
         root_agent_id: str,
         root_agent_name: str,
     ) -> None:
@@ -143,10 +146,82 @@ class LiveMissionHandle:
         self.todos_store = todos_store
         self.coverage_store = coverage_store
         self.session_bundle = session_bundle
+        if budget_controller is not None:
+            self.budget_controller = budget_controller
         self.root_agent_id = root_agent_id
         self.root_agent_name = root_agent_name
         if session_bundle is not None and session_bundle.get("host_caido_url"):
             self.caido_url = str(session_bundle["host_caido_url"])
+
+    def budget_status(self) -> dict[str, Any]:
+        """Return serialized live budget ceiling, spend, and pause status."""
+        spent = float(self.ledger.snapshot().total_cost_usd)
+        if self.budget_controller is not None:
+            return self.budget_controller.status_dict(spent)
+        return {
+            "paused": False,
+            "pause_reason": None,
+            "max_budget_usd": None,
+            "budget_policy": "stop",
+            "spent_usd": round(spent, 6),
+            "remaining_usd": None,
+            "resume_epoch": 0,
+        }
+
+    def pause(self, reason: str = "Paused by operator") -> dict[str, Any]:
+        """Pause active agents before their next LLM turn cleanly."""
+        if self.budget_controller is None:
+            raise RuntimeError("No live budget controller attached to this mission.")
+        self.budget_controller.pause(reason)
+        status = self.budget_status()
+        self.event_bus.emit(
+            "budget_status",
+            agent_id="mission",
+            agent_name="SYNAPSE",
+            role=self.role,
+            data={"stage": "PAUSED", "message": reason, **status},
+        )
+        return status
+
+    def resume(self, *, max_budget_usd: float | None = None) -> dict[str, Any]:
+        """Lift an active pause (optionally raising budget) and wake waiting agents."""
+        if self.budget_controller is None:
+            raise RuntimeError("No live budget controller attached to this mission.")
+        self.budget_controller.resume(max_budget_usd=max_budget_usd)
+        status = self.budget_status()
+        self.event_bus.emit(
+            "budget_status",
+            agent_id="mission",
+            agent_name="SYNAPSE",
+            role=self.role,
+            data={"stage": "RESUMED", "message": "Mission resumed by operator.", **status},
+        )
+        return status
+
+    def set_budget(
+        self,
+        max_budget_usd: float | None,
+        *,
+        auto_resume: bool = True,
+    ) -> dict[str, Any]:
+        """Update shared mission spend ceiling and optionally resume paused execution."""
+        if self.budget_controller is None:
+            raise RuntimeError("No live budget controller attached to this mission.")
+        self.budget_controller.set_budget(max_budget_usd, auto_resume=auto_resume)
+        status = self.budget_status()
+        limit_txt = f"${max_budget_usd:.2f}" if max_budget_usd is not None else "unlimited"
+        self.event_bus.emit(
+            "budget_status",
+            agent_id="mission",
+            agent_name="SYNAPSE",
+            role=self.role,
+            data={
+                "stage": "UPDATED",
+                "message": f"Mission budget ceiling updated to {limit_txt}.",
+                **status,
+            },
+        )
+        return status
 
     def resolve_caido_url(self) -> str | None:
         """Return latest host-accessible Caido URL once provisioned."""

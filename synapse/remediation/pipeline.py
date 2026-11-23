@@ -34,6 +34,7 @@ from synapse.remediation.scratch import (
     resolve_workspace_subdir_for_finding,
 )
 from synapse.report.writer import atomic_write_json
+from synapse.runtime.egress_policy import offline_policy
 from synapse.tools.agents_graph import extract_gate_verdict_json
 from synapse.tools.blackboard import CoverageStore
 from synapse.tools.registry import build_mission_tools
@@ -217,6 +218,29 @@ def persist_approved_patch(
     return patch_path, meta_path
 
 
+def _diff_blast_radius_advisory(capture: DiffCaptureResult) -> str | None:
+    """Return a non-blocking advisory warning when MEND's diff has a wide blast radius."""
+    file_count = len(capture.changed_files)
+    changed_lines = sum(
+        1
+        for line in capture.unified_diff.splitlines()
+        if (line.startswith("+") and not line.startswith("+++"))
+        or (line.startswith("-") and not line.startswith("---"))
+    )
+    notes: list[str] = []
+    if file_count > 8:
+        notes.append(f"{file_count} files modified (> 8)")
+    if changed_lines > 300:
+        notes.append(f"{changed_lines} diff lines changed (> 300)")
+    if not notes:
+        return None
+    return (
+        "BLAST-RADIUS ADVISORY: Candidate patch is larger than typical localized fixes "
+        f"({'; '.join(notes)}). Inspect carefully to verify every change is strictly required "
+        "by sibling parity/fix correctness rather than unrelated refactoring."
+    )
+
+
 async def _run_gate_once(
     *,
     attempt: int,
@@ -264,32 +288,68 @@ async def _run_gate_once(
         extra={"auto_record_gate_verdict": False},
     )
     gate_session: SQLiteSession = create_agent_session(report_state.run_dir, gate_id)
+    gate_prompt = build_gate_prompt(
+        finding,
+        scratch_info,
+        mend_summary,
+        pre_capture,
+        advisory=_diff_blast_radius_advisory(pre_capture),
+    )
+    egress_client = session_bundle.get("egress_client") if session_bundle is not None else None
     try:
-        gate_res = await run_agent_loop(
-            agent=gate_agent,
-            run_ctx=gate_ctx,
-            initial_input=build_gate_prompt(finding, scratch_info, mend_summary, pre_capture),
-            session_bundle=session_bundle,
-            sqlite_session=gate_session,
-            max_turns=min(max_turns, 60),
-            provider=provider,
-            key_pool=key_pool,
-            require_finish_tool=True,
-        )
+        if egress_client is not None:
+            async with egress_client.phase_policy(offline_policy()):
+                gate_res = await run_agent_loop(
+                    agent=gate_agent,
+                    run_ctx=gate_ctx,
+                    initial_input=gate_prompt,
+                    session_bundle=session_bundle,
+                    sqlite_session=gate_session,
+                    max_turns=min(max_turns, 60),
+                    provider=provider,
+                    key_pool=key_pool,
+                    require_finish_tool=True,
+                )
+        else:
+            gate_res = await run_agent_loop(
+                agent=gate_agent,
+                run_ctx=gate_ctx,
+                initial_input=gate_prompt,
+                session_bundle=session_bundle,
+                sqlite_session=gate_session,
+                max_turns=min(max_turns, 60),
+                provider=provider,
+                key_pool=key_pool,
+                require_finish_tool=True,
+            )
     finally:
         with contextlib.suppress(Exception):
             gate_session.close()
+        if egress_client is not None and event_bus is not None:
+            with contextlib.suppress(Exception):
+                for blk in await egress_client.drain_blocked():
+                    event_bus.emit(
+                        "egress_blocked",
+                        agent_id=gate_id,
+                        agent_name=f"GATE {report_id}",
+                        role="GATE",
+                        data=blk,
+                    )
 
     if gate_res.status != "completed":
         return gate_id, {}, gate_res
 
+    typed_verdict = gate_ctx.extra.get("_gate_verdict")
     raw_summary = _unwrap_finish_summary(gate_res.final_output, gate_ctx.extra)
-    parsed = extract_gate_verdict_json(raw_summary) or {
-        "decision": "withhold",
-        "diff_sha256": "",
-        "reason": f"GATE returned non-JSON verdict: {raw_summary[:200]}",
-        "scope": "invalid verdict payload",
-    }
+    if isinstance(typed_verdict, dict) and "decision" in typed_verdict:
+        parsed = dict(typed_verdict)
+    else:
+        parsed = extract_gate_verdict_json(raw_summary) or {
+            "decision": "withhold",
+            "diff_sha256": "",
+            "reason": f"GATE returned non-JSON verdict: {raw_summary[:200]}",
+            "scope": "invalid verdict payload",
+        }
     return gate_id, parsed, gate_res
 
 

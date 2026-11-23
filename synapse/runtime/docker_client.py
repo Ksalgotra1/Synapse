@@ -5,8 +5,9 @@ from __future__ import annotations
 import contextlib
 import logging
 import os
+import sys
 import uuid
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from agents.sandbox.errors import ExposedPortUnavailableError
 from agents.sandbox.manifest import Manifest
@@ -29,11 +30,50 @@ from docker.utils import parse_repository_tag
 from requests.exceptions import RequestException
 
 
+if TYPE_CHECKING:
+    from synapse.runtime.egress_policy import NetworkPolicyMode
+
+
 logger = logging.getLogger(__name__)
 
 
 _SANDBOX_NETWORK_ENV = "SYNAPSE_DOCKER_SANDBOX_NETWORK"
 _SANDBOX_DEVICES_ENV = "SYNAPSE_DOCKER_SANDBOX_DEVICES"
+_SENSITIVE_CONTAINER_ENV_KEYS = frozenset(
+    {
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "OPENROUTER_API_KEY",
+        "DEEPSEEK_API_KEY",
+        "AZURE_API_KEY",
+        "SYNAPSE_LLM_API_KEY",
+        "SYNAPSE_LLM_API_KEYS",
+        "LLM_API_KEY",
+        "LLM_API_KEYS",
+        "DEDUPE_LLM_API_KEY",
+        "GITHUB_TOKEN",
+        "GITHUB_APP_PRIVATE_KEY",
+        "SYNAPSE_SERVER_API_KEY",
+        "SYNAPSE_EGRESS_TOKEN",
+        "EXA_API_KEY",
+        "PERPLEXITY_API_KEY",
+        "POSTMAN_API_KEY",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+    }
+)
+
+
+def _sanitize_container_environment(env: dict[str, Any] | None) -> dict[str, str] | None:
+    if env is None:
+        return None
+    return {
+        str(k): str(v)
+        for k, v in env.items()
+        if str(k) not in _SENSITIVE_CONTAINER_ENV_KEYS
+    }
 
 
 def _sandbox_network() -> str | None:
@@ -185,16 +225,51 @@ def _append_network_caps(create_kwargs: dict[str, Any]) -> list[str]:
 
 
 class SynapseDockerSandboxClient(DockerSandboxClient):
-    """Custom DockerSandboxClient preserving ``docker-entrypoint.sh`` execution.
-
-    Aligned against ``openai-agents==0.19.x``:
-    - Validates manifest path grants via ``_validate_docker_path_grants``.
-    - Keeps the image ENTRYPOINT intact by supplying ``command=["tail", "-f", "/dev/null"]``.
-    - Injects ``NET_ADMIN`` / ``NET_RAW`` capabilities, ``host.docker.internal`` mapping,
-      log rotation caps, optional cgroup limits, and shallowest-first sorted bind mounts.
-    """
+    """Custom DockerSandboxClient preserving ``docker-entrypoint.sh`` and hardening caps/egress."""
 
     synapse_bind_mounts: list[dict[str, Any]] | None = None
+    synapse_network_policy: NetworkPolicyMode = "scoped"
+    synapse_internal_network: str | None = None
+    synapse_container_name: str | None = None
+    synapse_network_aliases: list[str] | None = None
+    synapse_enable_raw_sockets: bool = False
+    synapse_pids_limit: int = 512
+
+    def _apply_security_and_network(self, create_kwargs: dict[str, Any]) -> None:
+        raw_sockets = (
+            self.synapse_enable_raw_sockets
+            or os.environ.get("SYNAPSE_ENABLE_RAW_SOCKETS", "").strip() == "1"
+        )
+        if self.synapse_container_name:
+            create_kwargs["name"] = self.synapse_container_name
+
+        if self.synapse_network_policy in ("scoped", "offline") and not raw_sockets:
+            create_kwargs["cap_drop"] = ["ALL"]
+            sec_opts = list(create_kwargs.get("security_opt") or [])
+            if "no-new-privileges:true" not in sec_opts:
+                sec_opts.append("no-new-privileges:true")
+            create_kwargs["security_opt"] = sec_opts
+            create_kwargs.setdefault("pids_limit", self.synapse_pids_limit)
+            if sys.platform == "linux" and os.getuid() != 1000:
+                create_kwargs["user"] = f"{os.getuid()}:{os.getgid()}"
+                create_kwargs["group_add"] = ["0"]
+        elif raw_sockets:
+            _append_network_caps(create_kwargs)
+
+        if self.synapse_internal_network:
+            create_kwargs["network"] = self.synapse_internal_network
+            create_kwargs.pop("ports", None)
+            api_obj = getattr(self.docker_client, "api", None)
+            if (
+                self.synapse_network_aliases
+                and api_obj is not None
+                and hasattr(api_obj, "create_endpoint_config")
+            ):
+                ep = api_obj.create_endpoint_config(aliases=list(self.synapse_network_aliases))
+                create_kwargs["networking_config"] = {self.synapse_internal_network: ep}
+        else:
+            create_kwargs.setdefault("extra_hosts", {})["host.docker.internal"] = "host-gateway"
+            _apply_sandbox_network(create_kwargs)
 
     async def _create_container(
         self,
@@ -211,7 +286,8 @@ class SynapseDockerSandboxClient(DockerSandboxClient):
             self.docker_client.images.pull(repo, tag=tag or None, all_tags=False)
 
         assert self.image_exists(image)
-        environment = await manifest.environment.resolve() if manifest else None
+        resolved_env = await manifest.environment.resolve() if manifest else None
+        environment = _sanitize_container_environment(resolved_env)
 
         create_kwargs: dict[str, Any] = {
             "image": image,
@@ -226,10 +302,7 @@ class SynapseDockerSandboxClient(DockerSandboxClient):
                 _docker_port_key(port): ("127.0.0.1", None) for port in exposed_ports
             }
 
-        cap_add = _append_network_caps(create_kwargs)
-        create_kwargs.setdefault("extra_hosts", {})["host.docker.internal"] = "host-gateway"
-
-        _apply_sandbox_network(create_kwargs)
+        self._apply_security_and_network(create_kwargs)
         _apply_sandbox_devices(create_kwargs)
         _apply_resource_limits(create_kwargs)
         _apply_log_limits(create_kwargs)
@@ -249,16 +322,19 @@ class SynapseDockerSandboxClient(DockerSandboxClient):
                 )
 
         logger.debug(
-            "Creating sandbox container: image=%s caps=%s exposed_ports=%s",
+            "Creating sandbox container: image=%s policy=%s caps=%s drop=%s exposed_ports=%s",
             image,
-            cap_add,
+            self.synapse_network_policy,
+            create_kwargs.get("cap_add"),
+            create_kwargs.get("cap_drop"),
             list(exposed_ports),
         )
         container = self.docker_client.containers.create(**create_kwargs)
         logger.info(
-            "Sandbox container created: id=%s image=%s",
+            "Sandbox container created: id=%s image=%s policy=%s",
             container.short_id if hasattr(container, "short_id") else "?",
             image,
+            self.synapse_network_policy,
         )
         return container
 

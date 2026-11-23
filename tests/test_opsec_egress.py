@@ -1,0 +1,473 @@
+"""OpSec egress policy, dual-homed sidecar gateway, and live Docker hardening tests."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import os
+import shutil
+import socket
+import subprocess
+import uuid
+from typing import TYPE_CHECKING, Any
+
+import httpx
+import pytest
+
+from synapse.config.settings import RuntimeSettings, Settings
+from synapse.runtime import egress_gateway, session_manager
+from synapse.runtime.egress_gateway import EgressGatewayServer
+from synapse.runtime.egress_policy import (
+    EgressPolicy,
+    build_egress_policy_for_targets,
+    check_destination,
+    is_blocked_ip,
+    offline_policy,
+)
+from synapse.runtime.egress_sidecar import EgressSidecarClient
+
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+
+def _docker_containers_for_image() -> set[str]:
+    docker_bin = shutil.which("docker")
+    if docker_bin is None:
+        return set()
+    proc = subprocess.run(
+        [docker_bin, "ps", "-aq", "--filter", "ancestor=synapse-sandbox:latest"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return set()
+    return {line.strip() for line in proc.stdout.splitlines() if line.strip()}
+
+
+def _synapse_internal_networks() -> set[str]:
+    docker_bin = shutil.which("docker")
+    if docker_bin is None:
+        return set()
+    proc = subprocess.run(
+        [docker_bin, "network", "ls", "-q", "--filter", "name=synapse-int-"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return set()
+    return {line.strip() for line in proc.stdout.splitlines() if line.strip()}
+
+
+def _docker_and_image_ready() -> bool:
+    docker_bin = shutil.which("docker")
+    if docker_bin is None:
+        return False
+    proc = subprocess.run(
+        [docker_bin, "image", "inspect", "synapse-sandbox:latest"],
+        capture_output=True,
+        check=False,
+    )
+    return proc.returncode == 0
+
+
+def test_egress_policy_ip_blocking_and_ssrf_defenses() -> None:
+    blocked_cases = [
+        "169.254.169.254",
+        "100.100.100.200",
+        "fd00:ec2::254",
+        "::ffff:169.254.169.254",
+        "fe80::1",
+        "fe80::1%eth0",
+        "10.0.0.1",
+        "172.16.0.1",
+        "192.168.1.5",
+        "100.64.0.1",
+        "64:ff9b::1",
+        "127.0.0.1",
+        "::1",
+    ]
+    for ip_str in blocked_cases:
+        blocked, reason = is_blocked_ip(ip_str)
+        assert blocked is True, f"Expected {ip_str} to be blocked"
+        assert reason
+
+    assert is_blocked_ip("93.184.216.34") == (False, None)
+    # Explicit CIDR allowlist permits pinned private IP targets, but IMDS stays forbidden.
+    assert is_blocked_ip("10.1.2.3", allowed_cidrs=["10.1.2.3/32"]) == (False, None)
+    imds_blocked, _ = is_blocked_ip("169.254.169.254", allowed_cidrs=["169.254.0.0/16"])
+    assert imds_blocked is True
+
+
+def test_build_egress_policy_for_targets_surgical_localhost_and_modes() -> None:
+    targets: list[dict[str, Any]] = [
+        {
+            "type": "url",
+            "original": "http://localhost:8000",
+            "details": {"target_url": "http://localhost:8000"},
+        },
+        {
+            "type": "url",
+            "original": "http://127.0.0.1:9000",
+            "details": {"target_url": "http://127.0.0.1:9000"},
+        },
+        {
+            "type": "url",
+            "original": "https://api.example.com",
+            "details": {"target_url": "https://api.example.com"},
+        },
+        {"type": "local_code", "original": "/tmp/my-repo", "details": {}},
+    ]
+    scoped = build_egress_policy_for_targets(
+        targets,
+        mode="scoped",
+        allow_registries=True,
+        allow_domains=["*.partner.test", "10.20.30.40:8443"],
+        allow_oob=False,
+    )
+    assert scoped.mode == "scoped"
+    assert "host.docker.internal:8000" in scoped.allowed_host_ports
+    assert "host.docker.internal:9000" in scoped.allowed_host_ports
+    assert "127.0.0.1/32" not in scoped.allowed_cidrs
+    assert "::1/128" not in scoped.allowed_cidrs
+    assert "api.example.com" in scoped.allowed_domains
+    assert "pypi.org" in scoped.allowed_domains
+    assert "*.partner.test" in scoped.allowed_domains
+    assert "10.20.30.40:8443" in scoped.allowed_host_ports
+
+    assert check_destination("host.docker.internal", 8000, scoped)[0] is True
+    assert check_destination("host.docker.internal", 22, scoped)[0] is False
+    assert check_destination("sub.partner.test", 443, scoped)[0] is True
+    assert check_destination("evil.example", 443, scoped)[0] is False
+    assert check_destination("dns.oast.fun", 443, scoped)[0] is False
+
+    no_reg = build_egress_policy_for_targets(
+        targets,
+        mode="scoped",
+        allow_registries=False,
+        allow_oob=True,
+    )
+    assert check_destination("pypi.org", 443, no_reg)[0] is False
+    assert check_destination("abc.oast.fun", 443, no_reg)[0] is True
+
+    off = offline_policy()
+    assert check_destination("pypi.org", 443, off) == (False, "offline_mode")
+    assert check_destination("evil.example", 443, EgressPolicy(mode="open")) == (True, "open_mode")
+
+
+async def test_egress_gateway_http_connect_host_mismatch_rebinding_and_control(
+    monkeypatch: Any,
+) -> None:
+    async def _handle_echo(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        with contextlib.suppress(OSError, TimeoutError):
+            await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=2.0)
+            body = b"SYNAPSE-ORIGIN-OK"
+            writer.write(
+                (
+                    f"HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\n"
+                    f"Connection: close\r\n\r\n"
+                ).encode("ascii")
+                + body
+            )
+            await writer.drain()
+        with contextlib.suppress(OSError):
+            writer.close()
+
+    origin_port = 18080
+    policy = EgressPolicy(
+        mode="scoped",
+        allowed_domains=["rebind.example"],
+        allowed_host_ports=[f"target.local:{origin_port}"],
+        allowed_cidrs=["127.0.0.1/32"],
+    )
+    gw = EgressGatewayServer(
+        policy=policy,
+        internal_host="127.0.0.1",
+        bridge_host="127.0.0.1",
+        proxy_port=0,
+        control_port=0,
+        caido_port=0,
+        control_token="tok-secret-123",
+    )
+
+    loop = asyncio.get_running_loop()
+    orig_getaddrinfo = loop.getaddrinfo
+    echo_tasks: list[asyncio.Task[None]] = []
+
+    async def _fake_getaddrinfo(
+        host: Any,
+        port: Any,
+        *,
+        family: int = 0,
+        type: int = 0,  # noqa: A002
+        proto: int = 0,
+        flags: int = 0,
+    ) -> list[Any]:
+        if host == "target.local":
+            return [(2, 1, 6, "", ("127.0.0.1", int(port)))]
+        if host == "rebind.example":
+            return [(2, 1, 6, "", ("169.254.169.254", int(port)))]
+        return await orig_getaddrinfo(
+            host, port, family=family, type=type, proto=proto, flags=flags
+        )
+
+    orig_open_connection = asyncio.open_connection
+
+    async def _socketpair_streams() -> tuple[
+        tuple[asyncio.StreamReader, asyncio.StreamWriter],
+        tuple[asyncio.StreamReader, asyncio.StreamWriter],
+    ]:
+        s_client, s_srv = socket.socketpair()
+        s_client.settimeout(0.0)
+        s_srv.settimeout(0.0)
+        return (
+            await orig_open_connection(sock=s_client),
+            await orig_open_connection(sock=s_srv),
+        )
+
+    async def _fake_open_connection(
+        host: str,
+        port: int,
+        **_kwargs: Any,
+    ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        assert host == "127.0.0.1" and port == origin_port
+        client, (sr, sw) = await _socketpair_streams()
+        echo_tasks.append(asyncio.create_task(_handle_echo(sr, sw)))
+        return client
+
+    monkeypatch.setattr(loop, "getaddrinfo", _fake_getaddrinfo)
+    monkeypatch.setattr(egress_gateway.asyncio, "open_connection", _fake_open_connection)
+
+    async def _proxy_exchange(raw_req: bytes) -> bytes:
+        (cr, cw), (sr, sw) = await _socketpair_streams()
+        srv_task = asyncio.create_task(gw._handle_proxy_client(sr, sw))
+        cw.write(raw_req)
+        await cw.drain()
+        if cw.can_write_eof():
+            cw.write_eof()
+        resp = await asyncio.wait_for(cr.read(), timeout=5.0)
+        cw.close()
+        await asyncio.wait_for(srv_task, timeout=5.0)
+        return resp
+
+    async def _control_exchange(
+        method: str,
+        path: str,
+        *,
+        headers: dict[str, str] | None = None,
+        body: bytes = b"",
+    ) -> tuple[int, dict[str, Any]]:
+        hdr_lines = [f"{method} {path} HTTP/1.1", "Host: control.local"]
+        for k, v in (headers or {}).items():
+            if k.lower() in ("host", "content-length", "connection"):
+                continue
+            hdr_lines.append(f"{k}: {v}")
+        if body:
+            hdr_lines.append(f"Content-Length: {len(body)}")
+        hdr_lines.append("Connection: close")
+        raw_req = ("\r\n".join(hdr_lines) + "\r\n\r\n").encode("latin-1") + body
+
+        (cr, cw), (sr, sw) = await _socketpair_streams()
+        srv_task = asyncio.create_task(gw._handle_control_client(sr, sw))
+        cw.write(raw_req)
+        await cw.drain()
+        raw_resp = await asyncio.wait_for(cr.read(), timeout=5.0)
+        cw.close()
+        await asyncio.wait_for(srv_task, timeout=5.0)
+        head_b, _, body_b = raw_resp.partition(b"\r\n\r\n")
+        status_code = int(head_b.split(b"\r\n", 1)[0].split()[1])
+        return status_code, json.loads(body_b.decode("utf-8"))
+
+    # 1. Allowed HTTP forward -> 200
+    ok_resp = await _proxy_exchange(
+        f"GET http://target.local:{origin_port}/hello HTTP/1.1\r\n"
+        "Host: target.local\r\nProxy-Connection: keep-alive\r\n\r\n".encode("ascii")
+    )
+    assert b"200 OK" in ok_resp
+    assert b"SYNAPSE-ORIGIN-OK" in ok_resp
+
+    # 2. CONNECT tunnel -> 200 Connection Established + tunneled body
+    (cr, cw), (sr, sw) = await _socketpair_streams()
+    tun_task = asyncio.create_task(gw._handle_proxy_client(sr, sw))
+    cw.write(
+        f"CONNECT target.local:{origin_port} HTTP/1.1\r\n"
+        f"Host: target.local:{origin_port}\r\n\r\n".encode("ascii")
+    )
+    await cw.drain()
+    connect_head = await asyncio.wait_for(cr.readuntil(b"\r\n\r\n"), timeout=5.0)
+    assert b"200 Connection Established" in connect_head
+    cw.write(b"GET /tun HTTP/1.1\r\nHost: target.local\r\nConnection: close\r\n\r\n")
+    await cw.drain()
+    tun_body = await asyncio.wait_for(cr.read(), timeout=5.0)
+    assert b"SYNAPSE-ORIGIN-OK" in tun_body
+    cw.close()
+    await asyncio.wait_for(tun_task, timeout=5.0)
+
+    # 3. Denied domain -> 403
+    denied_domain = await _proxy_exchange(
+        b"GET http://evil.example/secret HTTP/1.1\r\nHost: evil.example\r\n\r\n"
+    )
+    assert b"403 Forbidden" in denied_domain
+
+    # 4. Anti-DNS-rebinding -> 403
+    rebound = await _proxy_exchange(
+        b"GET http://rebind.example/latest/meta-data/ HTTP/1.1\r\nHost: rebind.example\r\n\r\n"
+    )
+    assert b"403 Forbidden" in rebound
+    assert b"dns_rebinding_blocked" in rebound
+
+    # 5. Host header mismatch -> 403
+    mismatch = await _proxy_exchange(
+        f"GET http://target.local:{origin_port}/ HTTP/1.1\r\n"
+        "Host: evil.example\r\nConnection: close\r\n\r\n".encode("ascii")
+    )
+    assert b"403 Forbidden" in mismatch
+    assert b"Host mismatch" in mismatch
+
+    # 6. Control API Bearer auth + EgressSidecarClient phase_policy roundtrip
+    unauth_code, _ = await _control_exchange("GET", "/policy")
+    assert unauth_code == 401
+
+    def _mock_control_transport() -> httpx.MockTransport:
+        async def _dispatch(request: httpx.Request) -> httpx.Response:
+            path_q = request.url.raw_path.decode("ascii")
+            code, payload = await _control_exchange(
+                request.method,
+                path_q,
+                headers=dict(request.headers),
+                body=request.content,
+            )
+            return httpx.Response(code, json=payload)
+
+        return httpx.MockTransport(_dispatch)
+
+    orig_async_client = httpx.AsyncClient
+
+    def _patched_async_client(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
+        kwargs["transport"] = _mock_control_transport()
+        return orig_async_client(*args, **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", _patched_async_client)
+    ctrl_client = EgressSidecarClient(control_url="http://control.local", token="tok-secret-123")
+    await ctrl_client.wait_ready(timeout_s=2.0)
+    blocked = await ctrl_client.drain_blocked()
+    hosts_blocked = {b["host"] for b in blocked}
+    assert {"evil.example", "rebind.example", "target.local"} <= hosts_blocked
+
+    async with ctrl_client.phase_policy(offline_policy()):
+        assert (await ctrl_client.get_policy()).mode == "offline"
+        off_resp = await _proxy_exchange(
+            f"GET http://target.local:{origin_port}/hello HTTP/1.1\r\n"
+            "Host: target.local\r\n\r\n".encode("ascii")
+        )
+        assert b"403 Forbidden" in off_resp
+    assert (await ctrl_client.get_policy()).mode == "scoped"
+    if echo_tasks:
+        await asyncio.gather(*echo_tasks, return_exceptions=True)
+
+
+@pytest.mark.docker
+async def test_docker_scoped_egress_zero_caps_and_zero_leaks(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    if not _docker_and_image_ready() and os.environ.get("SYNAPSE_REQUIRE_DOCKER") != "1":
+        pytest.skip("Docker or synapse-sandbox:latest image unavailable in current environment")
+
+    before_containers = _docker_containers_for_image()
+    before_nets = _synapse_internal_networks()
+    scan_id = f"opsec-{uuid.uuid4().hex[:8]}"
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-secret-do-not-leak")
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp-test-secret-do-not-leak")
+
+    local_repo = tmp_path / "app"
+    local_repo.mkdir()
+    (local_repo / "app.py").write_text("print('ok')\n", encoding="utf-8")
+
+    cfg = Settings(runtime=RuntimeSettings(network_policy="scoped", allow_registries=False))
+    bundle: dict[str, Any] | None = None
+    try:
+        bundle = await session_manager.create_or_reuse(
+            scan_id,
+            image="synapse-sandbox:latest",
+            local_sources=[{"source_path": str(local_repo), "workspace_subdir": "app"}],
+            settings=cfg,
+            targets=[],
+        )
+        session = bundle["session"]
+        egress_client = bundle["egress_client"]
+        assert egress_client is not None
+        await bundle["caido_client"].get()
+
+        # 1. Zero Linux capabilities, no-new-privileges, no sudo, zero leaked host secrets.
+        sec_res = await session.exec(
+            "bash",
+            "-lc",
+            "grep -E 'CapEff|NoNewPrivs' /proc/self/status && env",
+            timeout=15,
+        )
+        sec_out = (sec_res.stdout or b"").decode("utf-8", errors="replace")
+        assert "CapEff:\t0000000000000000" in sec_out
+        assert "NoNewPrivs:\t1" in sec_out
+        assert "sk-test-secret-do-not-leak" not in sec_out
+        assert "ghp-test-secret-do-not-leak" not in sec_out
+
+        sudo_res = await session.exec("sudo", "id", timeout=10)
+        assert sudo_res.exit_code != 0
+
+        # 2. Direct --noproxy internet traffic fails because container uses --internal network.
+        direct_res = await session.exec(
+            "curl", "--noproxy", "*", "-sS", "-m", "3", "http://1.1.1.1/", timeout=10
+        )
+        assert direct_res.exit_code != 0
+
+        # 3. Non-allowlisted domain through Caido -> blocked by egress sidecar & drained cleanly.
+        blocked_res = await session.exec(
+            "curl",
+            "-sS",
+            "-m",
+            "6",
+            "-x",
+            "http://127.0.0.1:48080",
+            "-w",
+            "\n%{http_code}",
+            "http://disallowed-opsec-check.invalid/",
+            timeout=15,
+        )
+        blocked_out = (blocked_res.stdout or b"").decode("utf-8", errors="replace")
+        assert blocked_res.exit_code != 0 or blocked_out.strip().endswith(("403", "502"))
+        drained = await egress_client.drain_blocked()
+        assert any("disallowed-opsec-check.invalid" in str(ev.get("host")) for ev in drained)
+
+        # 4. Loopback whitebox service stays reachable via Caido with NO_PROXY cleared.
+        local_http = await session.exec(
+            "python3",
+            "-c",
+            (
+                "import http.server, socketserver, threading, subprocess; "
+                "h = http.server.SimpleHTTPRequestHandler; "
+                "s = socketserver.TCPServer(('127.0.0.1', 0), h); "
+                "p = s.server_address[1]; "
+                "t = threading.Thread(target=s.serve_forever, daemon=True); t.start(); "
+                "out = subprocess.check_output(['env', 'NO_PROXY=', 'no_proxy=', 'curl', '-sS', "
+                "'-o', '/dev/null', '-w', '%{http_code}', '-x', 'http://127.0.0.1:48080', "
+                "f'http://127.0.0.1:{p}/'], text=True); print('LOCAL_STATUS=' + out); s.shutdown()"
+            ),
+            timeout=20,
+        )
+        assert "LOCAL_STATUS=200" in (local_http.stdout or b"").decode("utf-8", errors="replace")
+
+        # 5. Live GATE offline cutover works cleanly and restores scoped policy.
+        async with egress_client.phase_policy(offline_policy()):
+            assert (await egress_client.get_policy()).mode == "offline"
+        assert (await egress_client.get_policy()).mode == "scoped"
+    finally:
+        if bundle is not None:
+            await session_manager.cleanup(scan_id)
+
+    assert _docker_containers_for_image() == before_containers
+    assert _synapse_internal_networks() == before_nets

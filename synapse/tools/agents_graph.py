@@ -71,6 +71,9 @@ def extract_gate_verdict_json(raw: str) -> dict[str, Any] | None:
         if isinstance(parsed, dict):
             if "decision" in parsed:
                 return parsed
+            nested_verdict = parsed.get("verdict")
+            if isinstance(nested_verdict, dict) and "decision" in nested_verdict:
+                return nested_verdict
             nested = parsed.get("summary")
             if isinstance(nested, dict) and "decision" in nested:
                 return nested
@@ -262,6 +265,113 @@ async def stop_agent(
     )
 
 
+def _record_gate_verdict_to_state(
+    inner: dict[str, Any],
+    *,
+    verdict: dict[str, Any],
+    agent_id: str,
+    agent_name: str,
+    report_state: ReportState | None,
+    bound_report_id: str | None,
+) -> None:
+    if report_state is None or not inner.get("auto_record_gate_verdict", True):
+        return
+    target_report = clean_optional(verdict.get("report_id")) or bound_report_id
+    if not target_report:
+        return
+    decision_norm = str(verdict.get("decision") or "").strip().lower()
+    decision: Literal["approve", "withhold"] = (
+        "approve" if decision_norm == "approve" else "withhold"
+    )
+    report_state.record_gate_verdict(
+        target_report,
+        decision=decision,
+        diff_sha256=str(verdict.get("diff_sha256") or ""),
+        reason=str(verdict.get("reason") or ""),
+        scope=str(verdict.get("scope") or ""),
+        reviewer_agent_id=agent_id,
+        reviewer_agent_name=agent_name,
+    )
+
+
+@function_tool
+def submit_gate_verdict(
+    ctx: RunContextWrapper[Any],
+    decision: Literal["approve", "withhold"],
+    diff_sha256: str,
+    reason: str,
+    scope: str = "",
+    report_id: str | None = None,
+) -> str:
+    """Submit the structured GATE remediation verdict and conclude review."""
+    inner, agent_id, agent_name, role = _actor_meta(ctx)
+    if role != "GATE":
+        return json.dumps(
+            {
+                "success": False,
+                "error": "submit_gate_verdict is restricted to GATE reviewers.",
+            },
+            ensure_ascii=False,
+        )
+
+    decision_norm = str(decision).strip().lower()
+    if decision_norm not in ("approve", "withhold"):
+        return json.dumps(
+            {
+                "success": False,
+                "error": 'decision must be "approve" or "withhold".',
+            },
+            ensure_ascii=False,
+        )
+    clean_reason = str(reason or "").strip()
+    if not clean_reason:
+        return json.dumps(
+            {"success": False, "error": "reason cannot be empty."},
+            ensure_ascii=False,
+        )
+    clean_sha = str(diff_sha256 or "").strip()
+    if decision_norm == "approve" and not clean_sha:
+        return json.dumps(
+            {
+                "success": False,
+                "error": 'diff_sha256 is required when decision="approve".',
+            },
+            ensure_ascii=False,
+        )
+
+    coordinator = inner.get("coordinator")
+    report_state: ReportState | None = inner.get("report_state")
+    bound_report_id = clean_optional(inner.get("report_id"))
+    if coordinator is not None and bound_report_id is None:
+        node = coordinator.get_node(agent_id) if hasattr(coordinator, "get_node") else None
+        if node is not None:
+            bound_report_id = clean_optional(getattr(node, "report_id", None))
+
+    verdict: dict[str, Any] = {
+        "decision": decision_norm,
+        "diff_sha256": clean_sha,
+        "reason": clean_reason,
+        "scope": str(scope or "").strip(),
+        "report_id": clean_optional(report_id) or bound_report_id,
+    }
+    _record_gate_verdict_to_state(
+        inner,
+        verdict=verdict,
+        agent_id=agent_id,
+        agent_name=agent_name,
+        report_state=report_state,
+        bound_report_id=bound_report_id,
+    )
+    serialized = json.dumps(verdict, ensure_ascii=False)
+    if isinstance(ctx.context, dict):
+        ctx.context["_gate_verdict"] = verdict
+        ctx.context["_finish_summary"] = serialized
+    return json.dumps(
+        {"status": "finished", "success": True, "verdict": verdict},
+        ensure_ascii=False,
+    )
+
+
 @function_tool
 def agent_finish(
     ctx: RunContextWrapper[Any],
@@ -315,21 +425,17 @@ def agent_finish(
                     },
                     ensure_ascii=False,
                 )
-        elif report_state is not None and inner.get("auto_record_gate_verdict", True):
-            target_report = clean_optional(verdict.get("report_id")) or bound_report_id
-            if target_report:
-                decision: Literal["approve", "withhold"] = (
-                    "approve" if decision_norm == "approve" else "withhold"
-                )
-                report_state.record_gate_verdict(
-                    target_report,
-                    decision=decision,
-                    diff_sha256=str(verdict.get("diff_sha256") or ""),
-                    reason=str(verdict.get("reason") or ""),
-                    scope=str(verdict.get("scope") or ""),
-                    reviewer_agent_id=agent_id,
-                    reviewer_agent_name=agent_name,
-                )
+        else:
+            if isinstance(ctx.context, dict):
+                ctx.context["_gate_verdict"] = verdict
+            _record_gate_verdict_to_state(
+                inner,
+                verdict=verdict,
+                agent_id=agent_id,
+                agent_name=agent_name,
+                report_state=report_state,
+                bound_report_id=bound_report_id,
+            )
 
     if isinstance(ctx.context, dict):
         ctx.context["_finish_summary"] = clean_summary
@@ -415,6 +521,7 @@ __all__ = [
     "finish_scan",
     "send_message_to_agent",
     "stop_agent",
+    "submit_gate_verdict",
     "view_agent_graph",
     "wait_for_agents",
 ]

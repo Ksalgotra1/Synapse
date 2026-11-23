@@ -557,6 +557,7 @@ class SynapseTUIApp(App[int]):
                 local_sources=prepared.local_sources,
                 status_sink=_status_sink,
                 settings=cfg,
+                targets=prepared.scope_targets,
             )
             self._warm_session_bundle = session_bundle
             if session_bundle.get("host_caido_url"):
@@ -1171,6 +1172,68 @@ class SynapseTUIApp(App[int]):
             force_publish="--force-publish" in flags,
         )
 
+    def _handle_pause_slash(self) -> None:
+        if self.live_handle is None:
+            self._log_operator_notice("Pause", "No active live mission handle.")
+            return
+        try:
+            st = self.live_handle.pause()
+            self._log_operator_notice(
+                "Paused",
+                f"Mission paused (spent ${st['spent_usd']:.4f}). Use /resume to continue.",
+            )
+        except (RuntimeError, ValueError) as exc:
+            self._log_operator_notice("Pause Failed", str(exc), kind="finding")
+
+    def _handle_resume_slash(self, args: list[str]) -> None:
+        if self.live_handle is None:
+            self._log_operator_notice("Resume", "No active live mission handle.")
+            return
+        new_budget: float | None = None
+        if args:
+            try:
+                new_budget = float(args[0].lstrip("$"))
+            except ValueError:
+                self._log_operator_notice("Usage", "/resume [new_budget_usd]", kind="finding")
+                return
+        try:
+            st = self.live_handle.resume(max_budget_usd=new_budget)
+            lim = (
+                f"${st['max_budget_usd']:.2f}"
+                if st["max_budget_usd"] is not None
+                else "unlimited"
+            )
+            self._log_operator_notice("Resumed", f"Mission resumed (budget ceiling: {lim}).")
+        except (RuntimeError, ValueError) as exc:
+            self._log_operator_notice("Resume Failed", str(exc), kind="finding")
+
+    def _handle_budget_slash(self, args: list[str]) -> None:
+        if self.live_handle is None:
+            self._log_operator_notice("Budget", "No active live mission handle.")
+            return
+        if not args:
+            st = self.live_handle.budget_status()
+            lim = (
+                f"${st['max_budget_usd']:.2f}"
+                if st["max_budget_usd"] is not None
+                else "unlimited"
+            )
+            msg = (
+                f"Spent ${st['spent_usd']:.4f} / {lim} "
+                f"(policy={st['budget_policy']}, paused={st['paused']})"
+            )
+            self._log_operator_notice("Budget Status", msg)
+            return
+        try:
+            amount = float(args[0].lstrip("$"))
+            st = self.live_handle.set_budget(amount, auto_resume=True)
+            self._log_operator_notice(
+                "Budget Updated",
+                f"Shared budget limit set to ${st['max_budget_usd']:.2f}.",
+            )
+        except (RuntimeError, ValueError) as exc:
+            self._log_operator_notice("Budget Failed", str(exc), kind="finding")
+
     def _handle_steer_slash(self, args: list[str], raw_tail: str) -> None:
         if len(args) < 2:
             self._log_operator_notice("Usage", "/steer <agent_id> <message>")
@@ -1207,10 +1270,14 @@ class SynapseTUIApp(App[int]):
         sync_handlers: dict[str, Callable[[], Any]] = {
             "help": lambda: self._log_operator_notice(
                 "Slash Commands",
-                "/agents  /steer <id> <msg>  /stop <id>  /findings [id]  "
-                "/remediate <id|all>  /pr <id> [--publish] [--draft] [--force-publish]  "
-                "/threat-model  /coverage  /caido  /notes  /verbose  /theme [name]",
+                "/agents  /steer <id> <msg>  /stop <id>  /pause  /resume [usd]  /budget <usd>  "
+                "/findings [id]  /remediate <id|all>  /pr <id> [--publish] [--draft] "
+                "[--force-publish]  /threat-model  /coverage  /caido  /notes  /verbose  "
+                "/theme [name]",
             ),
+            "pause": self._handle_pause_slash,
+            "resume": lambda: self._handle_resume_slash(args),
+            "budget": lambda: self._handle_budget_slash(args),
             "agents": lambda: self._log_operator_notice(
                 "Agents",
                 "\n".join(

@@ -31,7 +31,7 @@ from synapse.tools.proxy import PROXY_TOOLS
 
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Collection, Sequence
 
     from agents.agent import ToolsToFinalOutputFunction
     from agents.run_context import RunContextWrapper
@@ -73,15 +73,20 @@ def _parse_tool_json(raw: Any) -> dict[str, Any] | None:
     return parsed if isinstance(parsed, dict) else None
 
 
-def _build_tool_use_behavior(finish_tool_name: str) -> ToolsToFinalOutputFunction[Any]:
+def _build_tool_use_behavior(
+    finish_tool_names: str | Collection[str],
+) -> ToolsToFinalOutputFunction[Any]:
     """Stop loop cleanly on confirmed finish tools or an active ``wait_for_agents`` block."""
+    accepted_finish = (
+        {finish_tool_names} if isinstance(finish_tool_names, str) else set(finish_tool_names)
+    )
 
     async def _check_final_output(
         _ctx: RunContextWrapper[Any],
         tool_results: list[FunctionToolResult],
     ) -> ToolsToFinalOutputResult:
         for result in tool_results:
-            if result.tool.name == finish_tool_name:
+            if result.tool.name in accepted_finish:
                 parsed = _parse_tool_json(result.output)
                 if parsed is None or parsed.get("success") is not False:
                     return ToolsToFinalOutputResult(
@@ -314,6 +319,7 @@ def build_synapse_agent(
     is_diff_scoped: bool = False,
     model_name: str | None = None,
     extra_tools: Sequence[Tool] | None = None,
+    mcp_servers: Sequence[Any] | None = None,
     extra_context: str | None = None,
     settings: Settings | None = None,
     # The Kali sandbox image already runs non-root as USER pentester; running injected sessions
@@ -377,14 +383,21 @@ def build_synapse_agent(
     )
 
     tools = [_with_coerced_arguments(t) for t in raw_tools]
+    scoped_mcp = list(mcp_servers) if (mcp_servers and role in ("CORE", "BREACH")) else []
+    finish_names = (
+        frozenset({"submit_gate_verdict", "agent_finish"})
+        if role == "GATE"
+        else frozenset({finish_tool.name})
+    )
 
     agent = SandboxAgent(
         name=name,
         model=target_model,
         instructions=system_prompt,
         tools=tools,
+        mcp_servers=scoped_mcp,
         capabilities=capabilities,
-        tool_use_behavior=_build_tool_use_behavior(finish_tool.name),
+        tool_use_behavior=_build_tool_use_behavior(finish_names),
         run_as=run_as,
     )
     preloaded_names = resolve_preloaded_skill_names(

@@ -27,6 +27,7 @@ if TYPE_CHECKING:
     from agents.models.interface import ModelProvider
 
     from synapse.config.settings import Settings
+    from synapse.core.hooks import MissionBudgetController
     from synapse.llm.reasoning_stream import KeyPoolManager
     from synapse.llm.request_log import RequestLogger, TokenCostLedger
     from synapse.report.state import ReportState
@@ -164,6 +165,9 @@ class AgentCoordinator:
         max_concurrency: int | None = None,
         max_agent_depth: int | None = None,
         run_as: str | None = None,
+        mcp_servers: Sequence[Any] = (),
+        mcp_notes: str | None = None,
+        budget_controller: MissionBudgetController | None = None,
     ) -> None:
         self.run_id = run_id
         self.run_dir = Path(run_dir)
@@ -195,6 +199,9 @@ class AgentCoordinator:
         self.max_concurrency = max_concurrency or settings.runtime.max_concurrency
         self.max_agent_depth = max_agent_depth or settings.runtime.max_agent_depth
         self.run_as = run_as
+        self.mcp_servers = list(mcp_servers)
+        self.mcp_notes = mcp_notes
+        self.budget_controller = budget_controller
         self._has_web_search = has_web_search_credentials(settings)
 
         self._lock = threading.RLock()
@@ -398,6 +405,8 @@ class AgentCoordinator:
             is_diff_scoped=self.is_diff_scoped,
             model_name=self.model_override,
             extra_tools=extra_tools,
+            mcp_servers=self.mcp_servers if role == "BREACH" else (),
+            extra_context=self.mcp_notes if role == "BREACH" else None,
             settings=self.settings,
             run_as=self.run_as,
             interactive=self.interactive,
@@ -481,6 +490,8 @@ class AgentCoordinator:
                     coverage_store=self.coverage_store,
                     interactive=self.interactive,
                     user_input_callback=self.user_input_callback,
+                    budget_controller=self.budget_controller,
+                    is_root=False,
                     report_id=node.report_id,
                     disable_dedupe=self.disable_dedupe,
                 )

@@ -18,16 +18,19 @@ from synapse.server.events import MissionEventBus
 from synapse.server.manager import MissionManager
 from synapse.server.schemas import (
     BlackboardResponse,
+    BudgetUpdateRequest,
     CreateMissionRequest,
     CreatePRRequest,
     CreatePRResponse,
     FindingDetailResponse,
     FindingsListResponse,
     HealthResponse,
+    MissionBudgetStatusResponse,
     MissionDetailResponse,
     MissionSummaryResponse,
     RemediateFindingRequest,
     RemediateFindingResponse,
+    ResumeMissionRequest,
     SteerAgentRequest,
     SteerAgentResponse,
 )
@@ -141,6 +144,60 @@ def _register_mission_routes(app: FastAPI, mgr: MissionManager, auth_dep: Any) -
     async def cancel_mission(mission_id: str) -> MissionSummaryResponse:
         try:
             return await mgr.cancel_mission(mission_id)
+        except Exception as exc:
+            raise _http_error_from_exception(exc) from exc
+
+    @app.get(
+        "/api/missions/{mission_id}/budget",
+        response_model=MissionBudgetStatusResponse,
+        dependencies=[Depends(auth_dep)],
+        tags=["missions"],
+    )
+    async def get_mission_budget(mission_id: str) -> MissionBudgetStatusResponse:
+        try:
+            return mgr.get_budget_status(mission_id)
+        except Exception as exc:
+            raise _http_error_from_exception(exc) from exc
+
+    @app.post(
+        "/api/missions/{mission_id}/pause",
+        response_model=MissionBudgetStatusResponse,
+        dependencies=[Depends(auth_dep)],
+        tags=["missions"],
+    )
+    async def pause_mission(mission_id: str) -> MissionBudgetStatusResponse:
+        try:
+            return mgr.pause_mission(mission_id)
+        except Exception as exc:
+            raise _http_error_from_exception(exc) from exc
+
+    @app.post(
+        "/api/missions/{mission_id}/resume",
+        response_model=MissionBudgetStatusResponse,
+        dependencies=[Depends(auth_dep)],
+        tags=["missions"],
+    )
+    async def resume_mission(
+        mission_id: str,
+        req: ResumeMissionRequest | None = None,
+    ) -> MissionBudgetStatusResponse:
+        try:
+            return mgr.resume_mission(mission_id, req or ResumeMissionRequest())
+        except Exception as exc:
+            raise _http_error_from_exception(exc) from exc
+
+    @app.post(
+        "/api/missions/{mission_id}/budget",
+        response_model=MissionBudgetStatusResponse,
+        dependencies=[Depends(auth_dep)],
+        tags=["missions"],
+    )
+    async def update_mission_budget(
+        mission_id: str,
+        req: BudgetUpdateRequest,
+    ) -> MissionBudgetStatusResponse:
+        try:
+            return mgr.update_mission_budget(mission_id, req)
         except Exception as exc:
             raise _http_error_from_exception(exc) from exc
 

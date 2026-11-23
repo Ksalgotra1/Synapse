@@ -501,6 +501,47 @@ class RichMissionRenderer:
             badge.append("\n" + text)
             self._print(badge)
 
+    def _handle_control_or_policy_event(self, event: MissionEvent) -> None:
+        etype = event.type
+        if etype == "operator_message":
+            self.flush_all()
+            msg = str(event.data.get("message") or "")
+            woke = " (woke agent)" if event.data.get("woke_recipient") else ""
+            target_label = event.agent_name or event.agent_id
+            self._print(Text(f"> [OPERATOR -> {target_label}]{woke} {msg}", style="bold blue"))
+        elif etype == "user_input_requested":
+            self.flush_all()
+            prompt_txt = str(event.data.get("prompt") or "")
+            self._print(
+                Text(
+                    f"⚡ [INPUT REQUESTED · {event.role} {event.agent_name}] {prompt_txt}",
+                    style="bold yellow",
+                )
+            )
+        elif etype == "egress_blocked":
+            self.flush_all()
+            host = str(event.data.get("host") or "")
+            port = event.data.get("port")
+            dest = f"{host}:{port}" if port else host
+            reason = str(event.data.get("reason") or "blocked")
+            self._print(
+                Text(
+                    f"⊘ [Egress Blocked · {event.role} {event.agent_name}] {dest} ({reason})",
+                    style="bold red",
+                )
+            )
+        elif etype == "budget_status":
+            self.flush_all()
+            stage = str(event.data.get("stage") or "NOTICE").upper()
+            msg = str(event.data.get("message") or "")
+            style = "bold red" if stage in ("CRITICAL", "EXCEEDED") else "bold yellow"
+            self._print(Text(f"💰 [Budget · {stage}] {msg}", style=style))
+        elif etype == "mission_status":
+            msg = str(event.data.get("message") or event.data.get("status") or "")
+            if msg:
+                self._last_phase = msg
+                self._print(Text(f"● {msg}", style="bold cyan"))
+
     def handle_event(self, event: MissionEvent) -> None:
         """Process one ``MissionEvent`` and update terminal output & footer state."""
         etype = event.type
@@ -532,26 +573,8 @@ class RichMissionRenderer:
             "pr_status",
         ):
             self._render_report_event(event)
-        elif etype == "operator_message":
-            self.flush_all()
-            msg = str(event.data.get("message") or "")
-            woke = " (woke agent)" if event.data.get("woke_recipient") else ""
-            target_label = event.agent_name or event.agent_id
-            self._print(Text(f"> [OPERATOR -> {target_label}]{woke} {msg}", style="bold blue"))
-        elif etype == "user_input_requested":
-            self.flush_all()
-            prompt_txt = str(event.data.get("prompt") or "")
-            self._print(
-                Text(
-                    f"⚡ [INPUT REQUESTED · {event.role} {event.agent_name}] {prompt_txt}",
-                    style="bold yellow",
-                )
-            )
-        elif etype == "mission_status":
-            msg = str(event.data.get("message") or event.data.get("status") or "")
-            if msg:
-                self._last_phase = msg
-                self._print(Text(f"● {msg}", style="bold cyan"))
+        else:
+            self._handle_control_or_policy_event(event)
 
     async def consume(self, bus: MissionEventBus, *, since_id: int = 0) -> None:
         """Consume all events from *bus* starting after *since_id* until closed."""
