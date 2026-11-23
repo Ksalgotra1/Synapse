@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import math
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -42,6 +43,7 @@ from synapse.skills import validate_requested_skills
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from synapse.config.settings import Settings
     from synapse.skills import RoleType
 
 
@@ -139,6 +141,56 @@ def _add_scan_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -
         choices=list(AVAILABLE_THEMES),
         help="Color theme when running with --tui",
     )
+    scan.add_argument(
+        "--network-policy",
+        choices=["scoped", "offline", "open"],
+        default=None,
+        help="Container outbound egress policy (default: scoped)",
+    )
+    scan.add_argument(
+        "--no-registries",
+        action="store_true",
+        help="Disallow default PyPI/npm/Go/GitHub/APT domains in scoped mode",
+    )
+    scan.add_argument(
+        "--allow-domain",
+        action="append",
+        default=None,
+        help="Additional allowed outbound domain, wildcard, or host:port",
+    )
+    scan.add_argument(
+        "--allow-oob",
+        action="store_true",
+        help="Allow default OAST/interactsh domains in scoped mode",
+    )
+    scan.add_argument(
+        "--enable-raw-sockets",
+        action="store_true",
+        help="Permit CAP_NET_RAW/CAP_NET_ADMIN for Nmap SYN scans",
+    )
+    scan.add_argument(
+        "--docker-network",
+        default=None,
+        help="Attach sandbox container to an existing companion Docker network",
+    )
+    scan.add_argument(
+        "--mcp-config",
+        type=Path,
+        default=None,
+        help="Path to optional read-only MCP server JSON config",
+    )
+    scan.add_argument(
+        "--max-budget",
+        type=float,
+        default=None,
+        help="Maximum shared mission LLM spend in USD before stop/pause",
+    )
+    scan.add_argument(
+        "--budget-policy",
+        choices=["stop", "pause"],
+        default=None,
+        help="Behavior when max budget is reached (default: stop)",
+    )
 
 
 def _add_post_scan_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
@@ -201,6 +253,57 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _build_llm_cli_overrides(args: argparse.Namespace) -> dict[str, Any]:
+    llm_updates: dict[str, Any] = {}
+    if getattr(args, "model", None):
+        llm_updates["model"] = args.model
+    raw_budget = getattr(args, "max_budget", None)
+    if raw_budget is not None:
+        val = float(raw_budget)
+        if not math.isfinite(val) or val <= 0:
+            raise ValueError("--max-budget must be a finite number greater than 0.")
+        llm_updates["max_budget_usd"] = val
+    if getattr(args, "budget_policy", None):
+        llm_updates["budget_policy"] = args.budget_policy
+    return llm_updates
+
+
+def _build_runtime_cli_overrides(cfg: Settings, args: argparse.Namespace) -> dict[str, Any]:
+    rt_updates: dict[str, Any] = {}
+    if getattr(args, "network_policy", None):
+        rt_updates["network_policy"] = args.network_policy
+    if bool(getattr(args, "no_registries", False)):
+        rt_updates["allow_registries"] = False
+    extra_domains = _parse_skills(getattr(args, "allow_domain", None))
+    if extra_domains:
+        merged_domains = [*cfg.runtime.allow_domains, *extra_domains]
+        rt_updates["allow_domains"] = list(dict.fromkeys(merged_domains))
+    if bool(getattr(args, "allow_oob", False)):
+        rt_updates["allow_oob"] = True
+    if bool(getattr(args, "enable_raw_sockets", False)):
+        rt_updates["enable_raw_sockets"] = True
+    if getattr(args, "docker_network", None):
+        rt_updates["docker_network"] = str(args.docker_network).strip() or None
+    raw_mcp = getattr(args, "mcp_config", None)
+    if raw_mcp is not None:
+        mcp_path = Path(raw_mcp).expanduser()
+        if not mcp_path.is_file():
+            raise FileNotFoundError(f"MCP config file not found: {mcp_path}")
+        rt_updates["mcp_config"] = str(mcp_path)
+    return rt_updates
+
+
+def _apply_scan_cli_overrides(cfg: Settings, args: argparse.Namespace) -> Settings:
+    llm_updates = _build_llm_cli_overrides(args)
+    rt_updates = _build_runtime_cli_overrides(cfg, args)
+    updates: dict[str, Any] = {}
+    if llm_updates:
+        updates["llm"] = cfg.llm.model_copy(update=llm_updates)
+    if rt_updates:
+        updates["runtime"] = cfg.runtime.model_copy(update=rt_updates)
+    return cfg.model_copy(update=updates) if updates else cfg
+
+
 def _validate_scan_args(args: argparse.Namespace, role: RoleType) -> list[str]:
     if int(args.max_turns) <= 0:
         raise ValueError("--max-turns must be a positive integer.")
@@ -260,9 +363,7 @@ def _print_summary_table(console: Console, result: ScanRunResult) -> None:
 
 
 async def _run_scan(args: argparse.Namespace, console: Console) -> int:
-    cfg = load_settings()
-    if args.model:
-        cfg = cfg.model_copy(update={"llm": cfg.llm.model_copy(update={"model": args.model})})
+    cfg = _apply_scan_cli_overrides(load_settings(), args)
     role = _resolve_scan_role(args)
     validated_skills = _validate_scan_args(args, role)
 
@@ -325,6 +426,7 @@ async def _run_scan(args: argparse.Namespace, console: Console) -> int:
             local_sources=prepared.local_sources,
             status_sink=_status_sink,
             settings=cfg,
+            targets=prepared.scope_targets,
         )
 
         scan_result = await run_synapse_scan(
@@ -412,9 +514,7 @@ def _run_async_command(
 
 
 def _run_scan_tui(args: argparse.Namespace) -> int:
-    cfg = load_settings()
-    if args.model:
-        cfg = cfg.model_copy(update={"llm": cfg.llm.model_copy(update={"model": args.model})})
+    cfg = _apply_scan_cli_overrides(load_settings(), args)
     role = _resolve_scan_role(args)
     validated_skills = _validate_scan_args(args, role)
     targets_info = classify_targets(list(args.targets), cfg=cfg)

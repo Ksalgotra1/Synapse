@@ -358,6 +358,8 @@ RUN python3 -m venv /app/.venv && \
     chmod +x /home/pentester/.local/bin/jwt_tool
 
 COPY --chown=pentester:pentester synapse/tools/proxy/caido_api.py /opt/synapse-python/caido_api.py
+COPY --chown=pentester:pentester synapse/runtime/egress_policy.py /opt/synapse-python/egress_policy.py
+COPY --chown=pentester:pentester synapse/runtime/egress_gateway.py /opt/synapse-python/egress_gateway.py
 ENV PYTHONPATH=/opt/synapse-python
 
 # Persist tool and venv PATH entries inside login shells (`bash -lc`) which source /etc/profile.
@@ -365,6 +367,23 @@ RUN echo 'export PATH="/home/pentester/go/bin:/home/pentester/.local/bin:/home/p
     echo 'export PATH="/home/pentester/go/bin:/home/pentester/.local/bin:/home/pentester/.npm-global/bin:/app/.venv/bin:$PATH"' >> /home/pentester/.profile
 
 USER root
+ARG EXTRA_STACKS=""
+RUN set -eux; \
+    if [ -n "${EXTRA_STACKS}" ]; then \
+        PKGS=""; \
+        for stack in $(printf '%s' "${EXTRA_STACKS}" | tr ',' ' '); do \
+            case "${stack}" in \
+                java) PKGS="${PKGS} default-jdk-headless maven gradle" ;; \
+                ruby) PKGS="${PKGS} ruby-full bundler" ;; \
+                php) PKGS="${PKGS} php-cli composer" ;; \
+                rust) PKGS="${PKGS} cargo rustc" ;; \
+                *) echo "Unknown EXTRA_STACKS entry: ${stack}" >&2; exit 1 ;; \
+            esac; \
+        done; \
+        if [ -n "${PKGS}" ]; then \
+            apt-get update && apt-get install -y --no-install-recommends ${PKGS} && rm -rf /var/lib/apt/lists/*; \
+        fi; \
+    fi
 # Kali's npm global config skips lifecycle scripts by default, leaving @ast-grep/cli
 # on its JS fallback shim and tree-sitter-cli without its native binary. Finalize
 # both here while the build-time /usr/local/bin/curl wrapper is still active.
@@ -401,9 +420,53 @@ RUN set -eux; \
     psql --version; \
     test -s /usr/share/dirb/wordlists/common.txt; \
     test -s /home/pentester/tools/wordlists/dirb/common.txt; \
-    /app/.venv/bin/python -c "import caido_api, hypothesis, flask_unsign, websockets, aiohttp"
+    /app/.venv/bin/python -c "import caido_api, egress_policy, egress_gateway, hypothesis, flask_unsign, websockets, aiohttp"
 RUN rm -f /usr/local/bin/curl
 ENV NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt
+
+# Bake proxy environment, Chromium NSS Root CA trust, remove NOPASSWD sudo, and grant
+# OpenShift-style group-0 permissions so zero-privilege Linux UIDs run without sudo.
+RUN set -eux; \
+    printf '%s\n' \
+        'export http_proxy=http://127.0.0.1:48080' \
+        'export https_proxy=http://127.0.0.1:48080' \
+        'export HTTP_PROXY=http://127.0.0.1:48080' \
+        'export HTTPS_PROXY=http://127.0.0.1:48080' \
+        'export ALL_PROXY=http://127.0.0.1:48080' \
+        'export NO_PROXY=localhost,127.0.0.1' \
+        'export REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt' \
+        'export SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt' \
+        'export NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt' \
+        > /etc/profile.d/proxy.sh; \
+    printf '%s\n' \
+        'http_proxy=http://127.0.0.1:48080' \
+        'https_proxy=http://127.0.0.1:48080' \
+        'HTTP_PROXY=http://127.0.0.1:48080' \
+        'HTTPS_PROXY=http://127.0.0.1:48080' \
+        'ALL_PROXY=http://127.0.0.1:48080' \
+        'NO_PROXY=localhost,127.0.0.1' \
+        'REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt' \
+        'SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt' \
+        'NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt' \
+        > /etc/environment; \
+    printf '%s\n' \
+        'use_proxy=yes' \
+        'http_proxy=http://127.0.0.1:48080' \
+        'https_proxy=http://127.0.0.1:48080' \
+        > /etc/wgetrc; \
+    chmod 0644 /etc/profile.d/proxy.sh /etc/environment /etc/wgetrc; \
+    grep -qxF ". /etc/profile.d/proxy.sh" /home/pentester/.bashrc || echo ". /etc/profile.d/proxy.sh" >> /home/pentester/.bashrc; \
+    grep -qxF ". /etc/profile.d/proxy.sh" /home/pentester/.zshrc 2>/dev/null || echo ". /etc/profile.d/proxy.sh" >> /home/pentester/.zshrc; \
+    mkdir -p /home/pentester/.pki/nssdb && chown -R pentester:pentester /home/pentester/.pki; \
+    certutil -N -d sql:/home/pentester/.pki/nssdb --empty-password; \
+    certutil -A -n "SYNAPSE Testing Root CA" -t "C,," -i /app/certs/ca.crt -d sql:/home/pentester/.pki/nssdb; \
+    chown -R pentester:pentester /home/pentester/.pki /home/pentester/.bashrc /home/pentester/.zshrc; \
+    gpasswd -d pentester sudo >/dev/null 2>&1 || true; \
+    sed -i '/^pentester[[:space:]]/d' /etc/sudoers; \
+    chgrp -R 0 /home/pentester /app/certs /workspace; \
+    chmod -R g=u /home/pentester /app/certs; \
+    chmod -R g+rwX /workspace
+
 COPY containers/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 RUN chmod +x /usr/local/bin/docker-entrypoint.sh
 

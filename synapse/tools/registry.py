@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from typing import TYPE_CHECKING
 
-from synapse.tools.agents_graph import AGENT_GRAPH_TOOLS
+from synapse.tools.agents_graph import AGENT_GRAPH_TOOLS, submit_gate_verdict
 from synapse.tools.nullish import clean_optional
 from synapse.tools.reporting import (
     REPORTING_TOOLS,
@@ -114,7 +114,7 @@ def build_mission_tools(
         return _dedupe_tools(tools)
 
     # GATE is strictly read-only: no mutation, reporting write, or child delegation tools.
-    return _dedupe_tools([get_report, list_reports])
+    return _dedupe_tools([get_report, list_reports, submit_gate_verdict])
 
 
 __all__ = ["build_mission_tools", "has_web_search_credentials"]

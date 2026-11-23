@@ -12,6 +12,7 @@ from synapse.agent.prompt import render_scope_prompt
 from synapse.config.loader import load_settings
 from synapse.config.models import (
     DEFAULT_MODEL,
+    DEFAULT_MODEL_RETRY,
     is_responses_api_model,
     normalize_litellm_model_name,
     uses_litellm,
@@ -136,6 +137,7 @@ def make_model_settings(
         extra_headers=_build_extra_headers(cfg, target_model),
         extra_body=extra_body,
         extra_args=prompt_cache_extra_args(target_model, cfg, role=role),
+        retry=DEFAULT_MODEL_RETRY,
     )
 
 

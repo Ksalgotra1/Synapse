@@ -702,4 +702,4 @@ def test_build_mission_tools_role_and_flag_composition() -> None:
     assert "create_vulnerability_report" not in mend_names
 
     gate_names = {t.name for t in build_mission_tools(role="GATE")}
-    assert gate_names == {"get_report", "list_reports"}
+    assert gate_names == {"get_report", "list_reports", "submit_gate_verdict"}

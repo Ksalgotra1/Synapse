@@ -8,11 +8,13 @@ import io
 import json
 import logging
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from agents import RunConfig, Runner, SQLiteSession
+from agents.exceptions import ModelRefusalError
 from agents.items import MessageOutputItem, ToolCallItem, ToolCallOutputItem
 from agents.run_config import CallModelData, ModelInputData
 from agents.sandbox import SandboxRunConfig
@@ -21,15 +23,27 @@ from agents.stream_events import RawResponsesStreamEvent, RunItemStreamEvent
 from synapse.agent.factory import get_agent_preloaded_skills, get_agent_tool_flags
 from synapse.config.loader import load_settings
 from synapse.config.models import DEFAULT_MODEL, SynapseProvider
+from synapse.config.tool_call_ids import CALL_ITEM_TYPES, OUTPUT_ITEM_TYPES
+from synapse.core.hooks import (
+    BudgetExceededError,
+    BudgetPausedError,
+    MissionBudgetController,
+    SubagentBudgetReservedError,
+    UsageBudgetHooks,
+)
 from synapse.core.inputs import make_model_settings
 from synapse.core.sessions import scrub_context_images
 from synapse.llm.compaction import is_context_overflow, maybe_compact_session
 from synapse.llm.reasoning_stream import (
     KeyPoolManager,
+    ProviderRefusalError,
     extract_retry_after,
     extract_stream_deltas,
+    extract_structured_refusal,
     failure_text,
     is_content_policy_error,
+    is_executor_shutdown_error,
+    is_image_rejection_error,
     is_transient_model_error,
     rewrite_history_neutral_framing,
 )
@@ -89,6 +103,10 @@ class AgentRunContext:
     interactive: bool = False
     user_input_callback: Any = None
     operator_inbox: OperatorInbox | None = None
+    budget_controller: MissionBudgetController | None = None
+    is_root: bool = True
+    soft_turn_limit: int | None = None
+    supports_images: bool = True
     report_id: str | None = None
     disable_dedupe: bool = False
     loaded_skills: set[str] = field(default_factory=set)
@@ -105,6 +123,11 @@ class AgentRunContext:
             "role": self.role,
             "caido_client": self.caido_client,
             "event_bus": self.event_bus,
+            "ledger": self.ledger,
+            "budget_controller": self.budget_controller,
+            "is_root": self.is_root,
+            "soft_turn_limit": self.soft_turn_limit,
+            "max_turns": self.extra.get("_max_turns"),
             "settings": self.settings,
             "coordinator": self.coordinator,
             "report_state": self.report_state,
@@ -268,6 +291,66 @@ def _record_completed_usage(
         )
 
 
+def _strip_dangling_calls(items: list[Any]) -> list[Any]:
+    matched_output_ids: set[str] = set()
+    for item in items:
+        if isinstance(item, Mapping) and item.get("type") in OUTPUT_ITEM_TYPES:
+            call_id = item.get("call_id") or item.get("id")
+            if call_id is not None:
+                matched_output_ids.add(str(call_id))
+
+    sanitized: list[Any] = []
+    dropped_any_call = False
+    for item in items:
+        if isinstance(item, Mapping) and item.get("type") in CALL_ITEM_TYPES:
+            call_id = item.get("call_id") or item.get("id")
+            if call_id is not None and str(call_id) not in matched_output_ids:
+                dropped_any_call = True
+                continue
+        sanitized.append(item)
+
+    if dropped_any_call:
+        while (
+            sanitized
+            and isinstance(sanitized[-1], Mapping)
+            and sanitized[-1].get("type") == "reasoning"
+        ):
+            sanitized.pop()
+    return sanitized
+
+
+async def _salvage_stream_to_session(
+    sqlite_session: SQLiteSession | None,
+    pre_run_items: list[Any],
+    stream_res: Any,
+    agent_id: str,
+) -> None:
+    """Persist partial streamed history cleanly so paused/crashed turns keep progress."""
+    if sqlite_session is None or stream_res is None:
+        return
+    try:
+        replay = list(stream_res.to_input_list())
+    except Exception:
+        logger.debug("Could not extract salvage items for %s", agent_id, exc_info=True)
+        return
+    has_prefix = (
+        bool(pre_run_items)
+        and len(replay) >= len(pre_run_items)
+        and replay[: len(pre_run_items)] == pre_run_items
+    )
+    desired = replay if has_prefix else [*pre_run_items, *replay]
+    if len(desired) <= len(pre_run_items):
+        return
+    cleaned = _strip_dangling_calls(desired)
+    if not cleaned:
+        return
+    try:
+        await sqlite_session.clear_session()
+        await sqlite_session.add_items(cleaned)
+    except Exception:
+        logger.debug("Salvaging partial history failed for %s", agent_id, exc_info=True)
+
+
 async def _rewrite_session_neutral(sqlite_session: SQLiteSession) -> None:
     items = await sqlite_session.get_items()
     rewritten = rewrite_history_neutral_framing(items)
@@ -339,6 +422,7 @@ async def _attempt_recovery(
     *,
     attempt: int,
     cfg: Settings,
+    run_ctx: AgentRunContext,
     sqlite_session: SQLiteSession | None,
     policy_retried: bool,
     pool: KeyPoolManager,
@@ -347,6 +431,17 @@ async def _attempt_recovery(
     """Return ``(should_retry, next_policy_retried, next_input)`` for an execution error."""
     if attempt >= _MAX_TRANSIENT_ATTEMPTS:
         return False, policy_retried, None
+
+    if is_image_rejection_error(exc) and not run_ctx.extra.get("_images_stripped_retried"):
+        if sqlite_session is not None:
+            await scrub_context_images(sqlite_session, max_images=0)
+        run_ctx.supports_images = False
+        run_ctx.extra["_images_stripped_retried"] = True
+        return (
+            True,
+            policy_retried,
+            "Continue without image inputs (multimodal image parts were removed).",
+        )
 
     if (
         is_context_overflow(exc)
@@ -359,8 +454,12 @@ async def _attempt_recovery(
             "Continue your assessment from the compacted session history.",
         )
 
-    if is_content_policy_error(exc) and not policy_retried and sqlite_session is not None:
-        await _rewrite_session_neutral(sqlite_session)
+    if (
+        isinstance(exc, (ProviderRefusalError, ModelRefusalError))
+        or is_content_policy_error(exc)
+    ) and not policy_retried:
+        if sqlite_session is not None:
+            await _rewrite_session_neutral(sqlite_session)
         return True, True, "Continue the authorized defensive security verification cleanly."
 
     if is_transient_model_error(exc):
@@ -384,9 +483,16 @@ async def _attempt_recovery(
     return False, policy_retried, None
 
 
+def _finish_tools_for_role(role: str) -> frozenset[str]:
+    if role == "CORE":
+        return frozenset({"finish_scan"})
+    if role == "GATE":
+        return frozenset({"submit_gate_verdict", "agent_finish"})
+    return frozenset({"agent_finish"})
+
+
 def _is_confirmed_finish(tool_name: str, output_text: str, role: str) -> bool:
-    expected = "finish_scan" if role == "CORE" else "agent_finish"
-    if tool_name != expected:
+    if tool_name not in _finish_tools_for_role(role):
         return False
     try:
         parsed = json.loads(output_text)
@@ -395,28 +501,15 @@ def _is_confirmed_finish(tool_name: str, output_text: str, role: str) -> bool:
     return not isinstance(parsed, dict) or parsed.get("success") is not False
 
 
-async def _stream_single_attempt(
+async def _drain_stream_events(
+    stream_res: Any,
     *,
-    agent: SandboxAgent[Any],
-    current_input: str,
     run_ctx: AgentRunContext,
-    run_cfg: RunConfig,
-    sqlite_session: SQLiteSession | None,
-    max_turns: int,
     model_name: str,
     call_id_to_name: dict[str, str],
     turn_started: float,
-) -> tuple[Any, bool]:
-    """Run one streamed Runner execution and forward reasoning/tool/usage events."""
+) -> bool:
     finish_confirmed = False
-    stream_res = Runner.run_streamed(
-        agent,
-        input=current_input,
-        context=run_ctx.to_tool_context(),
-        max_turns=max_turns,
-        run_config=run_cfg,
-        session=sqlite_session,
-    )
     async for stream_event in stream_res.stream_events():
         if isinstance(stream_event, RawResponsesStreamEvent):
             r_delta, t_delta = extract_stream_deltas(stream_event)
@@ -447,6 +540,81 @@ async def _stream_single_attempt(
                 tname = call_id_to_name.get(str(item.call_id or ""), "")
                 if _is_confirmed_finish(tname, str(item.output), run_ctx.role):
                     finish_confirmed = True
+    return finish_confirmed
+
+
+async def _stream_single_attempt(
+    *,
+    agent: SandboxAgent[Any],
+    current_input: str,
+    run_ctx: AgentRunContext,
+    run_cfg: RunConfig,
+    sqlite_session: SQLiteSession | None,
+    max_turns: int,
+    model_name: str,
+    call_id_to_name: dict[str, str],
+    turn_started: float,
+    hooks: UsageBudgetHooks | None = None,
+) -> tuple[Any, bool]:
+    """Run one streamed Runner execution and forward reasoning/tool/usage events."""
+    finish_confirmed = False
+    pre_run_items = list(await sqlite_session.get_items()) if sqlite_session is not None else []
+    tool_ctx = run_ctx.to_tool_context()
+    stream_res = Runner.run_streamed(
+        agent,
+        input=current_input,
+        context=tool_ctx,
+        max_turns=max_turns,
+        hooks=hooks,
+        run_config=run_cfg,
+        session=sqlite_session,
+    )
+    try:
+        try:
+            finish_confirmed = await _drain_stream_events(
+                stream_res,
+                run_ctx=run_ctx,
+                model_name=model_name,
+                call_id_to_name=call_id_to_name,
+                turn_started=turn_started,
+            )
+        except RuntimeError as rt_exc:
+            if not is_executor_shutdown_error(rt_exc):
+                raise
+            logger.warning(
+                "Ignoring LiteLLM end-of-stream shutdown race for %s: %s",
+                run_ctx.agent_id,
+                rt_exc,
+            )
+            return getattr(stream_res, "final_output", None), finish_confirmed
+    except (BudgetPausedError, SubagentBudgetReservedError, BudgetExceededError):
+        await _salvage_stream_to_session(
+            sqlite_session, pre_run_items, stream_res, run_ctx.agent_id
+        )
+        raise
+    except Exception:
+        await _salvage_stream_to_session(
+            sqlite_session, pre_run_items, stream_res, run_ctx.agent_id
+        )
+        raise
+    finally:
+        for sync_key in ("_gate_verdict", "_finish_summary"):
+            if sync_key in tool_ctx:
+                run_ctx.extra[sync_key] = tool_ctx[sync_key]
+
+    loop_exc = getattr(stream_res, "run_loop_exception", None)
+    if loop_exc is not None:
+        await _salvage_stream_to_session(
+            sqlite_session, pre_run_items, stream_res, run_ctx.agent_id
+        )
+        raise loop_exc
+    if not finish_confirmed:
+        refusal = extract_structured_refusal(stream_res)
+        if refusal:
+            await _salvage_stream_to_session(
+                sqlite_session, pre_run_items, stream_res, run_ctx.agent_id
+            )
+            raise ProviderRefusalError(refusal)
     return stream_res.final_output, finish_confirmed
 
 
@@ -456,6 +624,27 @@ def _seed_run_context_from_agent(agent: SandboxAgent[Any], run_ctx: AgentRunCont
     if resolved_flags is not None:
         for flag_key, flag_val in resolved_flags.to_skill_context().items():
             run_ctx.tool_flags.setdefault(flag_key, flag_val)
+
+
+def _scrub_image_parts_in_list(items: list[Any]) -> list[Any]:
+    cleaned: list[Any] = []
+    for item in items:
+        if not isinstance(item, Mapping):
+            cleaned.append(item)
+            continue
+        copy_item = dict(item)
+        for field_name in ("content", "output"):
+            val = copy_item.get(field_name)
+            if isinstance(val, list):
+                copy_item[field_name] = [
+                    {"type": "input_text", "text": "[image omitted]"}
+                    if isinstance(part, Mapping)
+                    and part.get("type") in ("input_image", "image_url", "image")
+                    else part
+                    for part in val
+                ]
+        cleaned.append(copy_item)
+    return cleaned
 
 
 def _build_steering_input_filter(
@@ -479,8 +668,20 @@ def _build_steering_input_filter(
                 run_ctx.extra["_active_cycle_messages"] = buffered
             buffered.extend(fresh)
 
+        raw_input = call_data.model_data.input
+        filtered_input = (
+            _scrub_image_parts_in_list(list(raw_input))
+            if not run_ctx.supports_images and isinstance(raw_input, list)
+            else raw_input
+        )
+
         if not isinstance(buffered, list) or not buffered:
-            return call_data.model_data
+            if filtered_input is raw_input:
+                return call_data.model_data
+            return ModelInputData(
+                input=filtered_input,
+                instructions=call_data.model_data.instructions,
+            )
 
         lines = [
             "",
@@ -494,7 +695,7 @@ def _build_steering_input_filter(
         base_inst = call_data.model_data.instructions or ""
         updated_inst = f"{base_inst}\n" + "\n".join(lines) if base_inst else "\n".join(lines[1:])
         return ModelInputData(
-            input=call_data.model_data.input,
+            input=filtered_input,
             instructions=updated_inst,
         )
 
@@ -516,6 +717,7 @@ async def _run_with_transient_retries(
     call_id_to_name: dict[str, str],
     pool: KeyPoolManager,
     last_leased_key: list[str | None],
+    hooks: UsageBudgetHooks | None = None,
 ) -> tuple[bool, Any, bool, str | None]:
     """Execute streamed run with context compaction, safety rewrite, and 429/5xx retries."""
     policy_retried = False
@@ -525,10 +727,8 @@ async def _run_with_transient_retries(
     for attempt in range(1, _MAX_TRANSIENT_ATTEMPTS + 1):
         turn_started = time.monotonic()
         if sqlite_session is not None:
-            await scrub_context_images(
-                sqlite_session,
-                max_images=cfg.runtime.max_context_images,
-            )
+            max_imgs = 0 if not run_ctx.supports_images else cfg.runtime.max_context_images
+            await scrub_context_images(sqlite_session, max_images=max_imgs)
             await maybe_compact_session(sqlite_session, context_settings=cfg.context)
 
         run_cfg = RunConfig(
@@ -551,8 +751,14 @@ async def _run_with_transient_retries(
                 model_name=model_name,
                 call_id_to_name=call_id_to_name,
                 turn_started=turn_started,
+                hooks=hooks,
             )
-        except asyncio.CancelledError:
+        except (
+            asyncio.CancelledError,
+            BudgetPausedError,
+            SubagentBudgetReservedError,
+            BudgetExceededError,
+        ):
             raise
         except Exception as exc:
             err_msg = failure_text(exc)
@@ -570,6 +776,7 @@ async def _run_with_transient_retries(
                 exc,
                 attempt=attempt,
                 cfg=cfg,
+                run_ctx=run_ctx,
                 sqlite_session=sqlite_session,
                 policy_retried=policy_retried,
                 pool=pool,
@@ -588,7 +795,11 @@ async def _run_with_transient_retries(
 
 
 def _closure_nudge_prompt(role: str) -> str:
-    finish_tool = "finish_scan" if role == "CORE" else "agent_finish"
+    finish_tool = (
+        "finish_scan"
+        if role == "CORE"
+        else ("submit_gate_verdict" if role == "GATE" else "agent_finish")
+    )
     return (
         f"You ended your turn with plain text instead of invoking `{finish_tool}`"
         f"{' or `wait_for_agents`' if role == 'CORE' else ''}. "
@@ -655,19 +866,50 @@ async def _next_coordination_input(
     return None, closure_nudges
 
 
-async def run_agent_loop(
-    *,
+async def _wait_for_budget_unpause(
+    run_ctx: AgentRunContext,
+    paused: BudgetPausedError,
+) -> tuple[bool, str | None]:
+    coord = run_ctx.coordinator
+    ctrl = run_ctx.budget_controller
+    _emit_event(
+        run_ctx,
+        "agent_lifecycle",
+        {"status": "waiting", "paused": True, "reason": str(paused)},
+    )
+    if coord is not None and (node := coord.get_node(run_ctx.agent_id)) is not None:
+        with coord._lock:
+            if node.status not in ("completed", "failed", "stopped"):
+                node.status = "waiting"
+    if ctrl is None:
+        return False, str(paused)
+    await ctrl.wait_for_resume(paused.resume_epoch)
+    if coord is not None and (node := coord.get_node(run_ctx.agent_id)) is not None:
+        with coord._lock:
+            if node.status == "stopped":
+                return False, node.error or "Stopped while paused."
+            if node.status == "waiting":
+                node.status = "running"
+    _emit_event(run_ctx, "agent_lifecycle", {"status": "running", "resumed": True})
+    return True, None
+
+
+def _prepare_loop_runtime(
     agent: SandboxAgent[Any],
     run_ctx: AgentRunContext,
-    initial_input: str,
-    session_bundle: dict[str, Any] | None = None,
-    sqlite_session: SQLiteSession | None = None,
-    max_turns: int = 500,
-    provider: ModelProvider | None = None,
-    key_pool: KeyPoolManager | None = None,
-    require_finish_tool: bool = False,
-) -> AgentLoopResult:
-    """Execute *agent* cleanly with wait/mailbox resume, reasoning/tool events, and retries."""
+    *,
+    max_turns: int,
+    provider: ModelProvider | None,
+    key_pool: KeyPoolManager | None,
+) -> tuple[
+    Settings,
+    str,
+    KeyPoolManager,
+    list[str | None],
+    ModelProvider,
+    Any,
+    UsageBudgetHooks,
+]:
     cfg: Settings = run_ctx.settings or load_settings()
     model_name = (
         run_ctx.model_name
@@ -685,66 +927,28 @@ async def run_agent_loop(
 
     model_provider = provider or SynapseProvider(cfg, key_provider=_lease)
     model_settings = make_model_settings(cfg, role=run_ctx.role, model_name=model_name)
-    sandbox_session: BaseSandboxSession | None = (
-        session_bundle.get("session") if session_bundle is not None else None
+    run_ctx.extra["_max_turns"] = max_turns
+    if run_ctx.budget_controller is None and cfg.llm.max_budget_usd is not None:
+        run_ctx.budget_controller = MissionBudgetController(
+            max_budget_usd=cfg.llm.max_budget_usd,
+            budget_policy=cfg.llm.budget_policy,
+        )
+    hooks = UsageBudgetHooks(
+        run_ctx.budget_controller,
+        max_turns=max_turns,
+        soft_turn_limit=run_ctx.soft_turn_limit,
     )
-
     _seed_run_context_from_agent(agent, run_ctx)
-    spill_token = configure_spill_writer(_make_spill_writer(sandbox_session))
-    _emit_event(run_ctx, "agent_lifecycle", {"status": "running", "model": model_name})
+    return cfg, model_name, pool, last_leased_key, model_provider, model_settings, hooks
 
-    call_id_to_name: dict[str, str] = {}
-    current_input = initial_input
-    final_output: Any = None
-    last_error: str | None = None
-    status: Literal["completed", "failed", "stopped"] = "failed"
-    closure_nudges = 0
-    coord = run_ctx.coordinator
 
-    try:
-        for _cycle in range(_MAX_RESUME_CYCLES):
-            run_ctx.extra.pop("_active_cycle_messages", None)
-            ok, final_output, finish_ok, last_error = await _run_with_transient_retries(
-                agent=agent,
-                current_input=current_input,
-                run_ctx=run_ctx,
-                model_provider=model_provider,
-                model_settings=model_settings,
-                sandbox_session=sandbox_session,
-                sqlite_session=sqlite_session,
-                cfg=cfg,
-                max_turns=max_turns,
-                model_name=model_name,
-                call_id_to_name=call_id_to_name,
-                pool=pool,
-                last_leased_key=last_leased_key,
-            )
-            if not ok:
-                status = "failed"
-                break
-            if finish_ok:
-                status = "completed"
-                break
-
-            next_input, closure_nudges = await _next_coordination_input(
-                run_ctx=run_ctx,
-                coord=coord,
-                closure_nudges=closure_nudges,
-                require_finish_tool=require_finish_tool,
-            )
-            if next_input is None:
-                status = "completed"
-                break
-            current_input = next_input
-    except asyncio.CancelledError:
-        status = "stopped"
-        last_error = "Stopped by parent or mission shutdown."
-        _emit_event(run_ctx, "agent_lifecycle", {"status": "stopped", "error": last_error})
-        raise
-    finally:
-        with contextlib.suppress(Exception):
-            reset_spill_writer(spill_token)
-
+def _finalize_loop_result(
+    run_ctx: AgentRunContext,
+    *,
+    status: Literal["completed", "failed", "stopped"],
+    final_output: Any,
+    last_error: str | None,
+) -> AgentLoopResult:
     reqs, in_t, cached_t, out_t, reason_t, cost = _snapshot_metrics(run_ctx)
     _emit_event(
         run_ctx,
@@ -769,4 +973,107 @@ async def run_agent_loop(
         output_tokens=out_t,
         reasoning_tokens=reason_t,
         cost_usd=cost,
+    )
+
+
+async def run_agent_loop(
+    *,
+    agent: SandboxAgent[Any],
+    run_ctx: AgentRunContext,
+    initial_input: str,
+    session_bundle: dict[str, Any] | None = None,
+    sqlite_session: SQLiteSession | None = None,
+    max_turns: int = 500,
+    provider: ModelProvider | None = None,
+    key_pool: KeyPoolManager | None = None,
+    require_finish_tool: bool = False,
+) -> AgentLoopResult:
+    """Execute *agent* cleanly with wait/mailbox resume, reasoning/tool events, and retries."""
+    cfg, model_name, pool, last_leased_key, model_provider, model_settings, hooks = (
+        _prepare_loop_runtime(
+            agent,
+            run_ctx,
+            max_turns=max_turns,
+            provider=provider,
+            key_pool=key_pool,
+        )
+    )
+    sandbox_session: BaseSandboxSession | None = (
+        session_bundle.get("session") if session_bundle is not None else None
+    )
+    spill_token = configure_spill_writer(_make_spill_writer(sandbox_session))
+    _emit_event(run_ctx, "agent_lifecycle", {"status": "running", "model": model_name})
+
+    call_id_to_name: dict[str, str] = {}
+    current_input = initial_input
+    final_output: Any = None
+    last_error: str | None = None
+    status: Literal["completed", "failed", "stopped"] = "failed"
+    closure_nudges = 0
+    coord = run_ctx.coordinator
+    resume_cycles = 0
+
+    try:
+        while resume_cycles < _MAX_RESUME_CYCLES:
+            run_ctx.extra.pop("_active_cycle_messages", None)
+            try:
+                ok, final_output, finish_ok, last_error = await _run_with_transient_retries(
+                    agent=agent,
+                    current_input=current_input,
+                    run_ctx=run_ctx,
+                    model_provider=model_provider,
+                    model_settings=model_settings,
+                    sandbox_session=sandbox_session,
+                    sqlite_session=sqlite_session,
+                    cfg=cfg,
+                    max_turns=max_turns,
+                    model_name=model_name,
+                    call_id_to_name=call_id_to_name,
+                    pool=pool,
+                    last_leased_key=last_leased_key,
+                    hooks=hooks,
+                )
+            except BudgetPausedError as paused:
+                should_continue, pause_err = await _wait_for_budget_unpause(run_ctx, paused)
+                if not should_continue:
+                    status = "stopped"
+                    last_error = pause_err
+                    break
+                if sqlite_session is not None and await sqlite_session.get_items():
+                    current_input = "Continue from where your previous turn paused."
+                continue
+            except (SubagentBudgetReservedError, BudgetExceededError) as budget_exc:
+                status = "stopped"
+                last_error = str(budget_exc)
+                break
+
+            resume_cycles += 1
+            if not ok or finish_ok:
+                status = "completed" if ok else "failed"
+                break
+
+            next_input, closure_nudges = await _next_coordination_input(
+                run_ctx=run_ctx,
+                coord=coord,
+                closure_nudges=closure_nudges,
+                require_finish_tool=require_finish_tool,
+            )
+            if next_input is None:
+                status = "completed"
+                break
+            current_input = next_input
+    except asyncio.CancelledError:
+        status = "stopped"
+        last_error = "Stopped by parent or mission shutdown."
+        _emit_event(run_ctx, "agent_lifecycle", {"status": "stopped", "error": last_error})
+        raise
+    finally:
+        with contextlib.suppress(Exception):
+            reset_spill_writer(spill_token)
+
+    return _finalize_loop_result(
+        run_ctx,
+        status=status,
+        final_output=final_output,
+        last_error=last_error,
     )

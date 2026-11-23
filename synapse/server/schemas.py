@@ -4,6 +4,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from synapse.config.settings import BudgetPolicy, NetworkPolicyMode
 from synapse.skills import RoleType
 
 
@@ -37,6 +38,15 @@ class CreateMissionRequest(BaseModel):
     draft_pr: bool = False
     max_gate_retries: int | None = Field(default=None, ge=0, le=5)
     interactive: bool = False
+    network_policy: NetworkPolicyMode | None = None
+    allow_registries: bool | None = None
+    allow_domains: list[str] = Field(default_factory=list)
+    allow_oob: bool | None = None
+    enable_raw_sockets: bool | None = None
+    docker_network: str | None = None
+    mcp_config: str | None = None
+    max_budget_usd: float | None = Field(default=None, gt=0)
+    budget_policy: BudgetPolicy | None = None
 
 
 class LedgerSummary(BaseModel):
@@ -206,8 +216,35 @@ class BlackboardResponse(BaseModel):
     todos: list[dict[str, Any]] = Field(default_factory=list)
 
 
+class MissionBudgetStatusResponse(BaseModel):
+    """Pause state and live LLM budget summary returned by control endpoints."""
+
+    mission_id: str
+    paused: bool = False
+    pause_reason: str | None = None
+    max_budget_usd: float | None = None
+    budget_policy: BudgetPolicy = "stop"
+    spent_usd: float = 0.0
+    remaining_usd: float | None = None
+    resume_epoch: int = 0
+
+
+class ResumeMissionRequest(BaseModel):
+    """Payload for ``POST /api/missions/{id}/resume``."""
+
+    max_budget_usd: float | None = Field(default=None, gt=0)
+
+
+class BudgetUpdateRequest(BaseModel):
+    """Payload for ``POST /api/missions/{id}/budget``."""
+
+    max_budget_usd: float | None = Field(default=None, gt=0)
+    auto_resume: bool = True
+
+
 __all__ = [
     "BlackboardResponse",
+    "BudgetUpdateRequest",
     "CreateMissionRequest",
     "CreatePRRequest",
     "CreatePRResponse",
@@ -215,11 +252,13 @@ __all__ = [
     "FindingsListResponse",
     "HealthResponse",
     "LedgerSummary",
+    "MissionBudgetStatusResponse",
     "MissionDetailResponse",
     "MissionSummaryResponse",
     "RemediateAttemptSummary",
     "RemediateFindingRequest",
     "RemediateFindingResponse",
+    "ResumeMissionRequest",
     "SteerAgentRequest",
     "SteerAgentResponse",
 ]

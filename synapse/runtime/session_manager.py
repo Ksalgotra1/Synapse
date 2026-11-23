@@ -12,7 +12,7 @@ import sys
 import tarfile
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from agents.sandbox.entries import BaseEntry, LocalDir
 from agents.sandbox.manifest import Environment, Manifest
@@ -22,10 +22,16 @@ from synapse.runtime.backends import backend_supports_bind_mounts, get_backend
 from synapse.runtime.caido_bootstrap import bootstrap_caido
 from synapse.runtime.caido_handle import CaidoBootstrapHandle
 from synapse.runtime.deferred_session import DeferredSandboxClient, DeferredSandboxSession
+from synapse.runtime.egress_sidecar import (
+    EGRESS_PROXY_PORT,
+    attach_container_to_network_sync,
+    provision_egress_sidecar,
+    teardown_gateway_state_sync,
+)
 
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable
+    from collections.abc import Awaitable, Mapping, Sequence
 
     from agents.sandbox.session import BaseSandboxSession
 
@@ -244,6 +250,7 @@ def _build_deferred_bundle(
     manifest: Manifest,
     caido_url_fn: Any,
     caido_fn: Any,
+    gw_holder: dict[str, Any],
 ) -> dict[str, Any]:
     deferred = DeferredSandboxSession(
         bring_up,
@@ -254,10 +261,15 @@ def _build_deferred_bundle(
         "client": DeferredSandboxClient(deferred),
         "session": deferred,
         "host_caido_url": None,
+        "_gateway_holder": gw_holder,
     }
 
     async def _caido_when_up() -> Any:
         session = await deferred.resolve()
+        gw_state = gw_holder.get("state")
+        if gw_state is not None:
+            bundle["_gateway_state"] = gw_state
+            bundle["egress_client"] = gw_state.get("egress_client")
         resolved_url = await caido_url_fn(session)
         bundle["host_caido_url"] = resolved_url
         return await caido_fn(session, resolved_url)
@@ -266,6 +278,126 @@ def _build_deferred_bundle(
         asyncio.create_task(_caido_when_up(), name=f"caido-bootstrap-{scan_id}")
     )
     return bundle
+
+
+def _build_container_env_map(
+    *,
+    container_caido_url: str,
+    use_egress_gateway: bool,
+) -> dict[str, str]:
+    env_map: dict[str, str] = {
+        "PYTHONUNBUFFERED": "1",
+        "HOST_GATEWAY": "host.docker.internal",
+        "http_proxy": container_caido_url,
+        "https_proxy": container_caido_url,
+        "ALL_PROXY": container_caido_url,
+        "NO_PROXY": "localhost,127.0.0.1",
+    }
+    if not use_egress_gateway:
+        env_map.update(_host_identity_env())
+    return env_map
+
+
+def _build_backend_kwargs(
+    *,
+    backend_name: str,
+    image: str,
+    manifest: Manifest,
+    bind_mounts: list[dict[str, Any]],
+    cfg: Settings,
+    gw_state: dict[str, Any] | None,
+) -> dict[str, Any]:
+    backend_kwargs: dict[str, Any] = {
+        "image": image,
+        "manifest": manifest,
+        "exposed_ports": (_CONTAINER_CAIDO_PORT,),
+        "bind_mounts": bind_mounts,
+    }
+    if backend_name == "docker":
+        backend_kwargs.update(
+            {
+                "network_policy": cfg.runtime.network_policy,
+                "internal_network": str(gw_state["net_name"]) if gw_state else None,
+                "container_name": str(gw_state["kali_name"]) if gw_state else None,
+                "network_aliases": ["synapse-kali"] if gw_state else None,
+                "enable_raw_sockets": cfg.runtime.enable_raw_sockets,
+                "pids_limit": cfg.runtime.pids_limit,
+            }
+        )
+    return backend_kwargs
+
+
+def _extract_container_id(session: Any) -> str | None:
+    inner_state = getattr(getattr(session, "_inner", None), "state", None)
+    state = inner_state or getattr(session, "state", None)
+    cid = getattr(state, "container_id", None)
+    return str(cid) if cid else None
+
+
+async def _bring_up_sandbox_session(
+    *,
+    scan_id: str,
+    cfg: Settings,
+    backend_name: str,
+    backend: Any,
+    image: str,
+    manifest: Manifest,
+    bind_mounts: list[dict[str, Any]],
+    use_egress_gateway: bool,
+    targets: Sequence[Mapping[str, Any]] | None,
+    extra_files: list[dict[str, Any]] | Awaitable[list[dict[str, Any]] | None] | None,
+    local_sources: list[dict[str, Any]],
+    report: StatusSink,
+    gw_holder: dict[str, Any],
+) -> tuple[Any, Any]:
+    gw_state: dict[str, Any] | None = None
+    if use_egress_gateway:
+        report(f"Starting {cfg.runtime.network_policy} egress gateway")
+        gw_state = await provision_egress_sidecar(
+            scan_id=scan_id,
+            image=image,
+            targets=targets or (),
+            cfg=cfg,
+        )
+        gw_holder["state"] = gw_state
+
+    report("Starting sandbox container")
+    b_kwargs = _build_backend_kwargs(
+        backend_name=backend_name,
+        image=image,
+        manifest=manifest,
+        bind_mounts=bind_mounts,
+        cfg=cfg,
+        gw_state=gw_state,
+    )
+    try:
+        client, session = await _create_or_discard(backend(**b_kwargs))
+    except BaseException:
+        if gw_state is not None:
+            await asyncio.to_thread(teardown_gateway_state_sync, gw_state)
+            gw_holder.pop("state", None)
+        raise
+
+    try:
+        if backend_name == "docker" and cfg.runtime.docker_network:
+            container_id = _extract_container_id(session)
+            if container_id:
+                await asyncio.to_thread(
+                    attach_container_to_network_sync,
+                    container_id=container_id,
+                    network_name=cfg.runtime.docker_network,
+                )
+        extra_file_archive = await _resolve_extra_file_archive(extra_files, local_sources)
+        if extra_file_archive is not None:
+            report("Placing workspace files")
+            await stage_extra_files(session, extra_file_archive)
+    except BaseException:
+        await _discard_session(client, session)
+        if gw_state is not None:
+            await asyncio.to_thread(teardown_gateway_state_sync, gw_state)
+            gw_holder.pop("state", None)
+        raise
+    return client, session
 
 
 async def create_or_reuse(
@@ -277,6 +409,7 @@ async def create_or_reuse(
     status_sink: StatusSink | None = None,
     defer: bool = False,
     settings: Settings | None = None,
+    targets: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Return the cached session bundle for *scan_id* or provision a new sandbox."""
 
@@ -289,72 +422,78 @@ async def create_or_reuse(
         logger.info("Reusing existing sandbox session for scan %s", scan_id)
         return cached
 
-    backend_name = (settings or load_settings()).runtime.backend
+    cfg = settings or load_settings()
+    backend_name = cfg.runtime.backend
     backend = get_backend(backend_name)
-
-    if backend_supports_bind_mounts(backend_name):
-        bind_mounts = build_bind_mounts(local_sources)
-        entries: dict[str | Path, BaseEntry] = {}
-    else:
-        bind_mounts = []
-        entries = build_manifest_entries(local_sources)
-
-    container_caido_url = f"http://127.0.0.1:{_CONTAINER_CAIDO_PORT}"
-    manifest = Manifest(
-        entries=entries,
-        environment=Environment(
-            value={
-                "PYTHONUNBUFFERED": "1",
-                "HOST_GATEWAY": "host.docker.internal",
-                **_host_identity_env(),
-                "http_proxy": container_caido_url,
-                "https_proxy": container_caido_url,
-                "ALL_PROXY": container_caido_url,
-                "NO_PROXY": "localhost,127.0.0.1",
-            },
-        ),
+    use_egress_gateway = (
+        backend_name == "docker" and cfg.runtime.network_policy in ("scoped", "offline")
     )
 
+    supports_bind = backend_supports_bind_mounts(backend_name)
+    bind_mounts = build_bind_mounts(local_sources) if supports_bind else []
+    entries: dict[str | Path, BaseEntry] = (
+        {} if supports_bind else build_manifest_entries(local_sources)
+    )
+
+    container_caido_url = f"http://127.0.0.1:{_CONTAINER_CAIDO_PORT}"
+    env_map = _build_container_env_map(
+        container_caido_url=container_caido_url,
+        use_egress_gateway=use_egress_gateway,
+    )
+    manifest = Manifest(entries=entries, environment=Environment(value=cast("Any", env_map)))
+
     logger.info(
-        "Creating sandbox session for scan %s (backend=%s, image=%s)",
+        "Creating sandbox session for scan %s (backend=%s, image=%s, network_policy=%s)",
         scan_id,
         backend_name,
         image,
+        cfg.runtime.network_policy,
     )
+    if cfg.runtime.network_policy == "open":
+        logger.warning(
+            "Sandbox network_policy='open': container %s has unrestricted egress.",
+            scan_id,
+        )
+        report("Warning: network_policy=open (unrestricted egress)")
+
+    gw_holder: dict[str, Any] = {}
 
     async def _bring_up() -> tuple[Any, Any]:
-        report("Starting sandbox container")
-        client, session = await _create_or_discard(
-            backend(
-                image=image,
-                manifest=manifest,
-                exposed_ports=(_CONTAINER_CAIDO_PORT,),
-                bind_mounts=bind_mounts,
-            )
+        return await _bring_up_sandbox_session(
+            scan_id=scan_id,
+            cfg=cfg,
+            backend_name=backend_name,
+            backend=backend,
+            image=image,
+            manifest=manifest,
+            bind_mounts=bind_mounts,
+            use_egress_gateway=use_egress_gateway,
+            targets=targets,
+            extra_files=extra_files,
+            local_sources=local_sources,
+            report=report,
+            gw_holder=gw_holder,
         )
-        try:
-            extra_file_archive = await _resolve_extra_file_archive(extra_files, local_sources)
-            if extra_file_archive is not None:
-                report("Placing workspace files")
-                await stage_extra_files(session, extra_file_archive)
-        except BaseException:
-            await _discard_session(client, session)
-            raise
-        return client, session
 
     async def _caido_url(session: Any) -> str:
         report("Setting up the proxy")
-        caido_endpoint = await session.resolve_exposed_port(_CONTAINER_CAIDO_PORT)
-        scheme = "https" if caido_endpoint.tls else "http"
-        host_caido_url = f"{scheme}://{caido_endpoint.host}:{caido_endpoint.port}"
+        gw_state = gw_holder.get("state")
+        if gw_state is not None:
+            host_caido_url = str(gw_state["host_caido_url"])
+        else:
+            caido_endpoint = await session.resolve_exposed_port(_CONTAINER_CAIDO_PORT)
+            scheme = "https" if caido_endpoint.tls else "http"
+            host_caido_url = f"{scheme}://{caido_endpoint.host}:{caido_endpoint.port}"
         logger.debug("Caido host endpoint resolved: %s", host_caido_url)
         return host_caido_url
 
     def _caido(session: Any, host_caido_url: str) -> Any:
+        upstream = ("synapse-egress", EGRESS_PROXY_PORT) if gw_holder.get("state") else None
         return bootstrap_caido(
             session,
             host_url=host_caido_url,
             container_url=container_caido_url,
+            upstream_proxy=upstream,
         )
 
     if defer:
@@ -365,6 +504,7 @@ async def create_or_reuse(
             manifest=manifest,
             caido_url_fn=_caido_url,
             caido_fn=_caido,
+            gw_holder=gw_holder,
         )
         _SESSION_CACHE[scan_id] = bundle
         logger.info("Sandbox session for scan %s deferred and cached", scan_id)
@@ -376,11 +516,17 @@ async def create_or_reuse(
         asyncio.create_task(_caido(session, host_caido_url), name=f"caido-bootstrap-{scan_id}")
     )
 
+    gw_state = gw_holder.get("state")
     bundle = {
         "client": client,
         "session": session,
         "caido_client": caido_client,
         "host_caido_url": host_caido_url,
+        "_gateway_holder": gw_holder,
+        "_gateway_state": gw_state,
+        "egress_client": gw_state.get("egress_client") if gw_state else None,
+        "egress_sidecar_id": gw_state.get("sidecar_id") if gw_state else None,
+        "internal_network_id": gw_state.get("network_id") if gw_state else None,
     }
     _SESSION_CACHE[scan_id] = bundle
     logger.info("Sandbox session for scan %s ready and cached", scan_id)
@@ -416,7 +562,7 @@ async def _discard_session(client: Any, session: Any) -> None:
 
 
 async def cleanup(scan_id: str) -> None:
-    """Tear down *scan_id*'s container and drop its cache entry."""
+    """Tear down *scan_id*'s containers, internal network, and cache entry."""
     bundle = _SESSION_CACHE.pop(scan_id, None)
     if bundle is None:
         logger.debug("cleanup(%s): no cached session", scan_id)
@@ -438,6 +584,14 @@ async def cleanup(scan_id: str) -> None:
             "cleanup(%s): client.delete raised; container may need manual reaping",
             scan_id,
         )
+
+    gw_holder = bundle.get("_gateway_holder") or {}
+    gw_state = bundle.get("_gateway_state") or gw_holder.get("state")
+    if gw_state is not None:
+        try:
+            await asyncio.to_thread(teardown_gateway_state_sync, gw_state)
+        except Exception:
+            logger.exception("cleanup(%s): egress sidecar teardown raised", scan_id)
 
     docker_client = getattr(client, "docker_client", None)
     if docker_client is not None:

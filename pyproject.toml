@@ -75,6 +75,8 @@ asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
 markers = [
   "docker: live Docker+Caido multi-stack E2E tests",
+  "live_llm: opt-in live LLM provider streaming tests",
+  "live_github: opt-in live api.github.com staging/PR tests",
 ]
 
 [tool.uv]

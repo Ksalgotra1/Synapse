@@ -512,6 +512,57 @@ class TUIStateStore:
             )
         ]
 
+    def _handle_policy_or_status_event(self, event: MissionEvent) -> list[TraceEntry]:
+        etype = event.type
+        if etype == "egress_blocked":
+            host = str(event.data.get("host") or "?")
+            port = event.data.get("port")
+            dest = f"{host}:{port}" if port else host
+            reason = str(event.data.get("reason") or "blocked")
+            return [
+                self._append_trace(
+                    event=event,
+                    agent_id=event.agent_id,
+                    agent_name=event.agent_name,
+                    role=event.role,
+                    kind="finding",
+                    title=f"Egress Blocked \u00b7 {dest}",
+                    body=reason,
+                )
+            ]
+        if etype == "budget_status":
+            stage = str(event.data.get("stage") or "NOTICE").upper()
+            msg = str(event.data.get("message") or "")
+            return [
+                self._append_trace(
+                    event=event,
+                    agent_id=event.agent_id,
+                    agent_name=event.agent_name,
+                    role=event.role,
+                    kind="mission",
+                    title=f"Budget \u00b7 {stage}",
+                    body=msg,
+                )
+            ]
+        st = str(event.data.get("status") or "")
+        if st and event.agent_id == "mission":
+            self.status = st
+        msg = str(event.data.get("message") or st or "")
+        if not msg:
+            return []
+        self.phase = msg
+        return [
+            self._append_trace(
+                event=event,
+                agent_id=event.agent_id,
+                agent_name=event.agent_name,
+                role=event.role,
+                kind="mission",
+                title="Mission Status",
+                body=msg,
+            )
+        ]
+
     def _handle_misc_event(self, event: MissionEvent) -> list[TraceEntry]:
         etype = event.type
         if etype == "assistant_message":
@@ -557,24 +608,7 @@ class TUIStateStore:
                     body=str(event.data.get("prompt") or ""),
                 )
             ]
-        st = str(event.data.get("status") or "")
-        if st and event.agent_id == "mission":
-            self.status = st
-        msg = str(event.data.get("message") or st or "")
-        if not msg:
-            return []
-        self.phase = msg
-        return [
-            self._append_trace(
-                event=event,
-                agent_id=event.agent_id,
-                agent_name=event.agent_name,
-                role=event.role,
-                kind="mission",
-                title="Mission Status",
-                body=msg,
-            )
-        ]
+        return self._handle_policy_or_status_event(event)
 
     def ingest_event(self, event: MissionEvent) -> list[TraceEntry]:
         """Consume one ``MissionEvent`` and return any newly finalized ``TraceEntry`` items."""

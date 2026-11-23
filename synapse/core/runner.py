@@ -13,11 +13,13 @@ from synapse.config.loader import load_settings
 from synapse.config.models import DEFAULT_MODEL
 from synapse.core.agents import AgentCoordinator
 from synapse.core.execution import AgentLoopResult, AgentRunContext, run_agent_loop
+from synapse.core.hooks import MissionBudgetController
 from synapse.core.inputs import build_initial_task_input
 from synapse.core.sessions import create_agent_session
 from synapse.llm.reasoning_stream import KeyPoolManager
 from synapse.llm.request_log import RequestLogger, TokenCostLedger
 from synapse.report.state import ReportState
+from synapse.runtime.mcp_loader import ManagedMCPPool
 from synapse.server.events import MissionEventBus
 from synapse.tools.blackboard import CoverageStore, NotesStore, TodosStore
 from synapse.tools.registry import build_mission_tools, has_web_search_credentials
@@ -91,6 +93,7 @@ def _attach_live_mission_handle(
     todos_store: TodosStore,
     coverage_store: CoverageStore,
     session_bundle: dict[str, Any] | None,
+    budget_controller: MissionBudgetController | None,
     root_id: str,
     root_name: str,
 ) -> None:
@@ -107,8 +110,76 @@ def _attach_live_mission_handle(
         todos_store=todos_store,
         coverage_store=coverage_store,
         session_bundle=session_bundle,
+        budget_controller=budget_controller,
         root_agent_id=root_id,
         root_agent_name=root_name,
+    )
+
+
+def _finalize_mission_reports(
+    *,
+    resolved_run_id: str,
+    resolved_run_dir: Path,
+    role: RoleType,
+    single_agent: bool,
+    agents_count: int,
+    root_result: AgentLoopResult,
+    root_ctx_extra: Mapping[str, Any],
+    report_state: ReportState,
+    threat_model_store: ThreatModelStore,
+    coverage_store: CoverageStore,
+    active_ledger: TokenCostLedger,
+    mission_handle: LiveMissionHandle | None,
+    bus: MissionEventBus,
+) -> ScanRunResult:
+    summary = _extract_executive_summary(
+        root_output=root_result.final_output,
+        root_ctx_extra=root_ctx_extra,
+        root_result=root_result,
+    )
+    report_md_path, sarif_path = report_state.write_final_report(
+        executive_summary=summary,
+        threat_models=threat_model_store.all_models(),
+        coverage_entries=coverage_store.list_entries(),
+        status=root_result.status,
+    )
+    severity_counts = report_state.severity_counts()
+    total_findings = len(report_state.list_findings())
+    total_cost = active_ledger.snapshot().total_cost_usd
+    if mission_handle is not None:
+        mission_handle.status = root_result.status
+        mission_handle.error = root_result.error
+
+    bus.emit(
+        "mission_status",
+        agent_id="mission",
+        agent_name="SYNAPSE",
+        role=role,
+        data={
+            "status": root_result.status,
+            "findings_count": total_findings,
+            "severity_counts": severity_counts,
+            "agents_count": agents_count,
+            "total_cost_usd": total_cost,
+            "report_md_path": str(report_md_path),
+            "sarif_path": str(sarif_path),
+        },
+    )
+    return ScanRunResult(
+        run_id=resolved_run_id,
+        run_dir=resolved_run_dir,
+        status=root_result.status,
+        role=role,
+        single_agent=single_agent,
+        executive_summary=summary,
+        findings_count=total_findings,
+        severity_counts=severity_counts,
+        report_md_path=report_md_path,
+        sarif_path=sarif_path,
+        vulns_json_path=report_state.vulns_json_path,
+        agents_count=agents_count,
+        root_result=root_result,
+        total_cost_usd=total_cost,
     )
 
 
@@ -207,174 +278,161 @@ async def run_synapse_scan(
         role=role,
     )
 
-    coordinator: AgentCoordinator | None = None
-    agents_count = 1
-    if not single_agent:
-        coordinator = AgentCoordinator(
-            run_id=resolved_run_id,
-            run_dir=resolved_run_dir,
-            settings=cfg,
-            event_bus=bus,
+    budget_controller = (
+        mission_handle.budget_controller
+        if mission_handle is not None and mission_handle.budget_controller is not None
+        else MissionBudgetController(
+            max_budget_usd=cfg.llm.max_budget_usd,
+            budget_policy=cfg.llm.budget_policy,
+        )
+    )
+    if mission_handle is not None:
+        mission_handle.budget_controller = budget_controller
+
+    async with ManagedMCPPool.from_settings(cfg) as mcp_pool:
+        coordinator: AgentCoordinator | None = None
+        agents_count = 1
+        if not single_agent:
+            coordinator = AgentCoordinator(
+                run_id=resolved_run_id,
+                run_dir=resolved_run_dir,
+                settings=cfg,
+                event_bus=bus,
+                report_state=report_state,
+                threat_model_store=threat_model_store,
+                notes_store=notes_store,
+                todos_store=todos_store,
+                coverage_store=coverage_store,
+                session_bundle=session_bundle,
+                caido_client=caido_client,
+                ledger=active_ledger,
+                request_logger=req_logger,
+                targets=targets,
+                workspace_mounts=workspace_mounts,
+                scan_mode=scan_mode,
+                is_whitebox=is_whitebox,
+                is_diff_scoped=is_diff_scoped,
+                interactive=interactive,
+                user_input_callback=effective_user_input_callback,
+                provider=provider,
+                key_pool=key_pool,
+                model_override=model_name,
+                disable_dedupe=disable_dedupe,
+                max_turns=max_turns,
+                max_agents=max_agents,
+                max_concurrency=max_concurrency,
+                run_as=run_as,
+                mcp_servers=mcp_pool.servers,
+                mcp_notes=mcp_pool.prompt_notes(),
+                budget_controller=budget_controller,
+            )
+            coordinator.register_root(
+                agent_id=root_id,
+                name=root_name,
+                role=role,
+                task=initial_input,
+                session=root_session,
+            )
+
+        _attach_live_mission_handle(
+            mission_handle,
+            effective_model=effective_model,
+            targets=targets,
+            workspace_mounts=workspace_mounts,
+            coordinator=coordinator,
             report_state=report_state,
             threat_model_store=threat_model_store,
             notes_store=notes_store,
             todos_store=todos_store,
             coverage_store=coverage_store,
             session_bundle=session_bundle,
-            caido_client=caido_client,
-            ledger=active_ledger,
-            request_logger=req_logger,
-            targets=targets,
-            workspace_mounts=workspace_mounts,
+            budget_controller=budget_controller,
+            root_id=root_id,
+            root_name=root_name,
+        )
+
+        extra_tools = build_mission_tools(
+            role=role,
+            single_agent=single_agent,
+            interactive=interactive,
+            has_web_search=has_web_search_credentials(cfg),
+            settings=cfg,
+        )
+        root_agent = build_synapse_agent(
+            name=root_name,
+            role=role,
+            skills=list(skills),
             scan_mode=scan_mode,
             is_whitebox=is_whitebox,
             is_diff_scoped=is_diff_scoped,
+            model_name=model_name,
+            extra_tools=extra_tools,
+            mcp_servers=mcp_pool.servers if role in ("CORE", "BREACH") else (),
+            extra_context=mcp_pool.prompt_notes() if role in ("CORE", "BREACH") else None,
+            settings=cfg,
+            run_as=run_as,
+            interactive=interactive,
+            include_proxy_tools=(role in ("BREACH", "MEND")),
+        )
+        root_ctx = AgentRunContext(
+            run_id=resolved_run_id,
+            run_dir=resolved_run_dir,
+            agent_id=root_id,
+            agent_name=root_name,
+            role=role,
+            caido_client=caido_client,
+            event_bus=bus,
+            ledger=active_ledger,
+            request_logger=req_logger,
+            settings=cfg,
+            model_name=model_name,
+            coordinator=coordinator,
+            report_state=report_state,
+            threat_model_store=threat_model_store,
+            notes_store=notes_store,
+            todos_store=todos_store,
+            coverage_store=coverage_store,
             interactive=interactive,
             user_input_callback=effective_user_input_callback,
-            provider=provider,
-            key_pool=key_pool,
-            model_override=model_name,
+            operator_inbox=mission_handle.operator_inbox if mission_handle is not None else None,
+            budget_controller=budget_controller,
+            is_root=True,
             disable_dedupe=disable_dedupe,
-            max_turns=max_turns,
-            max_agents=max_agents,
-            max_concurrency=max_concurrency,
-            run_as=run_as,
-        )
-        coordinator.register_root(
-            agent_id=root_id,
-            name=root_name,
-            role=role,
-            task=initial_input,
-            session=root_session,
         )
 
-    _attach_live_mission_handle(
-        mission_handle,
-        effective_model=effective_model,
-        targets=targets,
-        workspace_mounts=workspace_mounts,
-        coordinator=coordinator,
-        report_state=report_state,
-        threat_model_store=threat_model_store,
-        notes_store=notes_store,
-        todos_store=todos_store,
-        coverage_store=coverage_store,
-        session_bundle=session_bundle,
-        root_id=root_id,
-        root_name=root_name,
-    )
+        try:
+            root_result = await run_agent_loop(
+                agent=root_agent,
+                run_ctx=root_ctx,
+                initial_input=initial_input,
+                session_bundle=session_bundle,
+                sqlite_session=root_session,
+                max_turns=max_turns,
+                provider=provider,
+                key_pool=key_pool,
+            )
+        finally:
+            budget_controller.close()
+            if mission_handle is not None:
+                mission_handle.cancel_pending_prompt()
+            if coordinator is not None:
+                await coordinator.shutdown_all("Mission concluded")
+                agents_count = coordinator.graph_snapshot()["total"]
 
-    extra_tools = build_mission_tools(
+    return _finalize_mission_reports(
+        resolved_run_id=resolved_run_id,
+        resolved_run_dir=resolved_run_dir,
         role=role,
         single_agent=single_agent,
-        interactive=interactive,
-        has_web_search=has_web_search_credentials(cfg),
-        settings=cfg,
-    )
-    root_agent = build_synapse_agent(
-        name=root_name,
-        role=role,
-        skills=list(skills),
-        scan_mode=scan_mode,
-        is_whitebox=is_whitebox,
-        is_diff_scoped=is_diff_scoped,
-        model_name=model_name,
-        extra_tools=extra_tools,
-        settings=cfg,
-        run_as=run_as,
-        interactive=interactive,
-        include_proxy_tools=(role in ("BREACH", "MEND")),
-    )
-    root_ctx = AgentRunContext(
-        run_id=resolved_run_id,
-        run_dir=resolved_run_dir,
-        agent_id=root_id,
-        agent_name=root_name,
-        role=role,
-        caido_client=caido_client,
-        event_bus=bus,
-        ledger=active_ledger,
-        request_logger=req_logger,
-        settings=cfg,
-        model_name=model_name,
-        coordinator=coordinator,
-        report_state=report_state,
-        threat_model_store=threat_model_store,
-        notes_store=notes_store,
-        todos_store=todos_store,
-        coverage_store=coverage_store,
-        interactive=interactive,
-        user_input_callback=effective_user_input_callback,
-        operator_inbox=mission_handle.operator_inbox if mission_handle is not None else None,
-        disable_dedupe=disable_dedupe,
-    )
-
-    try:
-        root_result = await run_agent_loop(
-            agent=root_agent,
-            run_ctx=root_ctx,
-            initial_input=initial_input,
-            session_bundle=session_bundle,
-            sqlite_session=root_session,
-            max_turns=max_turns,
-            provider=provider,
-            key_pool=key_pool,
-        )
-    finally:
-        if mission_handle is not None:
-            mission_handle.cancel_pending_prompt()
-        if coordinator is not None:
-            await coordinator.shutdown_all("Mission concluded")
-            agents_count = coordinator.graph_snapshot()["total"]
-
-    summary = _extract_executive_summary(
-        root_output=root_result.final_output,
-        root_ctx_extra=root_ctx.extra,
-        root_result=root_result,
-    )
-    report_md_path, sarif_path = report_state.write_final_report(
-        executive_summary=summary,
-        threat_models=threat_model_store.all_models(),
-        coverage_entries=coverage_store.list_entries(),
-        status=root_result.status,
-    )
-    severity_counts = report_state.severity_counts()
-    total_findings = len(report_state.list_findings())
-    total_cost = active_ledger.snapshot().total_cost_usd
-    if mission_handle is not None:
-        mission_handle.status = root_result.status
-        mission_handle.error = root_result.error
-
-    bus.emit(
-        "mission_status",
-        agent_id="mission",
-        agent_name="SYNAPSE",
-        role=role,
-        data={
-            "status": root_result.status,
-            "findings_count": total_findings,
-            "severity_counts": severity_counts,
-            "agents_count": agents_count,
-            "total_cost_usd": total_cost,
-            "report_md_path": str(report_md_path),
-            "sarif_path": str(sarif_path),
-        },
-    )
-    return ScanRunResult(
-        run_id=resolved_run_id,
-        run_dir=resolved_run_dir,
-        status=root_result.status,
-        role=role,
-        single_agent=single_agent,
-        executive_summary=summary,
-        findings_count=total_findings,
-        severity_counts=severity_counts,
-        report_md_path=report_md_path,
-        sarif_path=sarif_path,
-        vulns_json_path=report_state.vulns_json_path,
         agents_count=agents_count,
         root_result=root_result,
-        total_cost_usd=total_cost,
+        root_ctx_extra=root_ctx.extra,
+        report_state=report_state,
+        threat_model_store=threat_model_store,
+        coverage_store=coverage_store,
+        active_ledger=active_ledger,
+        mission_handle=mission_handle,
+        bus=bus,
     )
 
 

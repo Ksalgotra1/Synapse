@@ -23,3 +23,8 @@ htmlcov/
 .DS_Store
 .vscode/
 .idea/
+
+# Local secrets / environment files (keep .env.example tracked)
+.env
+.env.local
+.env.*.local

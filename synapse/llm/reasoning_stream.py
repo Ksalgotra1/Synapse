@@ -42,6 +42,15 @@ _POLICY_TEXT_PATTERNS = (
     "prohibited_content",
 )
 _RETRY_AFTER_NUM_RE = re.compile(r"retry[- ]after[:=\s]+([0-9]+(?:\.[0-9]+)?)", re.IGNORECASE)
+_IMAGE_REJECTION_RE = re.compile(
+    r"image|vision|multimodal|image_url|input_image|does not support images",
+    re.IGNORECASE,
+)
+_INPUT_REJECTION_CODES = frozenset({400, 422})
+
+
+class ProviderRefusalError(RuntimeError):
+    """Raised when an HTTP-200 response contains a structured ``refusal`` content block."""
 _NEUTRAL_TERM_REWRITES: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bexploit(?:ing|ed|s)?\b", re.IGNORECASE), "verify behavior"),
     (re.compile(r"\battack(?:ing|ed|s)?\b", re.IGNORECASE), "test"),
@@ -278,6 +287,48 @@ def _neutralize_text(text: str) -> str:
     for pattern, repl in _NEUTRAL_TERM_REWRITES:
         updated = pattern.sub(repl, updated)
     return updated
+
+
+def extract_structured_refusal(result_or_items: Any) -> str | None:
+    """Detect structured ``content.type == 'refusal'`` in SDK stream results or item lists."""
+    items = (
+        getattr(result_or_items, "new_items", None)
+        or (result_or_items if isinstance(result_or_items, Sequence) else ())
+    )
+    for item in items or ():
+        raw_item = getattr(item, "raw_item", item)
+        contents = _get_field(raw_item, "content")
+        if not isinstance(contents, Sequence) or isinstance(contents, str | bytes):
+            continue
+        for part in contents:
+            if _get_field(part, "type") != "refusal":
+                continue
+            refusal_txt = _get_field(part, "refusal") or _get_field(part, "text")
+            if isinstance(refusal_txt, str) and refusal_txt.strip():
+                return refusal_txt.strip()
+            return "The model provider refused this request."
+    return None
+
+
+def is_image_rejection_error(exc: BaseException) -> bool:
+    """Return True when a provider rejects multimodal/image inputs with HTTP 400/422."""
+    for item in _iter_exc_chain(exc):
+        status = _status_code_from_exc(item)
+        if status in _INPUT_REJECTION_CODES and _IMAGE_REJECTION_RE.search(str(item)):
+            return True
+        if status is None and _IMAGE_REJECTION_RE.search(str(item)) and "400" in str(item):
+            return True
+    return False
+
+
+def is_executor_shutdown_error(exc: BaseException) -> bool:
+    """Return True for LiteLLM / stdlib executor shutdown race errors after stream finish."""
+    for item in _iter_exc_chain(exc):
+        if isinstance(item, RuntimeError):
+            msg = str(item).lower()
+            if "after shutdown" in msg or "interpreter shutdown" in msg:
+                return True
+    return False
 
 
 def rewrite_history_neutral_framing(items: Sequence[Any]) -> list[Any]:
