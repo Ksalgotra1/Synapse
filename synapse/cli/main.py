@@ -1,13 +1,11 @@
-"""SYNAPSE CLI entrypoint (`synapse scan`, `synapse replay`, and upcoming workflow verbs)."""
+"""SYNAPSE CLI entrypoint (`synapse scan`, `synapse tui`, `synapse serve`, and workflow verbs)."""
 
 from __future__ import annotations
 
 import argparse
 import asyncio
 import contextlib
-import shutil
 import sys
-import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -21,32 +19,29 @@ from synapse.cli.remediate import (
     run_warm_post_scan_remediation,
 )
 from synapse.cli.renderer import RichMissionRenderer, replay_events_file
+from synapse.cli.tui import LiveScanConfig, SynapseTUIApp
+from synapse.cli.tui_banner import AVAILABLE_THEMES
 from synapse.config.loader import load_settings
 from synapse.config.settings import DEFAULT_MAX_TURNS
+from synapse.core.mission_setup import (
+    classify_targets,
+    cleanup_run_staging,
+    discover_latest_run_dir,
+    prepare_mission_targets,
+)
 from synapse.core.runner import ScanRunResult, run_synapse_scan
 from synapse.llm.request_log import TokenCostLedger
-from synapse.report.state import ReportState
+from synapse.report.state import ReportState, resolve_run_dir
 from synapse.runtime import session_manager
-from synapse.runtime.api_spec import fetch_postman_collection
-from synapse.runtime.intake import (
-    assign_workspace_subdirs,
-    clone_repository,
-    collect_local_sources,
-    dedupe_local_targets,
-    generate_run_name,
-    infer_target_type,
-    is_whitebox_scan,
-    resolve_diff_scope_context,
-    rewrite_localhost_targets,
-    stage_api_specs,
-    write_fetched_collection,
-)
+from synapse.runtime.intake import clone_repository, generate_run_name
+from synapse.server.app import run_server
 from synapse.server.events import MissionEventBus
 from synapse.skills import validate_requested_skills
 
 
 if TYPE_CHECKING:
-    from synapse.config.settings import Settings
+    from collections.abc import Callable
+
     from synapse.skills import RoleType
 
 
@@ -74,13 +69,7 @@ def _parse_skills(raw_skills: list[str] | None) -> list[str]:
     return parsed
 
 
-def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        prog="synapse",
-        description="SYNAPSE — autonomous security discovery, validation, and verified remediation",
-    )
-    sub = parser.add_subparsers(dest="command", required=True)
-
+def _add_scan_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     scan = sub.add_parser("scan", help="Run a live streaming SYNAPSE security assessment")
     scan.add_argument("targets", nargs="+", help="Local dirs, repos, URLs, IPs, or API specs")
     scan.add_argument("--mode", choices=["quick", "standard", "deep"], default="standard")
@@ -139,7 +128,20 @@ def _build_parser() -> argparse.ArgumentParser:
     scan.add_argument("--max-gate-retries", type=int, default=None)
     scan.add_argument("--verbose", action="store_true")
     scan.add_argument("--no-live", action="store_true", help="Disable Live footer updates")
+    scan.add_argument(
+        "--tui",
+        action="store_true",
+        help="Launch interactive split-pane Textual TUI dashboard",
+    )
+    scan.add_argument(
+        "--theme",
+        default="synapse-obsidian",
+        choices=list(AVAILABLE_THEMES),
+        help="Color theme when running with --tui",
+    )
 
+
+def _add_post_scan_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     replay = sub.add_parser("replay", help="Replay a recorded events.jsonl trace cleanly")
     replay.add_argument("events_path", type=Path, help="Path to <run_dir>/events.jsonl")
     replay.add_argument("--verbose", action="store_true")
@@ -170,8 +172,32 @@ def _build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--repo-path", default=None, help="Explicit local host git repo checkout")
     pr.add_argument("--remote", default="origin", help="Git remote name for push (default: origin)")
 
-    sub.add_parser("tui", help="Interactive Textual split-pane TUI (coming soon)")
-    sub.add_parser("serve", help="Start FastAPI REST + SSE server (coming soon)")
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="synapse",
+        description="SYNAPSE — autonomous security discovery, validation, and verified remediation",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+    _add_scan_parser(sub)
+    _add_post_scan_parsers(sub)
+
+    tui = sub.add_parser("tui", help="Interactive Textual split-pane TUI (live or replay)")
+    tui.add_argument(
+        "run_id",
+        nargs="?",
+        default=None,
+        help="Run ID under synapse_runs/ or path to a run directory (defaults to latest)",
+    )
+    tui.add_argument("--runs-dir", type=Path, default=None, help="Base runs directory to search")
+    tui.add_argument("--theme", default="synapse-obsidian", choices=list(AVAILABLE_THEMES))
+    tui.add_argument("--verbose", action="store_true", help="Expand thinking and tool panels")
+
+    serve = sub.add_parser("serve", help="Start FastAPI REST + native SSE server")
+    serve.add_argument("--host", default=None, help="Bind address (default: 127.0.0.1)")
+    serve.add_argument("--port", type=int, default=None, help="TCP port (default: 8000)")
+    serve.add_argument("--runs-dir", type=Path, default=None, help="Mission runs root directory")
+    serve.add_argument("--api-key", default=None, help="Optional bearer/X-API-Key token")
     return parser
 
 
@@ -179,92 +205,6 @@ def _validate_scan_args(args: argparse.Namespace, role: RoleType) -> list[str]:
     if int(args.max_turns) <= 0:
         raise ValueError("--max-turns must be a positive integer.")
     return validate_requested_skills(_parse_skills(args.skills), role, max_skills=5)
-
-
-def _classify_targets(
-    raw_targets: list[str],
-    *,
-    cfg: Settings,
-) -> list[dict[str, Any]]:
-    targets_info: list[dict[str, Any]] = []
-    for raw in raw_targets:
-        t_type, details = infer_target_type(raw, github_server_url=cfg.github.server_url)
-        targets_info.append({"type": t_type, "original": raw, "details": details})
-    deduped = dedupe_local_targets(targets_info)
-    assign_workspace_subdirs(deduped)
-    return deduped
-
-
-def _prepare_targets(
-    targets_info: list[dict[str, Any]],
-    *,
-    run_id: str,
-    cfg: Settings,
-    scope_mode: str,
-    diff_base: str | None,
-) -> tuple[list[dict[str, Any]], str | None]:
-    for target in targets_info:
-        details = target["details"]
-        if target["type"] == "repository":
-            details["cloned_repo_path"] = clone_repository(
-                details["target_repo"],
-                run_id,
-                token=cfg.github.token,
-            )
-        elif target["type"] == "api_spec" and details.get("source") == "postman_api":
-            uid = details["collection_uid"]
-            collection = fetch_postman_collection(uid, cfg.integrations.postman_api_key or "")
-            details["target_spec"] = write_fetched_collection(collection, uid)
-
-    rewrite_localhost_targets(targets_info, "host.docker.internal")
-    local_sources = collect_local_sources(targets_info)
-    local_sources.extend(stage_api_specs(targets_info, run_id))
-
-    diff_input = [
-        {
-            "source_path": str(src["source_path"]),
-            "workspace_subdir": str(src.get("workspace_subdir") or ""),
-        }
-        for src in local_sources
-        if src.get("source_path")
-    ]
-    diff_result = resolve_diff_scope_context(
-        diff_input,
-        scope_mode=scope_mode,
-        diff_base=diff_base,
-        non_interactive=True,
-    )
-    diff_text = diff_result.instruction_block if diff_result.active else None
-    return local_sources, diff_text
-
-
-def _build_scope_targets(targets_info: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    scope_targets: list[dict[str, Any]] = []
-    for target in targets_info:
-        details = target.get("details") or {}
-        t_type = target["type"]
-        if t_type == "web_application":
-            original = details.get("target_url") or target["original"]
-        elif t_type == "ip_address":
-            original = details.get("target_ip") or target["original"]
-        elif t_type == "api_spec":
-            original = details.get("workspace_path") or target["original"]
-        else:
-            original = target["original"]
-        scope_targets.append(
-            {
-                "type": t_type,
-                "original": original,
-                "workspace_subdir": details.get("workspace_subdir"),
-            }
-        )
-    return scope_targets
-
-
-def _cleanup_run_staging(run_id: str) -> None:
-    tmp_root = Path(tempfile.gettempdir())
-    for subdir in ("synapse_repos", "synapse_api_specs"):
-        shutil.rmtree(tmp_root / subdir / run_id, ignore_errors=True)
 
 
 async def _cleanup_scan_resources(
@@ -286,7 +226,7 @@ async def _cleanup_scan_resources(
     if session_bundle is not None:
         with contextlib.suppress(Exception):
             await session_manager.cleanup(run_id)
-    _cleanup_run_staging(run_id)
+    cleanup_run_staging(run_id)
     if bus is not None:
         console.print(f"[dim]Events saved to {bus.events_path}[/dim]")
 
@@ -319,30 +259,6 @@ def _print_summary_table(console: Console, result: ScanRunResult) -> None:
     console.print(table)
 
 
-def _build_persisted_mounts(
-    targets_info: list[dict[str, Any]],
-    local_sources: list[dict[str, Any]],
-) -> list[dict[str, Any]]:
-    by_subdir: dict[str, dict[str, Any]] = {}
-    for target in targets_info:
-        details = target.get("details") or {}
-        subdir = str(details.get("workspace_subdir") or "").strip()
-        if subdir:
-            by_subdir[subdir] = target
-    enriched: list[dict[str, Any]] = []
-    for src in local_sources:
-        item = dict(src)
-        subdir = str(item.get("workspace_subdir") or "").strip()
-        t_info = by_subdir.get(subdir)
-        if t_info is not None:
-            item["source_type"] = t_info.get("type", "local_code")
-            repo_url = (t_info.get("details") or {}).get("target_repo")
-            if repo_url and item["source_type"] == "repository":
-                item["repo_url"] = str(repo_url)
-        enriched.append(item)
-    return enriched
-
-
 async def _run_scan(args: argparse.Namespace, console: Console) -> int:
     cfg = load_settings()
     if args.model:
@@ -350,7 +266,7 @@ async def _run_scan(args: argparse.Namespace, console: Console) -> int:
     role = _resolve_scan_role(args)
     validated_skills = _validate_scan_args(args, role)
 
-    targets_info = _classify_targets(list(args.targets), cfg=cfg)
+    targets_info = classify_targets(list(args.targets), cfg=cfg)
     run_id = generate_run_name(targets_info)
 
     bus: MissionEventBus | None = None
@@ -362,12 +278,13 @@ async def _run_scan(args: argparse.Namespace, console: Console) -> int:
     pr_outcomes: dict[str, Any] = {}
 
     try:
-        local_sources, diff_text = _prepare_targets(
-            targets_info,
-            run_id=run_id,
+        prepared = await prepare_mission_targets(
+            list(args.targets),
             cfg=cfg,
             scope_mode=args.scope_mode,
             diff_base=args.diff_base,
+            run_id=run_id,
+            clone_fn=clone_repository,
         )
         run_dir: Path = args.run_dir or (Path.cwd() / "synapse_runs" / run_id)
         run_dir.mkdir(parents=True, exist_ok=True)
@@ -405,24 +322,23 @@ async def _run_scan(args: argparse.Namespace, console: Console) -> int:
         session_bundle = await session_manager.create_or_reuse(
             run_id,
             image=cfg.runtime.image,
-            local_sources=local_sources,
+            local_sources=prepared.local_sources,
             status_sink=_status_sink,
             settings=cfg,
         )
 
-        persisted_mounts = _build_persisted_mounts(targets_info, local_sources)
         scan_result = await run_synapse_scan(
-            targets=_build_scope_targets(targets_info),
+            targets=prepared.scope_targets,
             run_dir=run_dir,
             run_id=run_id,
-            workspace_mounts=persisted_mounts,
+            workspace_mounts=prepared.persisted_mounts,
             instruction=args.instruction,
             role=role,
             single_agent=bool(args.single_agent),
             scan_mode=args.mode,
             skills=validated_skills,
-            is_whitebox=is_whitebox_scan(targets_info),
-            is_diff_scoped=bool(diff_text),
+            is_whitebox=prepared.is_whitebox,
+            is_diff_scoped=prepared.is_diff_scoped,
             model_name=args.model,
             max_turns=int(args.max_turns),
             max_agents=args.max_agents,
@@ -495,45 +411,119 @@ def _run_async_command(
         return 1
 
 
+def _run_scan_tui(args: argparse.Namespace) -> int:
+    cfg = load_settings()
+    if args.model:
+        cfg = cfg.model_copy(update={"llm": cfg.llm.model_copy(update={"model": args.model})})
+    role = _resolve_scan_role(args)
+    validated_skills = _validate_scan_args(args, role)
+    targets_info = classify_targets(list(args.targets), cfg=cfg)
+    run_id = generate_run_name(targets_info)
+    run_dir: Path = args.run_dir or (Path.cwd() / "synapse_runs" / run_id)
+    app = SynapseTUIApp(
+        live_scan_config=LiveScanConfig(
+            raw_targets=list(args.targets),
+            run_dir=run_dir,
+            run_id=run_id,
+            role=role,
+            single_agent=bool(args.single_agent),
+            scan_mode=args.mode,
+            skills=validated_skills,
+            instruction=args.instruction,
+            model=args.model,
+            scope_mode=args.scope_mode,
+            diff_base=args.diff_base,
+            max_turns=int(args.max_turns),
+            max_agents=args.max_agents,
+            max_concurrency=args.max_concurrency,
+            no_dedupe=bool(args.no_dedupe),
+            auto_remediate=bool(args.auto_remediate),
+            auto_pr=bool(args.auto_pr),
+            draft_pr=bool(args.draft_pr),
+            max_gate_retries=args.max_gate_retries,
+            settings=cfg,
+        ),
+        verbose=bool(args.verbose),
+        theme_name=str(args.theme),
+    )
+    rc = app.run()
+    return int(rc) if rc is not None else 0
+
+
+def _run_tui_attach(args: argparse.Namespace, console: Console) -> int:
+    base_dir = args.runs_dir
+    run_dir: Path | None = None
+    if args.run_id:
+        try:
+            run_dir = resolve_run_dir(args.run_id, base_dir=base_dir)
+        except FileNotFoundError as exc:
+            console.print(f"[bold red]Run not found:[/bold red] {exc}")
+            return 1
+    else:
+        run_dir = discover_latest_run_dir(base_dir)
+
+    app = SynapseTUIApp(
+        run_dir=run_dir,
+        verbose=bool(args.verbose),
+        theme_name=str(args.theme),
+    )
+    rc = app.run()
+    return int(rc) if rc is not None else 0
+
+
+def _run_replay(args: argparse.Namespace, console: Console) -> int:
+    if not args.events_path.is_file():
+        console.print(f"[bold red]Events file not found:[/bold red] {args.events_path}")
+        return 1
+    replayed = replay_events_file(
+        args.events_path,
+        verbose=bool(args.verbose),
+        console=console,
+    )
+    console.print(f"[dim]Replayed {replayed} events.[/dim]")
+    return 0
+
+
+def _run_serve_cmd(args: argparse.Namespace) -> int:
+    run_server(
+        host=args.host,
+        port=args.port,
+        runs_dir=args.runs_dir,
+        api_key=args.api_key,
+    )
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI main entry point registered as the ``synapse`` console script."""
     parser = _build_parser()
     args = parser.parse_args(argv)
     console = Console()
 
-    if args.command == "scan":
-        return _run_async_command(
-            _run_scan(args, console), console=console, failure_label="Scan failed"
-        )
-    if args.command == "remediate":
-        return _run_async_command(
+    dispatch: dict[str, Callable[[], int]] = {
+        "scan": lambda: (
+            _run_scan_tui(args)
+            if args.tui
+            else _run_async_command(
+                _run_scan(args, console), console=console, failure_label="Scan failed"
+            )
+        ),
+        "tui": lambda: _run_tui_attach(args, console),
+        "serve": lambda: _run_serve_cmd(args),
+        "remediate": lambda: _run_async_command(
             run_remediate_command(args, console),
             console=console,
             failure_label="Remediation failed",
-        )
-    if args.command == "pr":
-        return _run_async_command(
+        ),
+        "pr": lambda: _run_async_command(
             run_pr_command(args, console),
             console=console,
             failure_label="PR generation failed",
-        )
-    if args.command == "replay":
-        if not args.events_path.is_file():
-            console.print(f"[bold red]Events file not found:[/bold red] {args.events_path}")
-            return 1
-        replayed = replay_events_file(
-            args.events_path,
-            verbose=bool(args.verbose),
-            console=console,
-        )
-        console.print(f"[dim]Replayed {replayed} events.[/dim]")
-        return 0
-
-    console.print(
-        f"[cyan]`synapse {args.command}` is not yet enabled. "
-        "Use `synapse scan`, `synapse remediate`, `synapse pr`, or `synapse replay`.[/cyan]"
-    )
-    return 0
+        ),
+        "replay": lambda: _run_replay(args, console),
+    }
+    handler = dispatch.get(args.command)
+    return handler() if handler is not None else 1
 
 
 if __name__ == "__main__":

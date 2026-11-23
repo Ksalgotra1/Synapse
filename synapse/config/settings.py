@@ -315,6 +315,8 @@ class ServerSettings(BaseSettings):
 
     host: str = Field(default="127.0.0.1", alias="SYNAPSE_SERVER_HOST")
     port: int = Field(default=8000, ge=1, le=65535, alias="SYNAPSE_SERVER_PORT")
+    api_key: str | None = Field(default=None, alias="SYNAPSE_SERVER_API_KEY", repr=False)
+    runs_dir: str | None = Field(default=None, alias="SYNAPSE_RUNS_DIR")
     cors_origins: Annotated[list[str], NoDecode] = Field(
         default_factory=lambda: ["*"],
         alias="SYNAPSE_CORS_ORIGINS",

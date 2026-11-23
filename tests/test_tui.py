@@ -1,0 +1,531 @@
+"""Unit tests & headless Textual 8.2.8 Pilot tests for SYNAPSE interactive TUI."""
+
+from __future__ import annotations
+
+import json
+from typing import TYPE_CHECKING, Any
+
+from agents.items import ModelResponse
+from agents.models.interface import Model, ModelProvider
+from agents.usage import Usage
+from openai.types.responses import (
+    Response,
+    ResponseCompletedEvent,
+    ResponseFunctionToolCall,
+    ResponseOutputItemDoneEvent,
+    ResponseOutputMessage,
+    ResponseOutputText,
+    ResponseReasoningSummaryTextDeltaEvent,
+)
+from textual.widgets import Collapsible, DataTable, Input, Static, TabbedContent, Tree
+
+from synapse.cli.main import main as cli_main
+from synapse.cli.tui import LiveScanConfig, SynapseTUIApp
+from synapse.cli.tui_banner import format_unified_diff, render_dot_matrix_wordmark
+from synapse.cli.tui_modals import FindingDetailModal, PRPublishModal
+from synapse.cli.tui_state import TUIStateStore, parse_slash_command
+from synapse.config.settings import Settings
+from synapse.report.writer import atomic_write_json
+from synapse.server.events import MissionEvent, MissionEventBus
+from tests.test_remediation_pipeline import _LocalFsSandboxSession
+
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
+    from pathlib import Path
+
+
+def test_dot_matrix_banner_unified_diff_and_slash_commands() -> None:
+    hero = render_dot_matrix_wordmark("SYNAPSE", phase=0, compact=False, color=True)
+    assert len(hero.plain.splitlines()) == 7
+    compact = render_dot_matrix_wordmark("SYNAPSE", phase=2, compact=True, color=False)
+    assert len(compact.plain.splitlines()) == 4
+
+    diff_txt = (
+        "diff --git a/app.py b/app.py\n"
+        "--- a/app.py\n"
+        "+++ b/app.py\n"
+        "@@ -1,2 +1,2 @@\n"
+        "-return True\n"
+        "+return owner == user\n"
+    )
+    rendered_diff = format_unified_diff(diff_txt).plain
+    assert "1      - return True" in rendered_diff
+    assert "     1 + return owner == user" in rendered_diff
+
+    cmd = parse_slash_command('/steer breach-01 "test /admin route"')
+    assert cmd.is_command is True
+    assert cmd.name == "steer"
+    assert cmd.args == ["breach-01", "test /admin route"]
+    assert parse_slash_command("focus on SSRF next").is_command is False
+
+
+def test_tui_state_store_delta_coalescing_caido_and_eviction() -> None:
+    store = TUIStateStore(run_id="run-tui-unit", max_entries=5)
+    store.ingest_event(
+        MissionEvent(
+            id=1,
+            timestamp="t1",
+            run_id="run-tui-unit",
+            type="reasoning_delta",
+            agent_id="b1",
+            agent_name="BREACH-1",
+            role="BREACH",
+            data={"delta": "Checking "},
+        )
+    )
+    store.ingest_event(
+        MissionEvent(
+            id=2,
+            timestamp="t2",
+            run_id="run-tui-unit",
+            type="reasoning_delta",
+            agent_id="b1",
+            agent_name="BREACH-1",
+            role="BREACH",
+            data={"delta": "auth header"},
+        )
+    )
+    preview = store.live_preview_snapshot("b1")
+    assert preview is not None and "Checking auth header" in preview[2]
+
+    store.ingest_event(
+        MissionEvent(
+            id=3,
+            timestamp="t3",
+            run_id="run-tui-unit",
+            type="tool_result",
+            agent_id="b1",
+            agent_name="BREACH-1",
+            role="BREACH",
+            data={
+                "tool_name": "list_requests",
+                "output": json.dumps(
+                    {
+                        "success": True,
+                        "entries": [
+                            {
+                                "request": {
+                                    "id": "18",
+                                    "method": "GET",
+                                    "path": "/api/orders/1042",
+                                },
+                                "response": {"status_code": 200},
+                            }
+                        ],
+                    }
+                ),
+            },
+        )
+    )
+    assert len(store.caido_rows) == 1
+    assert store.caido_rows[0].path == "/api/orders/1042"
+
+    for idx in range(10):
+        store.ingest_event(
+            MissionEvent(
+                id=10 + idx,
+                timestamp=f"t{idx}",
+                run_id="run-tui-unit",
+                type="finding_reported",
+                agent_id="b1",
+                agent_name="BREACH-1",
+                role="BREACH",
+                data={
+                    "report_id": f"vuln-{idx:04d}",
+                    "title": f"Finding {idx}",
+                    "severity": "critical" if idx % 2 == 0 else "low",
+                },
+            )
+        )
+    assert len(store.trace_entries) == 5
+    sorted_f = store.sorted_findings()
+    assert sorted_f[0]["severity"] == "critical"
+
+
+def _seed_rich_run_dir(run_dir: Path) -> None:
+    run_dir.mkdir(parents=True, exist_ok=True)
+    atomic_write_json(
+        run_dir / "run.json",
+        {
+            "run_id": run_dir.name,
+            "status": "completed",
+            "scan_mode": "standard",
+            "findings_count": 2,
+            "severity_counts": {"critical": 1, "high": 1, "medium": 0, "low": 0, "info": 0},
+        },
+    )
+    atomic_write_json(
+        run_dir / "state" / "agents.json",
+        {
+            "run_id": run_dir.name,
+            "agents": [
+                {
+                    "agent_id": "core-root",
+                    "name": "SYNAPSE Core",
+                    "role": "CORE",
+                    "parent_id": None,
+                    "depth": 0,
+                    "skills": [],
+                    "status": "completed",
+                },
+                {
+                    "agent_id": "breach-01",
+                    "name": "Auth Hunter",
+                    "role": "BREACH",
+                    "parent_id": "core-root",
+                    "depth": 1,
+                    "skills": ["vulnerabilities/idor"],
+                    "status": "completed",
+                },
+            ],
+        },
+    )
+    atomic_write_json(
+        run_dir / "state" / "threat_models.json",
+        {
+            "target": {
+                "target": "target",
+                "content": "# Threat Model\n- AuthZ boundary on `/api/orders/{id}`",
+                "amendments": [],
+            }
+        },
+    )
+    atomic_write_json(
+        run_dir / "state" / "coverage.json",
+        [
+            {
+                "coverage_id": "cov-0001",
+                "surface": "GET /api/orders/{id}",
+                "outcome": "reported",
+                "report_id": "vuln-0001",
+            }
+        ],
+    )
+    atomic_write_json(
+        run_dir / "state" / "notes.json",
+        {"note-1": {"title": "Session note", "category": "recon", "content": "JWT HS256"}},
+    )
+    (run_dir / "patches").mkdir(exist_ok=True)
+    patch_file = run_dir / "patches" / "vuln-0001.patch"
+    patch_file.write_text(
+        "diff --git a/orders.py b/orders.py\n@@ -1,1 +1,2 @@\n-allow()\n+check_owner()\n",
+        encoding="utf-8",
+    )
+    atomic_write_json(
+        run_dir / "state" / "gate_verdicts.json",
+        {
+            "vuln-0001": {
+                "decision": "approve",
+                "diff_sha256": "a" * 64,
+                "reason": "Clean owner check verified.",
+            }
+        },
+    )
+    atomic_write_json(
+        run_dir / "vulnerabilities.json",
+        [
+            {
+                "report_id": "vuln-0002",
+                "title": "Reflected XSS",
+                "severity": "high",
+                "endpoint": "/search",
+            },
+            {
+                "report_id": "vuln-0001",
+                "title": "BOLA on /api/orders/{id}",
+                "severity": "critical",
+                "cvss_score": 9.1,
+                "cwe": "CWE-639",
+                "endpoint": "GET /api/orders/{id}",
+                "poc": "User B fetched order 1042 -> 200 OK",
+                "patch_path": str(patch_file),
+                "diff_sha256": "a" * 64,
+                "gate_approved": True,
+            },
+        ],
+    )
+    bus = MissionEventBus(run_dir, run_id=run_dir.name)
+    bus.emit(
+        "reasoning_delta",
+        agent_id="breach-01",
+        agent_name="Auth Hunter",
+        role="BREACH",
+        data={"delta": "Checking ownership check on /api/orders/1042"},
+    )
+    bus.emit(
+        "tool_result",
+        agent_id="core-root",
+        agent_name="SYNAPSE Core",
+        role="CORE",
+        data={"tool_name": "save_threat_model", "output": '{"success": true}'},
+    )
+    bus.emit(
+        "finding_reported",
+        agent_id="breach-01",
+        agent_name="Auth Hunter",
+        role="BREACH",
+        data={
+            "report_id": "vuln-0001",
+            "title": "BOLA on /api/orders/{id}",
+            "severity": "critical",
+        },
+    )
+    bus.close()
+
+
+async def test_tui_pilot_replay_filtering_tabs_theme_and_diff_modal(tmp_path: Path) -> None:
+    run_dir = tmp_path / "run-replay"
+    _seed_rich_run_dir(run_dir)
+
+    app = SynapseTUIApp(run_dir=run_dir, animate_banner=False)
+    async with app.run_test(size=(140, 42)) as pilot:
+        await pilot.pause(0.1)
+
+        tree = app.query_one("#agent-tree", Tree)
+        assert len(tree.root.children) == 1
+        assert len(tree.root.children[0].children) == 1
+
+        # Findings DataTable is sorted Critical before High.
+        tbl = app.query_one("#findings-table", DataTable)
+        assert tbl.row_count == 2
+        first_row = tbl.get_row("vuln-0001")
+        assert first_row[1] == "CRIT"
+        assert first_row[3] == "\u2713"
+
+        # Toggle sidebar & verbose blocks & theme switching.
+        await pilot.press("b")
+        assert app.query_one("#sidebar").has_class("hidden")
+        await pilot.press("b")
+        assert not app.query_one("#sidebar").has_class("hidden")
+
+        await pilot.press("v")
+        assert app.verbose_mode is True
+        assert all(not col.collapsed for col in app.query(Collapsible))
+
+        await pilot.press("ctrl+t")
+        assert app.theme == "tokyo-night"
+
+        # Switch Blackboard tabs via digits 2..5.
+        await pilot.press("2")
+        assert app.query_one("#drawer-tabs", TabbedContent).active == "tab-threat"
+        await pilot.press("3")
+        assert app.query_one("#coverage-table", DataTable).row_count == 1
+        await pilot.press("5")
+        assert app.query_one("#drawer-tabs", TabbedContent).active == "tab-notes"
+
+        # Agent tree filtering switches trace entries cleanly.
+        breach_node = tree.root.children[0].children[0]
+        tree.select_node(breach_node)
+        await pilot.pause(0.1)
+        items = app.query_one("#trace-items").children
+        assert len(items) >= 1
+
+        # Opening FindingDetailModal shows diff and dismisses cleanly across timer ticks.
+        app.open_finding_modal("vuln-0001")
+        await pilot.pause(0.25)
+        assert isinstance(app.screen, FindingDetailModal)
+        assert app.screen.query_one("#finding-modal-diff", Static) is not None
+        await pilot.press("escape")
+        await pilot.pause(0.05)
+
+        # Opening PRPublishModal on 'p'.
+        await pilot.press("1")
+        await pilot.press("p")
+        await pilot.pause(0.05)
+        assert isinstance(app.screen, PRPublishModal)
+        await pilot.press("escape")
+
+
+async def test_tui_pilot_live_streaming_wait_for_user_and_warm_cleanup(tmp_path: Path) -> None:
+    repo = tmp_path / "tui_live_repo"
+    repo.mkdir()
+    run_dir = tmp_path / "run-live"
+    cleaned_ids: list[str] = []
+
+    class _LiveModel(Model):
+        def __init__(self) -> None:
+            self.turn = 0
+
+        async def get_response(self, *args: Any, **kwargs: Any) -> ModelResponse:  # type: ignore[override]
+            return ModelResponse(output=[], usage=Usage(), response_id="sync")
+
+        async def stream_response(
+            self,
+            system_instructions: str | None,
+            input: Any,  # noqa: A002
+            model_settings: Any,
+            tools: Any,
+            output_schema: Any,
+            handoffs: Any,
+            tracing: Any,
+            *,
+            previous_response_id: str | None,
+            conversation_id: str | None,
+            prompt: Any,
+        ) -> AsyncIterator[Any]:
+            self.turn += 1
+            if self.turn == 1:
+                call = ResponseFunctionToolCall(
+                    id="fc_ask",
+                    call_id="call_ask_1",
+                    name="wait_for_user",
+                    arguments=json.dumps(
+                        {"prompt": "Provide staging tenant", "reason": "Auth scope"}
+                    ),
+                    type="function_call",
+                )
+                resp = Response.model_construct(
+                    id="r1",
+                    created_at=1.0,
+                    model="gpt-5",
+                    object="response",
+                    output=[call],
+                    parallel_tool_calls=False,
+                    tool_choice="auto",
+                    tools=[],
+                    usage={"input_tokens": 50, "output_tokens": 10, "total_tokens": 60},
+                )
+                yield ResponseReasoningSummaryTextDeltaEvent(
+                    type="response.reasoning_summary_text.delta",
+                    delta="Need tenant slug from operator...",
+                    item_id="rs_live_1",
+                    output_index=0,
+                    sequence_number=0,
+                    summary_index=0,
+                )
+                yield ResponseOutputItemDoneEvent(
+                    type="response.output_item.done",
+                    item=call,
+                    output_index=0,
+                    sequence_number=1,
+                )
+                yield ResponseCompletedEvent(
+                    type="response.completed", response=resp, sequence_number=2
+                )
+                return
+            if self.turn == 2:
+                fin = ResponseFunctionToolCall(
+                    id="fc_fin",
+                    call_id="call_fin_1",
+                    name="finish_scan",
+                    arguments=json.dumps({"executive_summary": "Live TUI scan finished cleanly"}),
+                    type="function_call",
+                )
+                resp2 = Response.model_construct(
+                    id="r2",
+                    created_at=2.0,
+                    model="gpt-5",
+                    object="response",
+                    output=[fin],
+                    parallel_tool_calls=False,
+                    tool_choice="auto",
+                    tools=[],
+                    usage={"input_tokens": 60, "output_tokens": 10, "total_tokens": 70},
+                )
+                yield ResponseOutputItemDoneEvent(
+                    type="response.output_item.done",
+                    item=fin,
+                    output_index=0,
+                    sequence_number=1,
+                )
+                yield ResponseCompletedEvent(
+                    type="response.completed", response=resp2, sequence_number=2
+                )
+                return
+            msg = ResponseOutputMessage(
+                id="m3",
+                role="assistant",
+                status="completed",
+                type="message",
+                content=[ResponseOutputText(annotations=[], text="done", type="output_text")],
+            )
+            resp3 = Response.model_construct(
+                id="r3",
+                created_at=3.0,
+                model="gpt-5",
+                object="response",
+                output=[msg],
+                parallel_tool_calls=False,
+                tool_choice="auto",
+                tools=[],
+                usage={"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+            )
+            yield ResponseOutputItemDoneEvent(
+                type="response.output_item.done", item=msg, output_index=0, sequence_number=1
+            )
+            yield ResponseCompletedEvent(
+                type="response.completed", response=resp3, sequence_number=2
+            )
+
+    shared_live_model = _LiveModel()
+
+    class _Provider(ModelProvider):
+        def get_model(self, model_name: str | None) -> Model:
+            return shared_live_model
+
+    async def _provision(scan_id: str, **kwargs: Any) -> dict[str, Any]:
+        return {
+            "session": _LocalFsSandboxSession(tmp_path / "ws_tui", tmp_path / "sc_tui"),
+            "caido_client": None,
+            "host_caido_url": "http://127.0.0.1:48080",
+        }
+
+    async def _clean(scan_id: str) -> None:
+        cleaned_ids.append(scan_id)
+
+    cfg = LiveScanConfig(
+        raw_targets=[str(repo)],
+        run_dir=run_dir,
+        run_id="run-live-tui",
+        role="CORE",
+        single_agent=True,
+        settings=Settings(),
+        provider=_Provider(),
+        session_provisioner=_provision,
+        session_cleaner=_clean,
+    )
+    app = SynapseTUIApp(live_scan_config=cfg, animate_banner=False)
+    async with app.run_test(size=(140, 42)) as pilot:
+        # Wait for wait_for_user amber banner to appear.
+        banner = app.query_one("#user-prompt-banner", Static)
+        for _ in range(80):
+            if banner.has_class("active"):
+                break
+            await pilot.pause(0.02)
+        assert banner.has_class("active")
+
+        steer_input = app.query_one("#steer-input", Input)
+        steer_input.focus()
+        steer_input.value = "acme-staging"
+        await pilot.press("enter")
+
+        for _ in range(80):
+            if app.state_store.status == "completed":
+                break
+            await pilot.pause(0.02)
+        assert app.state_store.status == "completed"
+
+        # Slash commands /help & /agents work cleanly inside live TUI.
+        steer_input.value = "/help"
+        await pilot.press("enter")
+        await pilot.pause(0.05)
+
+    assert "run-live-tui" in cleaned_ids
+
+
+def test_cli_tui_missing_run_and_serve_dispatch(tmp_path: Path, monkeypatch: Any) -> None:
+    rc_missing = cli_main(["tui", "does-not-exist", "--runs-dir", str(tmp_path)])
+    assert rc_missing == 1
+
+    served: dict[str, Any] = {}
+
+    def _fake_serve(**kwargs: Any) -> None:
+        served.update(kwargs)
+
+    monkeypatch.setattr("synapse.cli.main.run_server", _fake_serve)
+    rc_serve = cli_main(["serve", "--host", "127.0.0.1", "--port", "9123", "--api-key", "abc"])
+    assert rc_serve == 0
+    assert served["host"] == "127.0.0.1"
+    assert served["port"] == 9123
+    assert served["api_key"] == "abc"

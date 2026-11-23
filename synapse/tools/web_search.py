@@ -29,7 +29,21 @@ async def wait_for_user(
     inner = ctx.context if isinstance(ctx.context, dict) else {}
     callback = inner.get("user_input_callback")
     if callable(callback):
-        raw = callback(prompt, clean_optional(reason))
+        cleaned_reason = clean_optional(reason)
+        sig = inspect.signature(callback)
+        accepts_meta = "agent_id" in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+        if accepts_meta:
+            raw = callback(
+                prompt,
+                cleaned_reason,
+                agent_id=inner.get("agent_id"),
+                agent_name=inner.get("agent_name"),
+                role=inner.get("role"),
+            )
+        else:
+            raw = callback(prompt, cleaned_reason)
         answer = await raw if inspect.isawaitable(raw) else raw
         return json.dumps(
             {"success": True, "response": str(answer or "").strip()},

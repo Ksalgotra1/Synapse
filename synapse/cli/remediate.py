@@ -16,19 +16,17 @@ from rich.table import Table
 
 from synapse.cli.renderer import RichMissionRenderer
 from synapse.config.loader import load_settings
+from synapse.core.mission_setup import remount_sources_for_cold_run, resolve_token_for_repo_url
 from synapse.llm.request_log import TokenCostLedger
 from synapse.remediation.github_pr import (
     PRPublishResult,
     PRStageResult,
-    parse_github_remote,
     publish_github_pr,
-    resolve_github_access_token,
     stage_fix_branch_and_proposal,
 )
 from synapse.remediation.pipeline import RemediationResult, remediate_findings
 from synapse.report.state import ReportState, resolve_run_dir, sanitize_workspace_mounts
 from synapse.runtime import session_manager
-from synapse.runtime.intake import clone_repository
 from synapse.server.events import MissionEventBus
 
 
@@ -147,22 +145,6 @@ def _has_mountable_source(mounts: Sequence[Mapping[str, Any]]) -> bool:
     )
 
 
-async def _resolve_token_for_repo_url(repo_url: str, *, cfg: Settings) -> str | None:
-    has_creds = bool(
-        (cfg.github.token or "").strip()
-        or (cfg.github.app_id and cfg.github.app_installation_id and cfg.github.app_private_key)
-    )
-    if not has_creds:
-        return None
-    if repo_url.startswith(("http://", "https://")):
-        try:
-            ref = parse_github_remote(repo_url, server_url=cfg.github.server_url)
-            return await resolve_github_access_token(cfg, api_base=ref.api_base)
-        except Exception:  # noqa: BLE001
-            return (cfg.github.token or "").strip() or None
-    return None
-
-
 async def _maybe_stage_or_publish_prs(
     *,
     report_state: ReportState,
@@ -262,50 +244,6 @@ async def run_warm_post_scan_remediation(
     return rem_results, pr_outcomes
 
 
-async def _remount_sources_for_cold_run(
-    mounts: Sequence[Mapping[str, Any]],
-    *,
-    temp_session_id: str,
-    cfg: Settings,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    local_sources: list[dict[str, Any]] = []
-    sanitized_mounts: list[dict[str, Any]] = []
-    for mount in mounts:
-        subdir = str(mount.get("workspace_subdir") or "").strip()
-        if not subdir or subdir == "api-specs":
-            continue
-        src_path = str(mount.get("host_source_path") or mount.get("source_path") or "").strip()
-        repo_url = str(mount.get("repo_url") or "").strip()
-        if src_path and Path(src_path).is_dir():
-            resolved = str(Path(src_path).resolve())
-            local_sources.append(
-                {
-                    "source_path": resolved,
-                    "workspace_subdir": subdir,
-                    "protect_metadata": bool(mount.get("protect_metadata", True)),
-                    "read_only": bool(mount.get("read_only", False)),
-                }
-            )
-            sanitized_mounts.append({**dict(mount), "host_source_path": resolved})
-        elif repo_url:
-            clone_token = await _resolve_token_for_repo_url(repo_url, cfg=cfg)
-            cloned = clone_repository(
-                repo_url, temp_session_id, dest_name=subdir, token=clone_token
-            )
-            local_sources.append(
-                {
-                    "source_path": cloned,
-                    "workspace_subdir": subdir,
-                    "protect_metadata": False,
-                    "read_only": False,
-                }
-            )
-            sanitized_mounts.append(
-                {**dict(mount), "source_type": "repository", "host_source_path": cloned}
-            )
-    return local_sources, sanitized_mounts
-
-
 def _select_findings_for_command(
     *,
     findings: Sequence[Mapping[str, Any]],
@@ -350,7 +288,7 @@ async def run_remediate_command(args: argparse.Namespace, console: Console) -> i
         return early_code
 
     temp_session_id = f"remediate-{probe_state.run_id}-{uuid.uuid4().hex[:6]}"
-    local_sources, active_mounts = await _remount_sources_for_cold_run(
+    local_sources, active_mounts = await remount_sources_for_cold_run(
         probe_state.workspace_mounts,
         temp_session_id=temp_session_id,
         cfg=cfg,
@@ -463,7 +401,7 @@ async def run_pr_command(args: argparse.Namespace, console: Console) -> int:
                 host_src = str(mount.get("host_source_path") or "").strip()
                 repo_url = str(mount.get("repo_url") or "").strip()
                 if repo_url and (not host_src or not Path(host_src).is_dir()):
-                    clone_token = await _resolve_token_for_repo_url(repo_url, cfg=cfg)
+                    clone_token = await resolve_token_for_repo_url(repo_url, cfg=cfg)
                     if clone_token:
                         break
 

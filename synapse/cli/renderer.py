@@ -532,6 +532,21 @@ class RichMissionRenderer:
             "pr_status",
         ):
             self._render_report_event(event)
+        elif etype == "operator_message":
+            self.flush_all()
+            msg = str(event.data.get("message") or "")
+            woke = " (woke agent)" if event.data.get("woke_recipient") else ""
+            target_label = event.agent_name or event.agent_id
+            self._print(Text(f"> [OPERATOR -> {target_label}]{woke} {msg}", style="bold blue"))
+        elif etype == "user_input_requested":
+            self.flush_all()
+            prompt_txt = str(event.data.get("prompt") or "")
+            self._print(
+                Text(
+                    f"⚡ [INPUT REQUESTED · {event.role} {event.agent_name}] {prompt_txt}",
+                    style="bold yellow",
+                )
+            )
         elif etype == "mission_status":
             msg = str(event.data.get("message") or event.data.get("status") or "")
             if msg:
