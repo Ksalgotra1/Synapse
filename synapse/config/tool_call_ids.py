@@ -13,7 +13,7 @@ if TYPE_CHECKING:
 
 
 _INVALID_CALL_ID_CHARS = re.compile(r"[^A-Za-z0-9_-]")
-_CALL_ITEM_TYPES = frozenset(
+CALL_ITEM_TYPES = frozenset(
     {
         "function_call",
         "custom_tool_call",
@@ -23,7 +23,8 @@ _CALL_ITEM_TYPES = frozenset(
         "computer_call",
     }
 )
-_OUTPUT_ITEM_TYPES = frozenset(
+_CALL_ITEM_TYPES = CALL_ITEM_TYPES
+OUTPUT_ITEM_TYPES = frozenset(
     {
         "function_call_output",
         "custom_tool_call_output",
@@ -33,6 +34,7 @@ _OUTPUT_ITEM_TYPES = frozenset(
         "computer_call_output",
     }
 )
+_OUTPUT_ITEM_TYPES = OUTPUT_ITEM_TYPES
 
 
 def sanitize_call_id(call_id: str | None, *, max_len: int = 64) -> str:

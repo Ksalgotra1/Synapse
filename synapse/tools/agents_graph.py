@@ -1,0 +1,407 @@
+"""Agent graph orchestration tools and coordinator-aware completion sentinels."""
+
+from __future__ import annotations
+
+import json
+import re
+from typing import TYPE_CHECKING, Any, Literal, cast
+
+from agents import RunContextWrapper, function_tool
+
+from synapse.tools.nullish import clean_optional
+
+
+if TYPE_CHECKING:
+    from synapse.core.agents import AgentCoordinator
+    from synapse.report.state import ReportState
+
+
+ChildRole = Literal["BREACH", "MEND", "GATE"]
+MessageKind = Literal["information", "instruction", "query"]
+MessagePriority = Literal["normal", "high", "urgent"]
+
+_JSON_BLOCK_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
+
+
+def _actor_meta(ctx: RunContextWrapper[Any]) -> tuple[dict[str, Any], str, str, str]:
+    inner = ctx.context if isinstance(ctx.context, dict) else {}
+    return (
+        inner,
+        str(inner.get("agent_id") or "agent"),
+        str(inner.get("agent_name") or "SYNAPSE"),
+        str(inner.get("role") or "BREACH"),
+    )
+
+
+def _get_coordinator(ctx: RunContextWrapper[Any]) -> AgentCoordinator | None:
+    inner = ctx.context if isinstance(ctx.context, dict) else {}
+    return cast("AgentCoordinator | None", inner.get("coordinator"))
+
+
+def _no_coordinator() -> str:
+    return json.dumps(
+        {
+            "success": False,
+            "error": "Multi-agent coordinator unavailable in single-agent mode.",
+        },
+        ensure_ascii=False,
+    )
+
+
+def _extract_gate_verdict_json(raw: str) -> dict[str, Any] | None:
+    text = raw.strip()
+    if not text:
+        return None
+    candidates = [text]
+    fenced = _JSON_BLOCK_RE.search(text)
+    if fenced:
+        candidates.insert(0, fenced.group(1))
+    else:
+        start = text.find("{")
+        end = text.rfind("}")
+        if start != -1 and end > start:
+            candidates.append(text[start : end + 1])
+
+    for candidate in candidates:
+        try:
+            parsed = json.loads(candidate)
+        except ValueError:
+            continue
+        if isinstance(parsed, dict) and "decision" in parsed:
+            return parsed
+    return None
+
+
+@function_tool
+async def create_agent(
+    ctx: RunContextWrapper[Any],
+    task: str,
+    name: str,
+    role: ChildRole = "BREACH",
+    skills: list[str] | None = None,
+    inherit_context: bool = False,
+    report_id: str | None = None,
+) -> str:
+    """Spawn a specialized child agent (``BREACH``, ``MEND``, or ``GATE``) in the coordinator."""
+    inner, caller_id, _, _ = _actor_meta(ctx)
+    coordinator = inner.get("coordinator")
+    if coordinator is None:
+        return _no_coordinator()
+
+    clean_name = str(name or "").strip()
+    clean_task = str(task or "").strip()
+    if not clean_name or not clean_task:
+        return json.dumps(
+            {"success": False, "error": "Both name and task are required to create a subagent."},
+            ensure_ascii=False,
+        )
+
+    norm_role = str(role).strip().upper()
+    if norm_role == "CORE":
+        return json.dumps(
+            {
+                "success": False,
+                "error": (
+                    "Only one root CORE orchestrator exists per mission; "
+                    "spawn BREACH, MEND, or GATE."
+                ),
+            },
+            ensure_ascii=False,
+        )
+    if norm_role not in ("BREACH", "MEND", "GATE"):
+        return json.dumps(
+            {"success": False, "error": f"Unsupported child role {role!r}."},
+            ensure_ascii=False,
+        )
+
+    forced_isolated = norm_role in ("MEND", "GATE") and bool(inherit_context)
+    effective_inherit = False if norm_role in ("MEND", "GATE") else bool(inherit_context)
+
+    try:
+        node = await coordinator.spawn_child(
+            parent_id=caller_id,
+            name=clean_name,
+            task=clean_task,
+            role=norm_role,
+            skills=list(skills or []),
+            inherit_context=effective_inherit,
+            report_id=clean_optional(report_id),
+        )
+    except (ValueError, RuntimeError) as exc:
+        return json.dumps({"success": False, "error": str(exc)}, ensure_ascii=False)
+
+    return json.dumps(
+        {
+            "success": True,
+            "agent_id": node.agent_id,
+            "name": node.name,
+            "role": node.role,
+            "status": node.status,
+            "inherit_context": effective_inherit,
+            "forced_isolated": forced_isolated,
+            "skills": list(node.skills),
+            "report_id": node.report_id,
+        },
+        ensure_ascii=False,
+    )
+
+
+@function_tool
+def view_agent_graph(ctx: RunContextWrapper[Any]) -> str:
+    """Inspect all spawned agents, parent-child topology, statuses, and summary counts."""
+    coordinator = _get_coordinator(ctx)
+    if coordinator is None:
+        return _no_coordinator()
+    return json.dumps({"success": True, **coordinator.graph_snapshot()}, ensure_ascii=False)
+
+
+@function_tool
+def send_message_to_agent(
+    ctx: RunContextWrapper[Any],
+    target_agent_id: str,
+    message: str,
+    message_type: MessageKind = "information",
+    priority: MessagePriority = "normal",
+) -> str:
+    """Deliver a direct mailbox message to *target_agent_id* and wake it if waiting."""
+    _, caller_id, _, _ = _actor_meta(ctx)
+    coordinator = _get_coordinator(ctx)
+    if coordinator is None:
+        return _no_coordinator()
+
+    target_id = str(target_agent_id or "").strip()
+    body = str(message or "").strip()
+    if not target_id or not body:
+        return json.dumps(
+            {"success": False, "error": "Both target_agent_id and message are required."},
+            ensure_ascii=False,
+        )
+
+    try:
+        delivered = coordinator.send_message(
+            sender_id=caller_id,
+            target_agent_id=target_id,
+            message=body,
+            message_type=message_type,
+            priority=priority,
+        )
+    except (KeyError, ValueError) as exc:
+        return json.dumps({"success": False, "error": str(exc)}, ensure_ascii=False)
+
+    return json.dumps({"success": True, **delivered}, ensure_ascii=False)
+
+
+@function_tool
+def wait_for_agents(
+    ctx: RunContextWrapper[Any],
+    reason: str,
+    agent_ids: list[str] | None = None,
+    timeout_seconds: int = 120,
+) -> str:
+    """Block until child agents finish or deliver an inbox message without burning tokens."""
+    _, caller_id, _, _ = _actor_meta(ctx)
+    coordinator = _get_coordinator(ctx)
+    if coordinator is None:
+        return _no_coordinator()
+
+    clean_reason = str(reason or "").strip() or "Waiting for subagent completion or updates"
+    bounded_timeout = max(1, min(int(timeout_seconds), 600))
+    try:
+        outcome = coordinator.prepare_wait(
+            agent_id=caller_id,
+            reason=clean_reason,
+            target_agent_ids=agent_ids,
+            timeout_seconds=bounded_timeout,
+        )
+    except (KeyError, ValueError) as exc:
+        return json.dumps({"success": False, "error": str(exc)}, ensure_ascii=False)
+
+    return json.dumps({"success": True, **outcome}, ensure_ascii=False)
+
+
+@function_tool
+async def stop_agent(
+    ctx: RunContextWrapper[Any],
+    agent_id: str,
+    reason: str = "Stopped by parent agent",
+) -> str:
+    """Gracefully cancel a running child agent and all of its active descendants."""
+    _, caller_id, _, _ = _actor_meta(ctx)
+    coordinator = _get_coordinator(ctx)
+    if coordinator is None:
+        return _no_coordinator()
+
+    target_id = str(agent_id or "").strip()
+    if not target_id:
+        return json.dumps({"success": False, "error": "agent_id is required."}, ensure_ascii=False)
+
+    try:
+        stopped_ids = await coordinator.stop_agent(
+            requester_id=caller_id,
+            target_agent_id=target_id,
+            reason=str(reason or "").strip() or "Stopped by parent agent",
+        )
+    except (KeyError, ValueError) as exc:
+        return json.dumps({"success": False, "error": str(exc)}, ensure_ascii=False)
+
+    return json.dumps(
+        {"success": True, "stopped_agent_ids": stopped_ids, "count": len(stopped_ids)},
+        ensure_ascii=False,
+    )
+
+
+@function_tool
+def agent_finish(
+    ctx: RunContextWrapper[Any],
+    summary: str,
+    findings_count: int = 0,
+) -> str:
+    """Complete a BREACH, MEND, or GATE agent assignment and hand back the summary."""
+    inner, agent_id, agent_name, role = _actor_meta(ctx)
+    clean_summary = str(summary or "").strip()
+    if not clean_summary:
+        return json.dumps(
+            {"success": False, "error": "summary cannot be empty when finishing."},
+            ensure_ascii=False,
+        )
+
+    coordinator = inner.get("coordinator")
+    if coordinator is not None:
+        running = coordinator.running_children(agent_id)
+        if running:
+            return json.dumps(
+                {
+                    "success": False,
+                    "error": (
+                        f"Cannot finish while child subagents are active: {running}. "
+                        "Call wait_for_agents(...) or inspect view_agent_graph() first."
+                    ),
+                    "running_children": running,
+                },
+                ensure_ascii=False,
+            )
+
+    report_state: ReportState | None = inner.get("report_state")
+    bound_report_id = clean_optional(inner.get("report_id"))
+    if coordinator is not None and bound_report_id is None:
+        node = coordinator.get_node(agent_id) if hasattr(coordinator, "get_node") else None
+        if node is not None:
+            bound_report_id = clean_optional(getattr(node, "report_id", None))
+
+    if role == "GATE" and (bound_report_id is not None or report_state is not None):
+        verdict = _extract_gate_verdict_json(clean_summary)
+        if verdict is None or verdict.get("decision") not in ("approve", "withhold"):
+            if bound_report_id is not None:
+                return json.dumps(
+                    {
+                        "success": False,
+                        "error": (
+                            'GATE verdict must be valid JSON with "decision": "approve" | '
+                            '"withhold", "diff_sha256", and "reason".'
+                        ),
+                    },
+                    ensure_ascii=False,
+                )
+        elif report_state is not None:
+            target_report = clean_optional(verdict.get("report_id")) or bound_report_id
+            if target_report:
+                decision: Literal["approve", "withhold"] = (
+                    "approve" if verdict["decision"] == "approve" else "withhold"
+                )
+                report_state.record_gate_verdict(
+                    target_report,
+                    decision=decision,
+                    diff_sha256=str(verdict.get("diff_sha256") or ""),
+                    reason=str(verdict.get("reason") or ""),
+                    scope=str(verdict.get("scope") or ""),
+                    reviewer_agent_id=agent_id,
+                    reviewer_agent_name=agent_name,
+                )
+
+    if isinstance(ctx.context, dict):
+        ctx.context["_finish_summary"] = clean_summary
+
+    return json.dumps(
+        {
+            "status": "finished",
+            "success": True,
+            "summary": clean_summary,
+            "findings_count": int(findings_count),
+        },
+        ensure_ascii=False,
+    )
+
+
+@function_tool
+def finish_scan(ctx: RunContextWrapper[Any], executive_summary: str) -> str:
+    """Conclude the root CORE orchestration mission after all child agents complete."""
+    inner, agent_id, _, role = _actor_meta(ctx)
+    if role != "CORE":
+        return json.dumps(
+            {
+                "success": False,
+                "error": (
+                    "finish_scan is restricted to the root CORE agent; "
+                    "call agent_finish instead."
+                ),
+            },
+            ensure_ascii=False,
+        )
+
+    clean_summary = str(executive_summary or "").strip()
+    if not clean_summary:
+        return json.dumps(
+            {"success": False, "error": "executive_summary cannot be empty."},
+            ensure_ascii=False,
+        )
+
+    coordinator = inner.get("coordinator")
+    if coordinator is not None:
+        running = coordinator.running_children(agent_id)
+        if running:
+            return json.dumps(
+                {
+                    "success": False,
+                    "error": (
+                        f"Cannot finish scan while child agents are active: {running}. "
+                        "Call wait_for_agents(...) until all child agents complete."
+                    ),
+                    "running_children": running,
+                },
+                ensure_ascii=False,
+            )
+
+    if isinstance(ctx.context, dict):
+        ctx.context["_executive_summary"] = clean_summary
+
+    return json.dumps(
+        {
+            "status": "scan_finished",
+            "success": True,
+            "executive_summary": clean_summary,
+        },
+        ensure_ascii=False,
+    )
+
+
+AGENT_GRAPH_TOOLS = [
+    create_agent,
+    view_agent_graph,
+    send_message_to_agent,
+    wait_for_agents,
+    stop_agent,
+]
+
+__all__ = [
+    "AGENT_GRAPH_TOOLS",
+    "ChildRole",
+    "MessageKind",
+    "MessagePriority",
+    "agent_finish",
+    "create_agent",
+    "finish_scan",
+    "send_message_to_agent",
+    "stop_agent",
+    "view_agent_graph",
+    "wait_for_agents",
+]

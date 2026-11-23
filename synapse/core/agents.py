@@ -1,0 +1,776 @@
+"""Hierarchical multi-agent coordinator, mailboxes, wakeup events, and graph ledger."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import threading
+import uuid
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Literal
+
+from synapse.agent.factory import build_synapse_agent
+from synapse.core.execution import AgentLoopResult, AgentRunContext, run_agent_loop
+from synapse.core.inputs import build_child_task_input
+from synapse.core.sessions import clone_session_history, create_agent_session
+from synapse.report.writer import atomic_write_json
+from synapse.tools.registry import build_mission_tools, has_web_search_credentials
+
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
+
+    from agents import SQLiteSession
+    from agents.models.interface import ModelProvider
+
+    from synapse.config.settings import Settings
+    from synapse.llm.reasoning_stream import KeyPoolManager
+    from synapse.llm.request_log import RequestLogger, TokenCostLedger
+    from synapse.report.state import ReportState
+    from synapse.server.events import MissionEventBus
+    from synapse.skills import RoleType
+    from synapse.tools.blackboard import CoverageStore, NotesStore, TodosStore
+    from synapse.tools.threat_model import ThreatModelStore
+
+
+logger = logging.getLogger(__name__)
+
+AgentStatus = Literal["queued", "running", "waiting", "completed", "failed", "stopped"]
+_TERMINAL_STATUSES = frozenset({"completed", "failed", "stopped"})
+
+
+@dataclass
+class AgentNode:
+    """Metadata tracking a registered root or child agent inside the mission graph."""
+
+    agent_id: str
+    name: str
+    role: RoleType
+    parent_id: str | None
+    depth: int
+    task: str
+    skills: list[str] = field(default_factory=list)
+    status: AgentStatus = "queued"
+    inherit_context: bool = False
+    report_id: str | None = None
+    created_at: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
+    updated_at: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
+    error: str | None = None
+    summary: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize node metadata cleanly for ``state/agents.json`` and API snapshots."""
+        return {
+            "agent_id": self.agent_id,
+            "name": self.name,
+            "role": self.role,
+            "parent_id": self.parent_id,
+            "depth": self.depth,
+            "task": self.task,
+            "skills": list(self.skills),
+            "status": self.status,
+            "inherit_context": self.inherit_context,
+            "report_id": self.report_id,
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
+            "error": self.error,
+            "summary": self.summary,
+        }
+
+
+@dataclass(frozen=True)
+class InboxMessage:
+    """Structured coordination message routed between parent and child mailboxes."""
+
+    message_id: str
+    sender_id: str
+    sender_name: str
+    sender_role: str
+    target_id: str
+    message: str
+    message_type: str = "information"
+    priority: str = "normal"
+    created_at: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize message for prompt injection and diagnostics."""
+        return {
+            "message_id": self.message_id,
+            "sender_id": self.sender_id,
+            "sender_name": self.sender_name,
+            "sender_role": self.sender_role,
+            "target_id": self.target_id,
+            "message": self.message,
+            "message_type": self.message_type,
+            "priority": self.priority,
+            "created_at": self.created_at,
+        }
+
+
+@dataclass
+class _WaitSpec:
+    reason: str
+    target_ids: list[str] | None
+    timeout_seconds: int
+
+
+def _extract_summary_from_output(output: Any) -> str:
+    if isinstance(output, str):
+        try:
+            parsed = json.loads(output)
+        except ValueError:
+            return output[:1200]
+        if isinstance(parsed, dict):
+            txt = parsed.get("summary") or parsed.get("executive_summary") or output
+            return str(txt)[:1200]
+    return str(output or "")[:1200]
+
+
+class AgentCoordinator:
+    """Async coordinator managing hierarchical agent lifecycle, mailboxes, and waits."""
+
+    def __init__(
+        self,
+        *,
+        run_id: str,
+        run_dir: Path | str,
+        settings: Settings,
+        event_bus: MissionEventBus | None = None,
+        report_state: ReportState | None = None,
+        threat_model_store: ThreatModelStore | None = None,
+        notes_store: NotesStore | None = None,
+        todos_store: TodosStore | None = None,
+        coverage_store: CoverageStore | None = None,
+        session_bundle: dict[str, Any] | None = None,
+        caido_client: Any = None,
+        ledger: TokenCostLedger | None = None,
+        request_logger: RequestLogger | None = None,
+        targets: Sequence[Mapping[str, Any]] = (),
+        workspace_mounts: Sequence[Mapping[str, Any]] = (),
+        scan_mode: str = "standard",
+        is_whitebox: bool = True,
+        is_diff_scoped: bool = False,
+        interactive: bool = False,
+        user_input_callback: Any = None,
+        provider: ModelProvider | None = None,
+        key_pool: KeyPoolManager | None = None,
+        model_override: str | None = None,
+        disable_dedupe: bool = False,
+        max_turns: int = 500,
+        max_agents: int | None = None,
+        max_concurrency: int | None = None,
+        max_agent_depth: int | None = None,
+        run_as: str | None = None,
+    ) -> None:
+        self.run_id = run_id
+        self.run_dir = Path(run_dir)
+        self.agents_json_path = self.run_dir / "state" / "agents.json"
+        self.settings = settings
+        self.event_bus = event_bus
+        self.report_state = report_state
+        self.threat_model_store = threat_model_store
+        self.notes_store = notes_store
+        self.todos_store = todos_store
+        self.coverage_store = coverage_store
+        self.session_bundle = session_bundle
+        self.caido_client = caido_client
+        self.ledger = ledger
+        self.request_logger = request_logger
+        self.targets = [dict(t) for t in targets]
+        self.workspace_mounts = [dict(m) for m in workspace_mounts]
+        self.scan_mode = scan_mode
+        self.is_whitebox = is_whitebox
+        self.is_diff_scoped = is_diff_scoped
+        self.interactive = interactive
+        self.user_input_callback = user_input_callback
+        self.provider = provider
+        self.key_pool = key_pool
+        self.model_override = model_override
+        self.disable_dedupe = disable_dedupe
+        self.max_turns = max_turns
+        self.max_agents = max_agents or settings.runtime.max_agents
+        self.max_concurrency = max_concurrency or settings.runtime.max_concurrency
+        self.max_agent_depth = max_agent_depth or settings.runtime.max_agent_depth
+        self.run_as = run_as
+        self._has_web_search = has_web_search_credentials(settings)
+
+        self._lock = threading.RLock()
+        self._semaphore = asyncio.Semaphore(self.max_concurrency)
+        self._nodes: dict[str, AgentNode] = {}
+        self._sessions: dict[str, SQLiteSession] = {}
+        self._tasks: dict[str, asyncio.Task[AgentLoopResult]] = {}
+        self._inboxes: dict[str, list[InboxMessage]] = {}
+        self._wake_events: dict[str, asyncio.Event] = {}
+        self._wait_specs: dict[str, _WaitSpec] = {}
+        self._root_id: str | None = None
+        self._next_child_seq = 1
+
+    def _persist_locked(self) -> None:
+        payload = {
+            "run_id": self.run_id,
+            "updated_at": datetime.now(UTC).isoformat(),
+            "agents": [node.to_dict() for node in self._nodes.values()],
+        }
+        atomic_write_json(self.agents_json_path, payload)
+
+    def _ensure_wake_event_locked(self, agent_id: str) -> asyncio.Event:
+        evt = self._wake_events.get(agent_id)
+        if evt is None:
+            evt = asyncio.Event()
+            self._wake_events[agent_id] = evt
+        return evt
+
+    def _notify_waiters_locked(self, changed_agent_id: str) -> None:
+        node = self._nodes.get(changed_agent_id)
+        parent_id = node.parent_id if node is not None else None
+        for waiter_id, spec in list(self._wait_specs.items()):
+            watched = spec.target_ids
+            if (watched is None and parent_id == waiter_id) or (
+                watched is not None and changed_agent_id in watched
+            ):
+                self._ensure_wake_event_locked(waiter_id).set()
+
+    def register_root(
+        self,
+        *,
+        agent_id: str,
+        name: str,
+        role: RoleType,
+        task: str,
+        session: SQLiteSession,
+    ) -> AgentNode:
+        """Register the root mission agent node before executing its loop."""
+        with self._lock:
+            node = AgentNode(
+                agent_id=agent_id,
+                name=name,
+                role=role,
+                parent_id=None,
+                depth=0,
+                task=task,
+                status="running",
+            )
+            self._root_id = agent_id
+            self._nodes[agent_id] = node
+            self._sessions[agent_id] = session
+            self._inboxes.setdefault(agent_id, [])
+            self._ensure_wake_event_locked(agent_id)
+            self._persist_locked()
+            return node
+
+    def get_node(self, agent_id: str) -> AgentNode | None:
+        """Return node metadata for *agent_id* if registered."""
+        with self._lock:
+            return self._nodes.get(agent_id)
+
+    def running_children(self, agent_id: str) -> list[str]:
+        """Return IDs of non-terminal child agents descending from *agent_id*."""
+        with self._lock:
+            active: list[str] = []
+            for nid in self._collect_descendants_locked(agent_id):
+                if nid == agent_id:
+                    continue
+                node = self._nodes.get(nid)
+                if node is not None and node.status not in _TERMINAL_STATUSES:
+                    active.append(nid)
+            return active
+
+    def graph_snapshot(self) -> dict[str, Any]:
+        """Return full mission topology, edges, and summary counts."""
+        with self._lock:
+            nodes = [node.to_dict() for node in self._nodes.values()]
+            edges = [
+                {"parent_id": n["parent_id"], "child_id": n["agent_id"]}
+                for n in nodes
+                if n["parent_id"] is not None
+            ]
+            by_status: dict[str, int] = {}
+            for item in nodes:
+                st = str(item["status"])
+                by_status[st] = by_status.get(st, 0) + 1
+            return {
+                "total": len(nodes),
+                "by_status": by_status,
+                "agents": nodes,
+                "edges": edges,
+            }
+
+    async def spawn_child(
+        self,
+        *,
+        parent_id: str,
+        name: str,
+        task: str,
+        role: Literal["BREACH", "MEND", "GATE"] = "BREACH",
+        skills: Sequence[str] = (),
+        inherit_context: bool = False,
+        report_id: str | None = None,
+    ) -> AgentNode:
+        """Validate limits, optionally clone parent history cleanly, and schedule child."""
+        if role not in ("BREACH", "MEND", "GATE"):
+            raise ValueError(f"Unsupported child role {role!r}; CORE cannot be spawned.")
+
+        effective_inherit = False if role in ("MEND", "GATE") else bool(inherit_context)
+        with self._lock:
+            parent_node = self._nodes.get(parent_id)
+            if parent_node is None:
+                raise KeyError(f"Unknown parent agent {parent_id!r}.")
+            if len(self._nodes) >= self.max_agents:
+                raise RuntimeError(
+                    f"Maximum agent limit ({self.max_agents}) reached; cannot spawn more children."
+                )
+            next_depth = parent_node.depth + 1
+            if next_depth > self.max_agent_depth:
+                raise RuntimeError(
+                    f"Maximum agent nesting depth ({self.max_agent_depth}) exceeded."
+                )
+            child_id = f"{role.lower()}-{self._next_child_seq:02d}-{uuid.uuid4().hex[:6]}"
+            self._next_child_seq += 1
+            node = AgentNode(
+                agent_id=child_id,
+                name=name,
+                role=role,
+                parent_id=parent_id,
+                depth=next_depth,
+                task=task,
+                skills=list(skills),
+                status="queued",
+                inherit_context=effective_inherit,
+                report_id=report_id,
+            )
+            self._nodes[child_id] = node
+            self._inboxes[child_id] = []
+            self._ensure_wake_event_locked(child_id)
+            parent_session = self._sessions.get(parent_id)
+            self._persist_locked()
+
+        child_session = create_agent_session(self.run_dir, child_id)
+        with self._lock:
+            self._sessions[child_id] = child_session
+
+        cloned_count = 0
+        if effective_inherit and parent_session is not None:
+            cloned_count = await clone_session_history(parent_session, child_session)
+
+        allow_graph = role in ("BREACH", "MEND") and next_depth < self.max_agent_depth
+        extra_tools = build_mission_tools(
+            role=role,
+            single_agent=not allow_graph,
+            interactive=self.interactive,
+            has_web_search=self._has_web_search,
+            settings=self.settings,
+        )
+        child_agent = build_synapse_agent(
+            name=name,
+            role=role,
+            skills=list(skills),
+            scan_mode=self.scan_mode,
+            is_whitebox=self.is_whitebox,
+            is_diff_scoped=self.is_diff_scoped,
+            model_name=self.model_override,
+            extra_tools=extra_tools,
+            settings=self.settings,
+            run_as=self.run_as,
+            interactive=self.interactive,
+            include_proxy_tools=(role in ("BREACH", "MEND")),
+        )
+        child_input = build_child_task_input(
+            task=task,
+            parent_name=parent_node.name,
+            role=role,
+            targets=self.targets,
+            workspace_mounts=self.workspace_mounts,
+            report_id=report_id,
+            inherited_context=(cloned_count > 0),
+        )
+        if self.event_bus is not None:
+            self.event_bus.emit(
+                "agent_lifecycle",
+                agent_id=child_id,
+                agent_name=name,
+                role=role,
+                data={
+                    "status": "queued",
+                    "parent_id": parent_id,
+                    "depth": next_depth,
+                    "skills": list(skills),
+                    "inherit_context": effective_inherit,
+                },
+            )
+        task_handle = asyncio.create_task(
+            self._run_child_task(node, child_agent, child_session, child_input),
+            name=f"synapse-{child_id}",
+        )
+        with self._lock:
+            self._tasks[child_id] = task_handle
+        return node
+
+    async def _run_child_task(
+        self,
+        node: AgentNode,
+        agent: Any,
+        session: SQLiteSession,
+        child_input: str,
+    ) -> AgentLoopResult:
+        loop_res: AgentLoopResult | None = None
+        err_note: str | None = None
+        final_status: AgentStatus = "failed"
+        summary_txt = ""
+
+        try:
+            async with self._semaphore:
+                with self._lock:
+                    if node.status == "stopped":
+                        return AgentLoopResult(
+                            agent_id=node.agent_id,
+                            agent_name=node.name,
+                            role=node.role,
+                            status="stopped",
+                            error="Stopped before execution started.",
+                        )
+                    node.status = "running"
+                    node.updated_at = datetime.now(UTC).isoformat()
+                    self._persist_locked()
+
+                child_ctx = AgentRunContext(
+                    run_id=self.run_id,
+                    run_dir=self.run_dir,
+                    agent_id=node.agent_id,
+                    agent_name=node.name,
+                    role=node.role,
+                    caido_client=self.caido_client,
+                    event_bus=self.event_bus,
+                    ledger=self.ledger,
+                    request_logger=self.request_logger,
+                    settings=self.settings,
+                    model_name=self.model_override,
+                    coordinator=self,
+                    report_state=self.report_state,
+                    threat_model_store=self.threat_model_store,
+                    notes_store=self.notes_store,
+                    todos_store=self.todos_store,
+                    coverage_store=self.coverage_store,
+                    interactive=self.interactive,
+                    user_input_callback=self.user_input_callback,
+                    report_id=node.report_id,
+                    disable_dedupe=self.disable_dedupe,
+                )
+                loop_res = await run_agent_loop(
+                    agent=agent,
+                    run_ctx=child_ctx,
+                    initial_input=child_input,
+                    session_bundle=self.session_bundle,
+                    sqlite_session=session,
+                    max_turns=self.max_turns,
+                    provider=self.provider,
+                    key_pool=self.key_pool,
+                )
+                final_status = loop_res.status
+                err_note = loop_res.error
+                summary_txt = _extract_summary_from_output(loop_res.final_output)
+                return loop_res
+        except asyncio.CancelledError:
+            final_status = "stopped"
+            err_note = "Cancelled by parent or mission shutdown."
+            raise
+        except Exception as exc:
+            final_status = "failed"
+            err_note = f"{type(exc).__name__}: {exc}"
+            logger.exception("Child agent %s (%s) crashed", node.name, node.agent_id)
+            return AgentLoopResult(
+                agent_id=node.agent_id,
+                agent_name=node.name,
+                role=node.role,
+                status="failed",
+                error=err_note,
+            )
+        finally:
+            self._finalize_child_locked(
+                node=node,
+                final_status=final_status,
+                err_note=err_note,
+                summary_txt=summary_txt,
+            )
+
+    def _finalize_child_locked(
+        self,
+        *,
+        node: AgentNode,
+        final_status: AgentStatus,
+        err_note: str | None,
+        summary_txt: str,
+    ) -> None:
+        """Ensure parent mailbox notification and waiter wakeups fire on every exit path."""
+        with self._lock:
+            if node.status != "stopped":
+                node.status = final_status
+            node.error = err_note
+            node.summary = summary_txt or None
+            node.updated_at = datetime.now(UTC).isoformat()
+            self._persist_locked()
+
+            if node.parent_id and node.parent_id in self._nodes:
+                body = (
+                    f"Agent {node.name} ({node.agent_id}, role={node.role}) finished with "
+                    f"status={node.status}."
+                )
+                if summary_txt:
+                    body += f"\nSummary: {summary_txt}"
+                if err_note:
+                    body += f"\nError: {err_note}"
+                self._inboxes.setdefault(node.parent_id, []).append(
+                    InboxMessage(
+                        message_id=f"msg-{uuid.uuid4().hex[:8]}",
+                        sender_id=node.agent_id,
+                        sender_name=node.name,
+                        sender_role=node.role,
+                        target_id=node.parent_id,
+                        message=body,
+                        message_type="information",
+                        priority="high" if node.status != "completed" else "normal",
+                    )
+                )
+            self._notify_waiters_locked(node.agent_id)
+
+    def send_message(
+        self,
+        *,
+        sender_id: str,
+        target_agent_id: str,
+        message: str,
+        message_type: str = "information",
+        priority: str = "normal",
+    ) -> dict[str, Any]:
+        """Deliver a mailbox message to *target_agent_id* and wake it if waiting."""
+        with self._lock:
+            target = self._nodes.get(target_agent_id)
+            if target is None:
+                raise KeyError(f"Unknown target agent {target_agent_id!r}.")
+            sender = self._nodes.get(sender_id)
+            msg = InboxMessage(
+                message_id=f"msg-{uuid.uuid4().hex[:8]}",
+                sender_id=sender_id,
+                sender_name=sender.name if sender is not None else sender_id,
+                sender_role=sender.role if sender is not None else "BREACH",
+                target_id=target_agent_id,
+                message=message,
+                message_type=message_type,
+                priority=priority,
+            )
+            self._inboxes.setdefault(target_agent_id, []).append(msg)
+            was_waiting = target.status == "waiting"
+            self._ensure_wake_event_locked(target_agent_id).set()
+            return {
+                "message_id": msg.message_id,
+                "delivered_to": target_agent_id,
+                "woke_recipient": was_waiting,
+            }
+
+    def has_unread_messages(self, agent_id: str) -> bool:
+        """Return True if *agent_id* has unread mailbox messages."""
+        with self._lock:
+            return bool(self._inboxes.get(agent_id))
+
+    def drain_inbox(self, agent_id: str) -> list[dict[str, Any]]:
+        """Pop and return all unread messages queued for *agent_id*."""
+        with self._lock:
+            queued = self._inboxes.get(agent_id, [])
+            self._inboxes[agent_id] = []
+            return [m.to_dict() for m in queued]
+
+    def is_waiting(self, agent_id: str) -> bool:
+        """Return True when *agent_id* entered ``wait_for_agents`` and awaits wakeup."""
+        with self._lock:
+            return agent_id in self._wait_specs
+
+    def prepare_wait(
+        self,
+        *,
+        agent_id: str,
+        reason: str,
+        target_agent_ids: list[str] | None,
+        timeout_seconds: int,
+    ) -> dict[str, Any]:
+        """Enter wait state unless unread messages or terminal children are already ready."""
+        with self._lock:
+            node = self._nodes.get(agent_id)
+            if node is None:
+                raise KeyError(f"Unknown agent {agent_id!r}.")
+
+            if self._inboxes.get(agent_id):
+                return {
+                    "status": "ready",
+                    "messages": self.drain_inbox(agent_id),
+                    "agents": [n.to_dict() for n in self._nodes.values()],
+                }
+
+            watched = (
+                [aid.strip() for aid in target_agent_ids if aid.strip()]
+                if target_agent_ids
+                else [
+                    nid
+                    for nid, item in self._nodes.items()
+                    if item.parent_id == agent_id
+                ]
+            )
+            active_watched = [
+                nid
+                for nid in watched
+                if nid in self._nodes and self._nodes[nid].status not in _TERMINAL_STATUSES
+            ]
+            if not active_watched:
+                return {
+                    "status": "ready",
+                    "messages": self.drain_inbox(agent_id),
+                    "agents": [n.to_dict() for n in self._nodes.values()],
+                }
+
+            evt = self._ensure_wake_event_locked(agent_id)
+            evt.clear()
+            self._wait_specs[agent_id] = _WaitSpec(
+                reason=reason,
+                target_ids=target_agent_ids if target_agent_ids else None,
+                timeout_seconds=timeout_seconds,
+            )
+            node.status = "waiting"
+            node.updated_at = datetime.now(UTC).isoformat()
+            self._persist_locked()
+            return {
+                "status": "waiting",
+                "reason": reason,
+                "waiting_for": active_watched,
+                "timeout_seconds": timeout_seconds,
+            }
+
+    async def await_wakeup(self, agent_id: str) -> dict[str, Any]:
+        """Block zero-token until child completion, message arrival, or wait timeout."""
+        with self._lock:
+            spec = self._wait_specs.get(agent_id)
+            evt = self._ensure_wake_event_locked(agent_id)
+            timeout_s = spec.timeout_seconds if spec is not None else 120
+            ready_now = bool(self._inboxes.get(agent_id)) or evt.is_set()
+
+        timed_out = False
+        if not ready_now:
+            try:
+                await asyncio.wait_for(evt.wait(), timeout=float(timeout_s))
+            except TimeoutError:
+                timed_out = True
+
+        with self._lock:
+            self._wait_specs.pop(agent_id, None)
+            node = self._nodes.get(agent_id)
+            if node is not None and node.status == "waiting":
+                node.status = "running"
+                node.updated_at = datetime.now(UTC).isoformat()
+                self._persist_locked()
+            messages = self.drain_inbox(agent_id)
+            agents = [n.to_dict() for n in self._nodes.values()]
+        return {"timed_out": timed_out, "messages": messages, "agents": agents}
+
+    def _collect_descendants_locked(self, root_agent_id: str) -> list[str]:
+        children_by_parent: dict[str, list[str]] = {}
+        for nid, node in self._nodes.items():
+            if node.parent_id is not None:
+                children_by_parent.setdefault(node.parent_id, []).append(nid)
+
+        ordered: list[str] = []
+        queue = [root_agent_id]
+        seen = {root_agent_id}
+        while queue:
+            cur = queue.pop(0)
+            ordered.append(cur)
+            for child in children_by_parent.get(cur, ()):
+                if child not in seen:
+                    seen.add(child)
+                    queue.append(child)
+        return ordered
+
+    async def stop_agent(
+        self,
+        *,
+        requester_id: str,
+        target_agent_id: str,
+        reason: str = "Stopped by parent agent",
+    ) -> list[str]:
+        """Cancel *target_agent_id* and all of its descendants cleanly."""
+        with self._lock:
+            if target_agent_id not in self._nodes:
+                raise KeyError(f"Unknown agent {target_agent_id!r}.")
+            if target_agent_id in (self._root_id, requester_id):
+                raise ValueError("Cannot stop root orchestrator or caller via stop_agent.")
+            targets = self._collect_descendants_locked(target_agent_id)
+            tasks_to_await: list[asyncio.Task[AgentLoopResult]] = []
+            for tid in targets:
+                node = self._nodes[tid]
+                if node.status not in _TERMINAL_STATUSES:
+                    node.status = "stopped"
+                    node.error = reason
+                    node.updated_at = datetime.now(UTC).isoformat()
+                task = self._tasks.get(tid)
+                if task is not None and not task.done():
+                    task.cancel()
+                    tasks_to_await.append(task)
+            self._persist_locked()
+
+        if tasks_to_await:
+            await asyncio.gather(*tasks_to_await, return_exceptions=True)
+
+        with self._lock:
+            for tid in targets:
+                self._notify_waiters_locked(tid)
+        return targets
+
+    async def shutdown_all(self, reason: str = "Mission finished") -> None:
+        """Cancel any lingering background tasks when shutting down the coordinator."""
+        with self._lock:
+            tasks_to_cancel: list[asyncio.Task[AgentLoopResult]] = []
+            for nid, node in self._nodes.items():
+                if nid == self._root_id:
+                    continue
+                task = self._tasks.get(nid)
+                if task is not None and not task.done():
+                    node.status = "stopped"
+                    node.error = reason
+                    node.updated_at = datetime.now(UTC).isoformat()
+                    task.cancel()
+                    tasks_to_cancel.append(task)
+            self._persist_locked()
+
+        if tasks_to_cancel:
+            await asyncio.gather(*tasks_to_cancel, return_exceptions=True)
+
+    @staticmethod
+    def format_wakeup_prompt(wake_payload: Mapping[str, Any]) -> str:
+        """Render a concise coordination update message upon returning from wait."""
+        lines = ["[Agent Coordination Wakeup]"]
+        if wake_payload.get("timed_out"):
+            lines.append("Wait timeout reached; inspect remaining running children if needed.")
+        messages = wake_payload.get("messages") or []
+        if messages:
+            lines.append("Inbox Updates:")
+            lines.extend(
+                f"- From {msg['sender_name']} ({msg['sender_id']}, {msg['sender_role']}): "
+                f"{msg['message']}"
+                for msg in messages
+            )
+        agents = wake_payload.get("agents") or []
+        if agents:
+            status_bits = [f"{a['agent_id']}({a['role']}): {a['status']}" for a in agents]
+            lines.append("Agent Graph: " + ", ".join(status_bits))
+        lines.append(
+            "Decide next action: reconcile threat model/coverage, spawn follow-up specialists, "
+            "wait again via `wait_for_agents`, or conclude with `finish_scan` / `agent_finish`."
+        )
+        return "\n".join(lines)
+
+
+__all__ = [
+    "AgentCoordinator",
+    "AgentNode",
+    "AgentStatus",
+    "InboxMessage",
+]

@@ -1,0 +1,629 @@
+"""Offline tests for hierarchical CORE -> BREACH orchestration, mailboxes, and isolation."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+from typing import TYPE_CHECKING, Any
+
+import pytest
+from agents.items import ModelResponse
+from agents.models.interface import Model, ModelProvider
+from agents.usage import Usage
+from openai.types.responses import (
+    Response,
+    ResponseCompletedEvent,
+    ResponseFunctionToolCall,
+    ResponseOutputItemDoneEvent,
+    ResponseOutputMessage,
+    ResponseOutputText,
+    ResponseTextDeltaEvent,
+)
+
+from synapse.config.settings import Settings
+from synapse.core.agents import AgentCoordinator
+from synapse.core.runner import run_synapse_scan
+from synapse.core.sessions import clone_session_history, create_agent_session
+from synapse.tools.blackboard import CoverageStore, NotesStore, TodosStore
+from synapse.tools.threat_model import ThreatModelStore
+from tests.test_event_bus_and_cli import _InMemorySandboxSession
+
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator, Callable
+    from pathlib import Path
+
+
+_AGENT_NAME_RE = re.compile(r"- Agent Name:\s*(.+)")
+
+
+def _extract_agent_name(system_instructions: str | None) -> str:
+    match = _AGENT_NAME_RE.search(system_instructions or "")
+    return match.group(1).strip() if match else "unknown"
+
+
+def _tool_response_events(
+    turn_id: str,
+    calls: list[tuple[str, dict[str, Any]]],
+) -> list[Any]:
+    events: list[Any] = []
+    output_items: list[Any] = []
+    for idx, (tool_name, args) in enumerate(calls, start=1):
+        call = ResponseFunctionToolCall(
+            id=f"fc_{turn_id}_{idx}",
+            call_id=f"call_{turn_id}_{idx}",
+            name=tool_name,
+            arguments=json.dumps(args),
+            type="function_call",
+        )
+        output_items.append(call)
+        events.append(
+            ResponseOutputItemDoneEvent(
+                type="response.output_item.done",
+                item=call,
+                output_index=idx - 1,
+                sequence_number=idx,
+            )
+        )
+    resp = Response.model_construct(
+        id=f"resp_{turn_id}",
+        created_at=1.0,
+        model="gpt-5",
+        object="response",
+        output=output_items,
+        parallel_tool_calls=False,
+        tool_choice="auto",
+        tools=[],
+        usage={"input_tokens": 100, "output_tokens": 35, "total_tokens": 135},
+    )
+    events.append(
+        ResponseCompletedEvent(
+            type="response.completed",
+            response=resp,
+            sequence_number=len(events) + 1,
+        )
+    )
+    return events
+
+
+def _text_response_events(turn_id: str, text: str) -> list[Any]:
+    msg = ResponseOutputMessage(
+        id=f"msg_{turn_id}",
+        type="message",
+        role="assistant",
+        status="completed",
+        content=[ResponseOutputText(type="output_text", text=text, annotations=[])],
+    )
+    resp = Response.model_construct(
+        id=f"resp_{turn_id}",
+        created_at=1.0,
+        model="gpt-5",
+        object="response",
+        output=[msg],
+        parallel_tool_calls=False,
+        tool_choice="auto",
+        tools=[],
+        usage={"input_tokens": 50, "output_tokens": 15, "total_tokens": 65},
+    )
+    return [
+        ResponseTextDeltaEvent(
+            type="response.output_text.delta",
+            delta=text,
+            item_id=f"msg_{turn_id}",
+            output_index=0,
+            content_index=0,
+            logprobs=[],
+            sequence_number=1,
+        ),
+        ResponseOutputItemDoneEvent(
+            type="response.output_item.done",
+            item=msg,
+            output_index=0,
+            sequence_number=2,
+        ),
+        ResponseCompletedEvent(
+            type="response.completed",
+            response=resp,
+            sequence_number=3,
+        ),
+    ]
+
+
+class _ScriptedRouterModel(Model):
+    def __init__(
+        self,
+        handler: Callable[[str, int, Any], AsyncIterator[Any] | list[Any]],
+    ) -> None:
+        self._handler = handler
+        self._turns: dict[str, int] = {}
+
+    async def get_response(self, *args: Any, **kwargs: Any) -> ModelResponse:  # type: ignore[override]
+        return ModelResponse(output=[], usage=Usage(), response_id="resp-sync")
+
+    async def stream_response(
+        self,
+        system_instructions: str | None,
+        input: Any,  # noqa: A002
+        model_settings: Any,
+        tools: Any,
+        output_schema: Any,
+        handoffs: Any,
+        tracing: Any,
+        *,
+        previous_response_id: str | None,
+        conversation_id: str | None,
+        prompt: Any,
+    ) -> AsyncIterator[Any]:
+        agent_name = _extract_agent_name(system_instructions)
+        turn = self._turns.get(agent_name, 0) + 1
+        self._turns[agent_name] = turn
+        result = self._handler(agent_name, turn, input)
+        if isinstance(result, list):
+            for ev in result:
+                yield ev
+        else:
+            async for ev in result:
+                yield ev
+
+
+class _FakeProvider(ModelProvider):
+    def __init__(self, model: Model) -> None:
+        self._model = model
+
+    def get_model(self, _model_name: str | None) -> Model:
+        return self._model
+
+
+@pytest.mark.asyncio
+async def test_hierarchical_core_to_two_breach_mission_and_artifacts(tmp_path: Path) -> None:
+    run_dir = tmp_path / "run"
+    ws_dir = tmp_path / "ws"
+    ws_dir.mkdir()
+
+    seen_wakeup_prompts: list[str] = []
+
+    def _core_turn(turn: int, user_input: Any) -> list[Any]:
+        core_actions: dict[int, list[tuple[str, dict[str, Any]]]] = {
+            1: [
+                (
+                    "save_threat_model",
+                    {
+                        "target": "ws://app",
+                        "content": "Unauthenticated API exposes order & search surfaces.",
+                    },
+                ),
+                (
+                    "create_agent",
+                    {
+                        "name": "BREACH IDOR",
+                        "role": "BREACH",
+                        "skills": ["vulnerabilities/idor"],
+                        "task": "Validate IDOR on /api/orders/{id}",
+                    },
+                ),
+                (
+                    "create_agent",
+                    {
+                        "name": "BREACH SQLi",
+                        "role": "BREACH",
+                        "skills": ["vulnerabilities/sql_injection"],
+                        "task": "Validate SQLi on /api/search",
+                    },
+                ),
+            ],
+            2: [("finish_scan", {"executive_summary": "Premature attempt"})],
+            3: [("wait_for_agents", {"reason": "Await BREACH specialists"})],
+        }
+        if turn in core_actions:
+            return _tool_response_events(f"core_{turn}", core_actions[turn])
+        if turn == 4:
+            seen_wakeup_prompts.append(str(user_input))
+            return _tool_response_events(
+                "core_4",
+                [
+                    ("list_coverage", {"outcome": "needs_follow_up"}),
+                    ("get_threat_model", {"target": "ws://app"}),
+                    (
+                        "save_threat_model",
+                        {
+                            "target": "ws://app",
+                            "content": (
+                                "Unauthenticated API exposes order IDOR and search SQLi."
+                            ),
+                        },
+                    ),
+                    (
+                        "finish_scan",
+                        {
+                            "executive_summary": (
+                                "Confirmed IDOR and SQLi via independent BREACH specialists."
+                            )
+                        },
+                    ),
+                ],
+            )
+        return _tool_response_events(
+            f"core_{turn}",
+            [
+                (
+                    "finish_scan",
+                    {
+                        "executive_summary": (
+                            "Confirmed IDOR and SQLi via independent BREACH specialists."
+                        )
+                    },
+                )
+            ],
+        )
+
+    def _breach_turn(agent_name: str, turn: int) -> list[Any]:
+        if turn > 1:
+            return _tool_response_events(
+                f"{agent_name}_{turn}",
+                [
+                    (
+                        "agent_finish",
+                        {"summary": f"Filed finding ({agent_name})", "findings_count": 1},
+                    )
+                ],
+            )
+        if agent_name == "BREACH IDOR":
+            return _tool_response_events(
+                "idor_1",
+                [
+                    (
+                        "amend_threat_model",
+                        {
+                            "target": "ws://app",
+                            "addendum": "Verified /api/orders/{id} accepts cross-tenant token.",
+                        },
+                    ),
+                    (
+                        "create_vulnerability_report",
+                        {
+                            "title": "Cross-Tenant Order IDOR",
+                            "description": "GET /api/orders/{id} leaks foreign order records.",
+                            "impact": "Unauthorized disclosure of customer PII.",
+                            "target": "ws://app",
+                            "technical_analysis": "No tenant_id check in SQL query.",
+                            "poc_description": "Fetch order 204 using tenant A bearer.",
+                            "poc_script_code": "curl -s http://app/api/orders/204",
+                            "remediation_steps": "Enforce tenant_id predicate on query.",
+                            "cvss_breakdown": {
+                                "attack_vector": "N",
+                                "attack_complexity": "L",
+                                "privileges_required": "L",
+                                "user_interaction": "N",
+                                "scope": "U",
+                                "confidentiality": "H",
+                                "integrity": "N",
+                                "availability": "N",
+                            },
+                            "counterevidence": "Tested control ID owned by tenant A.",
+                            "confidence": "high",
+                            "confidence_rationale": "Deterministic cross-tenant read.",
+                            "severity_change_conditions": "Escalates if PUT exists.",
+                            "endpoint": "/api/orders/{id}",
+                            "code_locations": [{"file": "src/orders.py", "start_line": 22}],
+                        },
+                    ),
+                    (
+                        "record_coverage",
+                        {
+                            "surface": "GET /api/orders/{id}",
+                            "outcome": "reported",
+                            "evidence": "Confirmed IDOR via tenant A vs tenant B",
+                            "category": "idor",
+                        },
+                    ),
+                ],
+            )
+        return _tool_response_events(
+            "sqli_1",
+            [
+                (
+                    "create_vulnerability_report",
+                    {
+                        "title": "Union SQL Injection in Search",
+                        "description": "/api/search concatenates query parameter raw.",
+                        "impact": "Database read compromise.",
+                        "target": "ws://app",
+                        "technical_analysis": "Unsanitized f-string SQL query.",
+                        "poc_description": "Injected UNION SELECT version() payload.",
+                        "poc_script_code": "curl -s 'http://app/api/search?q=1%27'",
+                        "remediation_steps": "Use parameterized cursor bindings.",
+                        "cvss_breakdown": {
+                            "attack_vector": "N",
+                            "attack_complexity": "L",
+                            "privileges_required": "N",
+                            "user_interaction": "N",
+                            "scope": "U",
+                            "confidentiality": "H",
+                            "integrity": "H",
+                            "availability": "N",
+                        },
+                        "counterevidence": "Verified error vs valid control query.",
+                        "confidence": "high",
+                        "confidence_rationale": "PostgreSQL version leaked.",
+                        "severity_change_conditions": (
+                            "Critical if stacked queries enabled."
+                        ),
+                        "endpoint": "/api/search",
+                        "code_locations": [{"file": "src/search.py", "start_line": 14}],
+                    },
+                ),
+                (
+                    "record_coverage",
+                    {
+                        "surface": "GET /api/search",
+                        "outcome": "reported",
+                        "evidence": "Confirmed SQLi on query param",
+                        "category": "sqli",
+                    },
+                ),
+            ],
+        )
+
+    def _script(agent_name: str, turn: int, user_input: Any) -> list[Any]:
+        if agent_name == "SYNAPSE Core":
+            return _core_turn(turn, user_input)
+        return _breach_turn(agent_name, turn)
+
+    result = await run_synapse_scan(
+        targets=[{"type": "local_code", "original": str(ws_dir), "workspace_subdir": "ws"}],
+        run_dir=run_dir,
+        run_id="coord-e2e",
+        role="CORE",
+        single_agent=False,
+        disable_dedupe=True,
+        settings=Settings(),
+        session_bundle={"session": _InMemorySandboxSession(ws_dir)},
+        provider=_FakeProvider(_ScriptedRouterModel(_script)),
+        run_as=None,
+    )
+
+    assert result.status == "completed"
+    assert result.findings_count == 2
+    assert result.agents_count == 3
+    assert "Confirmed IDOR and SQLi" in result.executive_summary
+    assert result.report_md_path.is_file()
+    assert result.sarif_path.is_file()
+    assert result.vulns_json_path.is_file()
+    assert (run_dir / "state" / "agents.json").is_file()
+    assert (run_dir / "state" / "agents.db").is_file()
+    assert seen_wakeup_prompts and "[Agent Coordination Wakeup]" in seen_wakeup_prompts[0]
+
+    agents_data = json.loads((run_dir / "state" / "agents.json").read_text(encoding="utf-8"))
+    assert len(agents_data["agents"]) == 3
+    tm = ThreatModelStore(run_dir).get("ws://app")
+    assert tm is not None and tm["amendments"] == []
+
+
+@pytest.mark.asyncio
+async def test_child_crash_and_max_turns_prevent_parent_wait_deadlock(tmp_path: Path) -> None:
+    run_dir = tmp_path / "run-deadlock"
+    ws_dir = tmp_path / "ws"
+    ws_dir.mkdir()
+
+    def _script(agent_name: str, turn: int, user_input: Any) -> list[Any]:
+        if agent_name == "SYNAPSE Core":
+            if turn == 1:
+                return _tool_response_events(
+                    "c1",
+                    [
+                        (
+                            "create_agent",
+                            {"name": "BREACH Crasher", "role": "BREACH", "task": "Crash cleanly"},
+                        ),
+                        (
+                            "create_agent",
+                            {
+                                "name": "BREACH MaxTurns",
+                                "role": "BREACH",
+                                "task": "Run forever past max_turns",
+                            },
+                        ),
+                    ],
+                )
+            agents_file = run_dir / "state" / "agents.json"
+            still_running = False
+            if agents_file.is_file():
+                snap = json.loads(agents_file.read_text(encoding="utf-8"))
+                still_running = any(
+                    a["role"] != "CORE" and a["status"] in ("queued", "running", "waiting")
+                    for a in snap.get("agents", [])
+                )
+            if turn == 2 or still_running:
+                return _tool_response_events(f"c{turn}", [("wait_for_agents", {"reason": "Sync"})])
+            return _tool_response_events(
+                f"c{turn}",
+                [("finish_scan", {"executive_summary": "Woke up despite child failures."})],
+            )
+        if agent_name == "BREACH Crasher":
+            raise ValueError("non-transient simulated child crash")
+        # Exceeds max_turns=6 by repeatedly calling think without finishing.
+        return _tool_response_events(f"m{turn}", [("think", {"thought": "looping"})])
+
+    res = await asyncio.wait_for(
+        run_synapse_scan(
+            targets=[{"type": "local_code", "original": str(ws_dir), "workspace_subdir": "ws"}],
+            run_dir=run_dir,
+            run_id="deadlock-check",
+            max_turns=6,
+            disable_dedupe=True,
+            settings=Settings(),
+            session_bundle={"session": _InMemorySandboxSession(ws_dir)},
+            provider=_FakeProvider(_ScriptedRouterModel(_script)),
+            run_as=None,
+        ),
+        timeout=10.0,
+    )
+    assert res.status == "completed"
+    agents_data = json.loads((run_dir / "state" / "agents.json").read_text(encoding="utf-8"))
+    statuses = {a["name"]: a["status"] for a in agents_data["agents"]}
+    assert statuses["BREACH Crasher"] == "failed"
+    assert statuses["BREACH MaxTurns"] == "failed"
+
+
+@pytest.mark.asyncio
+async def test_mend_gate_force_isolation_and_clone_strips_unmatched_calls(tmp_path: Path) -> None:
+    # 1) Direct clone_session_history test: unmatched call + trailing reasoning dropped cleanly.
+    parent_s = create_agent_session(tmp_path, "parent")
+    child_s = create_agent_session(tmp_path, "child")
+    await parent_s.add_items(
+        [
+            {"role": "user", "content": "Investigate"},
+            {"type": "function_call", "call_id": "call_done", "name": "think", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "call_done", "output": "ok"},
+            {"type": "reasoning", "id": "rs_orphan", "summary": []},
+            {
+                "type": "function_call",
+                "call_id": "call_spawn_inflight",
+                "name": "create_agent",
+                "arguments": "{}",
+            },
+        ]  # type: ignore[arg-type]
+    )
+    copied = await clone_session_history(parent_s, child_s)
+    assert copied == 3
+    cloned_items = await child_s.get_items()
+    assert len(cloned_items) == 3
+    assert all(it.get("call_id") != "call_spawn_inflight" for it in cloned_items)
+    assert all(it.get("id") != "rs_orphan" for it in cloned_items)
+    parent_s.close()
+    child_s.close()
+
+    # 2) Live coordinator forcing MEND & GATE inherit_context=False while cloning BREACH.
+    run_dir = tmp_path / "run-isolation"
+    coord = AgentCoordinator(
+        run_id="iso",
+        run_dir=run_dir,
+        settings=Settings(),
+        session_bundle={"session": _InMemorySandboxSession(tmp_path)},
+        provider=_FakeProvider(
+            _ScriptedRouterModel(
+                lambda _n, _t, _i: _tool_response_events(
+                    "iso", [("agent_finish", {"summary": "OK"})]
+                )
+            )
+        ),
+        run_as=None,
+    )
+    root_s = create_agent_session(run_dir, "core-root")
+    await root_s.add_items([{"role": "user", "content": "Root history message"}])  # type: ignore[arg-type]
+    coord.register_root(agent_id="core-root", name="Core", role="CORE", task="Root", session=root_s)
+
+    try:
+        breach_node = await coord.spawn_child(
+            parent_id="core-root",
+            name="BREACH Inherited",
+            task="Follow up",
+            role="BREACH",
+            inherit_context=True,
+        )
+        mend_node = await coord.spawn_child(
+            parent_id="core-root",
+            name="MEND Isolated",
+            task="Patch",
+            role="MEND",
+            inherit_context=True,
+            report_id="vuln-0001",
+        )
+        gate_node = await coord.spawn_child(
+            parent_id="core-root",
+            name="GATE Isolated",
+            task="Review",
+            role="GATE",
+            inherit_context=True,
+            report_id="vuln-0001",
+        )
+        assert breach_node.inherit_context is True
+        assert mend_node.inherit_context is False
+        assert gate_node.inherit_context is False
+
+        breach_items = await coord._sessions[breach_node.agent_id].get_items()
+        assert any("Root history message" in str(it) for it in breach_items)
+        mend_items = await coord._sessions[mend_node.agent_id].get_items()
+        assert not any("Root history message" in str(it) for it in mend_items)
+        gate_items = await coord._sessions[gate_node.agent_id].get_items()
+        assert not any("Root history message" in str(it) for it in gate_items)
+    finally:
+        await coord.shutdown_all()
+        root_s.close()
+
+
+@pytest.mark.asyncio
+async def test_recursive_stop_agent_cancels_parent_and_descendant(tmp_path: Path) -> None:
+    run_dir = tmp_path / "run-stop"
+    ws_dir = tmp_path / "ws"
+    ws_dir.mkdir()
+
+    def _core_stop_turn(turn: int) -> AsyncIterator[Any] | list[Any]:
+        if turn == 1:
+            return _tool_response_events(
+                "sc1",
+                [("create_agent", {"name": "BREACH Leader", "role": "BREACH", "task": "Lead"})],
+            )
+        if turn == 2:
+            return _text_response_events("sc2", "Checking hierarchy")
+        if turn == 3:
+            async def _delayed_stop() -> AsyncIterator[Any]:
+                await asyncio.sleep(0.15)
+                snapshot = json.loads(
+                    (run_dir / "state" / "agents.json").read_text(encoding="utf-8")
+                )
+                leader_id = next(
+                    a["agent_id"] for a in snapshot["agents"] if a["name"] == "BREACH Leader"
+                )
+                for ev in _tool_response_events(
+                    "sc3",
+                    [("stop_agent", {"agent_id": leader_id, "reason": "Scope narrowed"})],
+                ):
+                    yield ev
+
+            return _delayed_stop()
+        return _tool_response_events(
+            f"sc{turn}",
+            [("finish_scan", {"executive_summary": "Stopped subtree cleanly."})],
+        )
+
+    def _script(agent_name: str, turn: int, _inp: Any) -> AsyncIterator[Any] | list[Any]:
+        if agent_name == "SYNAPSE Core":
+            return _core_stop_turn(turn)
+        if agent_name == "BREACH Leader":
+            if turn == 1:
+                return _tool_response_events(
+                    "bl1",
+                    [("create_agent", {"name": "BREACH Worker", "role": "BREACH", "task": "Work"})],
+                )
+            return _tool_response_events("bl2", [("wait_for_agents", {"reason": "Wait worker"})])
+
+        async def _slow_worker() -> AsyncIterator[Any]:
+            await asyncio.sleep(30.0)
+            for ev in _tool_response_events("bw1", [("agent_finish", {"summary": "Late"})]):
+                yield ev
+
+        return _slow_worker()
+
+    res = await asyncio.wait_for(
+        run_synapse_scan(
+            targets=[{"type": "local_code", "original": str(ws_dir), "workspace_subdir": "ws"}],
+            run_dir=run_dir,
+            run_id="stop-tree",
+            disable_dedupe=True,
+            settings=Settings(),
+            session_bundle={"session": _InMemorySandboxSession(ws_dir)},
+            provider=_FakeProvider(_ScriptedRouterModel(_script)),
+            run_as=None,
+        ),
+        timeout=10.0,
+    )
+    assert res.status == "completed"
+    snapshot = json.loads((run_dir / "state" / "agents.json").read_text(encoding="utf-8"))
+    statuses = {a["name"]: a["status"] for a in snapshot["agents"]}
+    assert statuses["BREACH Leader"] == "stopped"
+    assert statuses["BREACH Worker"] == "stopped"
+    assert CoverageStore(run_dir).path.name == "coverage.json"
+    assert NotesStore(run_dir).path.name == "notes.json"
+    assert TodosStore(run_dir).path.name == "todos.json"

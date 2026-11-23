@@ -159,7 +159,49 @@ def build_initial_task_input(
     )
 
 
+def build_child_task_input(
+    *,
+    task: str,
+    parent_name: str,
+    role: RoleType,
+    targets: Sequence[Mapping[str, Any]] = (),
+    workspace_mounts: Sequence[Mapping[str, Any]] = (),
+    report_id: str | None = None,
+    inherited_context: bool = False,
+) -> str:
+    """Render a compact, structured delegated task packet for a child subagent."""
+    target_lines: list[str] = []
+    for item in targets:
+        summary = item.get("target") or item.get("value") or item.get("url") or item.get("path")
+        if summary:
+            target_lines.append(f"  - {summary}")
+
+    mount_lines: list[str] = []
+    for mount in workspace_mounts:
+        container_path = mount.get("container_path")
+        if container_path:
+            mount_lines.append(f"  - {container_path}")
+
+    parts = [
+        "<delegated_task>",
+        f"Delegated By: {parent_name}",
+        f"Assigned Role: {role}",
+        f"Context Inherited: {'yes' if inherited_context else 'no (isolated fresh session)'}",
+    ]
+    if report_id:
+        parts.append(f"Target Report ID: {report_id}")
+    if target_lines:
+        parts.append("In-Scope Targets:\n" + "\n".join(target_lines))
+    if mount_lines:
+        parts.append("Mounted Workspaces:\n" + "\n".join(mount_lines))
+    parts.append("</delegated_task>")
+    parts.append("")
+    parts.append(task.strip())
+    return "\n".join(parts)
+
+
 __all__ = [
+    "build_child_task_input",
     "build_initial_task_input",
     "make_model_settings",
     "prompt_cache_extra_args",

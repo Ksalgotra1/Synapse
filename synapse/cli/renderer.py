@@ -28,6 +28,16 @@ ROLE_STYLES: dict[str, tuple[str, str]] = {
     "GATE": ("bold green", "GATE"),
 }
 
+_SEVERITY_STYLES: dict[str, tuple[str, str]] = {
+    "critical": ("bold bright_red", "red"),
+    "high": ("bold red", "red"),
+    "medium": ("bold yellow", "yellow"),
+    "low": ("bold cyan", "cyan"),
+    "info": ("dim white", "bright_black"),
+}
+
+_TERMINAL_AGENT_STATUSES = frozenset({"completed", "failed", "stopped"})
+
 
 def _preview_lines(text: str, *, max_lines: int, from_tail: bool = False) -> str:
     lines = text.splitlines()
@@ -67,9 +77,17 @@ class RichMissionRenderer:
         self.started_at = time.monotonic()
 
         self.active_agents: dict[str, str] = {}
+        self.agents_by_id: dict[str, dict[str, str]] = {}
         self.caido_count = 0
         self.tool_calls = 0
         self.findings_count = 0
+        self.severity_counts: dict[str, int] = {
+            "critical": 0,
+            "high": 0,
+            "medium": 0,
+            "low": 0,
+            "info": 0,
+        }
         self._last_phase = "initializing"
         self._thinking_buffers: dict[str, tuple[str, str, str]] = {}
         self._assistant_buffers: dict[str, tuple[str, str, str]] = {}
@@ -123,8 +141,19 @@ class RichMissionRenderer:
             cost = snap.total_cost_usd
 
         footer_text = Text()
-        footer_text.append(f"Agents: {roles_str}", style="cyan")
+        total_seen = len(self.agents_by_id) or len(self.active_agents)
+        footer_text.append(
+            f"Agents: {len(self.active_agents)}/{total_seen} ({roles_str})",
+            style="cyan",
+        )
         footer_text.append(f"  |  Phase: {self._last_phase}", style="white")
+        sev_summary = (
+            f"C:{self.severity_counts['critical']} "
+            f"H:{self.severity_counts['high']} "
+            f"M:{self.severity_counts['medium']} "
+            f"L:{self.severity_counts['low']}"
+        )
+        footer_text.append(f"  |  Findings: {self.findings_count} ({sev_summary})", style="red")
         footer_text.append(f"  |  Tools: {self.tool_calls}", style="magenta")
         footer_text.append(f"  |  Caido: {self.caido_count}", style="yellow")
         footer_text.append(
@@ -228,11 +257,43 @@ class RichMissionRenderer:
             self._print(badge)
             return
 
+        coord_fmt = self._format_coordination_tool_call(tool_name, args)
+        if coord_fmt is not None:
+            text_part, style = coord_fmt
+            badge.append(text_part, style=style)
+            self._print(badge)
+            return
+
         args_preview = str(args or "")
         if not self.verbose and len(args_preview) > 140:
             args_preview = args_preview[:137] + "..."
         badge.append(f"  ⚙ {tool_name}({args_preview})", style="white")
         self._print(badge)
+
+    @staticmethod
+    def _format_coordination_tool_call(tool_name: str, args: Any) -> tuple[str, str] | None:
+        if tool_name in {"create_agent", "wait_for_agents", "stop_agent"}:
+            target = (
+                args.get("name") or args.get("agent_id") or args.get("reason") or ""
+                if isinstance(args, dict)
+                else ""
+            )
+            icon = {"create_agent": "🤖", "wait_for_agents": "⏳", "stop_agent": "⏹"}[tool_name]
+            return f"  {icon} {tool_name}({target})", "bold cyan"
+        if tool_name in {
+            "save_threat_model",
+            "amend_threat_model",
+            "record_coverage",
+            "update_coverage",
+        }:
+            icon = "🛡" if "threat_model" in tool_name else "📊"
+            label = (
+                args.get("target") or args.get("surface") or args.get("coverage_id") or ""
+                if isinstance(args, dict)
+                else ""
+            )
+            return f"  {icon} {tool_name}({label})", "blue"
+        return None
 
     def _render_tool_result(self, event: MissionEvent) -> None:
         tool_name = str(event.data.get("tool_name") or "")
@@ -297,22 +358,91 @@ class RichMissionRenderer:
         self.flush_all()
         status = str(event.data.get("status") or "")
         self._last_phase = status or self._last_phase
+        self.agents_by_id[event.agent_id] = {
+            "name": event.agent_name,
+            "role": event.role,
+            "status": status or "unknown",
+        }
         line = _format_role_badge(event.role, event.agent_name)
-        if status in ("running", "created"):
+        if status in ("queued", "running", "created"):
             self.active_agents[event.agent_id] = event.role
             model = event.data.get("model", "")
+            marker = "◷" if status == "queued" else "◈"
             line.append(
-                f"  ◈ {status}" + (f" (model={model})" if model else ""),
-                style="green",
+                f"  {marker} {status}" + (f" (model={model})" if model else ""),
+                style="cyan" if status == "queued" else "green",
             )
             self._print(line)
             return
-        self.active_agents.pop(event.agent_id, None)
+        if status == "waiting":
+            self.active_agents[event.agent_id] = event.role
+            line.append("  ⏸ waiting (zero-token pause)", style="yellow")
+            self._print(line)
+            return
+        if status in _TERMINAL_AGENT_STATUSES:
+            self.active_agents.pop(event.agent_id, None)
         err = event.data.get("error")
-        style = "bold red" if status == "failed" else "bold green"
+        style = (
+            "bold red"
+            if status == "failed"
+            else ("yellow" if status == "stopped" else "bold green")
+        )
         msg = f"  ◆ {status}" + (f": {err}" if err else "")
         line.append(msg, style=style)
         self._print(line)
+
+    def _render_report_event(self, event: MissionEvent) -> None:
+        etype = event.type
+        if etype == "finding_reported":
+            self.findings_count += 1
+            sev = str(event.data.get("severity") or "info").lower()
+            if sev in self.severity_counts:
+                self.severity_counts[sev] += 1
+            text_style, border_style = _SEVERITY_STYLES.get(sev, ("bold red", "red"))
+            rid = str(event.data.get("report_id") or "")
+            title = str(event.data.get("title") or "Finding")
+            cvss = event.data.get("cvss_score")
+            endpoint = event.data.get("endpoint") or ""
+            suffix = f" (CVSS {cvss})" if cvss is not None else ""
+            loc = f"\nEndpoint: {endpoint}" if endpoint else ""
+            self._print(
+                Panel(
+                    Text(f"[{sev.upper()}] {rid} {title}{suffix}{loc}".strip(), style=text_style),
+                    border_style=border_style,
+                    padding=(0, 1),
+                )
+            )
+            return
+        if etype == "finding_updated":
+            prev_sev = str(event.data.get("previous_severity") or "").lower()
+            new_sev = str(event.data.get("severity") or "").lower()
+            if prev_sev != new_sev:
+                if prev_sev in self.severity_counts and self.severity_counts[prev_sev] > 0:
+                    self.severity_counts[prev_sev] -= 1
+                if new_sev in self.severity_counts:
+                    self.severity_counts[new_sev] += 1
+            rid = str(event.data.get("report_id") or "")
+            gate_ok = " [GATE approved]" if event.data.get("gate_approved") else ""
+            self._print(
+                Text(f"  ↻ Updated {rid} ({new_sev.upper()}){gate_ok}", style="cyan")
+            )
+            return
+        if etype == "finding_deleted":
+            if self.findings_count > 0:
+                self.findings_count -= 1
+            sev = str(event.data.get("severity") or "info").lower()
+            if sev in self.severity_counts and self.severity_counts[sev] > 0:
+                self.severity_counts[sev] -= 1
+            rid = str(event.data.get("report_id") or "")
+            reason = str(event.data.get("reason") or "")
+            self._print(Text(f"  ✕ Retracted {rid}: {reason}", style="dim yellow"))
+            return
+        if etype == "gate_verdict":
+            decision = str(event.data.get("decision") or "").upper()
+            rid = str(event.data.get("report_id") or "")
+            digest = str(event.data.get("diff_sha256") or "")[:12]
+            style = "bold green" if decision == "APPROVE" else "bold red"
+            self._print(Text(f"  ⚖ [GATE {decision}] {rid} diff={digest}", style=style))
 
     def _handle_assistant_message(self, event: MissionEvent) -> None:
         self._flush_thinking(event.agent_id)
@@ -348,17 +478,8 @@ class RichMissionRenderer:
             self._render_tool_result(event)
         elif etype == "agent_lifecycle":
             self._handle_lifecycle_event(event)
-        elif etype == "finding_reported":
-            self.findings_count += 1
-            title = str(event.data.get("title") or "Finding")
-            severity = str(event.data.get("severity") or "UNKNOWN").upper()
-            self._print(
-                Panel(
-                    Text(f"[{severity}] {title}", style="bold red"),
-                    border_style="red",
-                    padding=(0, 1),
-                )
-            )
+        elif etype in ("finding_reported", "finding_updated", "finding_deleted", "gate_verdict"):
+            self._render_report_event(event)
         elif etype == "mission_status":
             msg = str(event.data.get("message") or event.data.get("status") or "")
             if msg:

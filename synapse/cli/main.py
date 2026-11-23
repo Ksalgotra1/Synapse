@@ -12,15 +12,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 from rich.console import Console
+from rich.table import Table
 
-from synapse.agent.factory import build_synapse_agent
 from synapse.cli.renderer import RichMissionRenderer, replay_events_file
 from synapse.config.loader import load_settings
 from synapse.config.settings import DEFAULT_MAX_TURNS
-from synapse.core.execution import AgentRunContext, run_agent_loop
-from synapse.core.inputs import build_initial_task_input
-from synapse.core.sessions import create_agent_session
-from synapse.llm.request_log import RequestLogger, TokenCostLedger
+from synapse.core.runner import ScanRunResult, run_synapse_scan
 from synapse.runtime import session_manager
 from synapse.runtime.api_spec import fetch_postman_collection
 from synapse.runtime.intake import (
@@ -43,6 +40,20 @@ from synapse.skills import validate_requested_skills
 if TYPE_CHECKING:
     from synapse.config.settings import Settings
     from synapse.skills import RoleType
+
+
+class _ExplicitRoleAction(argparse.Action):
+    """Record explicit ``--role`` selection while preserving ``default="CORE"``."""
+
+    def __call__(
+        self,
+        _parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: Any,
+        _option_string: str | None = None,
+    ) -> None:
+        setattr(namespace, self.dest, values)
+        namespace._role_explicit = True
 
 
 def _parse_skills(raw_skills: list[str] | None) -> list[str]:
@@ -69,8 +80,26 @@ def _build_parser() -> argparse.ArgumentParser:
     scan.add_argument(
         "--role",
         choices=["BREACH", "CORE", "MEND", "GATE"],
-        default="BREACH",
-        help="Agent role archetype (default: BREACH)",
+        default="CORE",
+        action=_ExplicitRoleAction,
+        help="Root agent role archetype (default: CORE orchestrator)",
+    )
+    scan.add_argument(
+        "--single-agent",
+        action="store_true",
+        help="Opt into standalone single-agent mode (defaults role to BREACH without create_agent)",
+    )
+    scan.add_argument("--max-agents", type=int, default=None, help="Maximum child agents allowed")
+    scan.add_argument(
+        "--max-concurrency",
+        type=int,
+        default=None,
+        help="Maximum concurrent running agents",
+    )
+    scan.add_argument(
+        "--no-dedupe",
+        action="store_true",
+        help="Disable LLM semantic finding deduplication",
     )
     scan.add_argument(
         "--skills",
@@ -216,11 +245,39 @@ async def _cleanup_scan_resources(
         console.print(f"[dim]Events saved to {bus.events_path}[/dim]")
 
 
+def _resolve_scan_role(args: argparse.Namespace) -> RoleType:
+    if bool(getattr(args, "single_agent", False)) and not bool(
+        getattr(args, "_role_explicit", False)
+    ):
+        return "BREACH"
+    return cast("RoleType", str(args.role).upper())
+
+
+def _print_summary_table(console: Console, result: ScanRunResult) -> None:
+    table = Table(title=f"SYNAPSE Mission Summary — {result.run_id}", show_header=True)
+    table.add_column("Metric", style="bold cyan")
+    table.add_column("Value")
+    sevs = result.severity_counts
+    sev_txt = (
+        f"Critical={sevs.get('critical', 0)}  High={sevs.get('high', 0)}  "
+        f"Medium={sevs.get('medium', 0)}  Low={sevs.get('low', 0)}  Info={sevs.get('info', 0)}"
+    )
+    table.add_row("Status", result.status)
+    mode_tag = "single-agent" if result.single_agent else "hierarchical"
+    table.add_row("Root Role", f"{result.role} ({mode_tag})")
+    table.add_row("Agents Run", str(result.agents_count))
+    table.add_row("Findings", f"{result.findings_count} ({sev_txt})")
+    table.add_row("Cost (USD)", f"${result.total_cost_usd:.4f}")
+    table.add_row("Markdown Report", str(result.report_md_path))
+    table.add_row("SARIF Report", str(result.sarif_path))
+    console.print(table)
+
+
 async def _run_scan(args: argparse.Namespace, console: Console) -> int:
     cfg = load_settings()
     if args.model:
         cfg = cfg.model_copy(update={"llm": cfg.llm.model_copy(update={"model": args.model})})
-    role = cast("RoleType", str(args.role).upper())
+    role = _resolve_scan_role(args)
     validated_skills = _validate_scan_args(args, role)
 
     targets_info = _classify_targets(list(args.targets), cfg=cfg)
@@ -230,6 +287,7 @@ async def _run_scan(args: argparse.Namespace, console: Console) -> int:
     consumer: asyncio.Task[None] | None = None
     renderer: RichMissionRenderer | None = None
     session_bundle: dict[str, Any] | None = None
+    scan_result: ScanRunResult | None = None
 
     try:
         local_sources, diff_text = _prepare_targets(
@@ -243,17 +301,13 @@ async def _run_scan(args: argparse.Namespace, console: Console) -> int:
         run_dir.mkdir(parents=True, exist_ok=True)
 
         bus = MissionEventBus(run_dir, run_id=run_id)
-        ledger = TokenCostLedger(cfg.llm)
-        req_logger = RequestLogger(run_dir)
         renderer = RichMissionRenderer(
             console=console,
             verbose=bool(args.verbose),
             live_footer=not args.no_live and console.is_terminal,
-            ledger=ledger,
         )
-
         agent_id = f"{role.lower()}-root"
-        agent_name = f"{role} Agent"
+        agent_name = "SYNAPSE Core" if role == "CORE" else f"SYNAPSE {role}"
         renderer.start()
         consumer = asyncio.create_task(renderer.consume(bus))
 
@@ -281,50 +335,30 @@ async def _run_scan(args: argparse.Namespace, console: Console) -> int:
             status_sink=_status_sink,
             settings=cfg,
         )
-        agent = build_synapse_agent(
-            name=agent_name,
+
+        scan_result = await run_synapse_scan(
+            targets=_build_scope_targets(targets_info),
+            run_dir=run_dir,
+            run_id=run_id,
+            workspace_mounts=local_sources,
+            instruction=args.instruction,
             role=role,
-            skills=validated_skills,
+            single_agent=bool(args.single_agent),
             scan_mode=args.mode,
+            skills=validated_skills,
             is_whitebox=is_whitebox_scan(targets_info),
             is_diff_scoped=bool(diff_text),
             model_name=args.model,
+            max_turns=int(args.max_turns),
+            max_agents=args.max_agents,
+            max_concurrency=args.max_concurrency,
+            disable_dedupe=bool(args.no_dedupe),
             settings=cfg,
+            event_bus=bus,
+            session_bundle=session_bundle,
+            caido_client=session_bundle.get("caido_client"),
         )
-        initial_input = build_initial_task_input(
-            targets=_build_scope_targets(targets_info),
-            workspace_mounts=local_sources,
-            instruction=args.instruction,
-            scan_mode=args.mode,
-            role=role,
-            diff_scope=diff_text,
-        )
-        sqlite_session = create_agent_session(run_dir, agent_id)
-        try:
-            run_ctx = AgentRunContext(
-                run_id=run_id,
-                run_dir=run_dir,
-                agent_id=agent_id,
-                agent_name=agent_name,
-                role=role,
-                caido_client=session_bundle["caido_client"],
-                event_bus=bus,
-                ledger=ledger,
-                request_logger=req_logger,
-                settings=cfg,
-                model_name=args.model,
-            )
-            result = await run_agent_loop(
-                agent=agent,
-                session_bundle=session_bundle,
-                run_ctx=run_ctx,
-                initial_input=initial_input,
-                sqlite_session=sqlite_session,
-                max_turns=int(args.max_turns),
-            )
-        finally:
-            sqlite_session.close()
-        return 0 if result.status == "completed" else 1
+        return 0 if scan_result.status == "completed" else 1
     finally:
         await _cleanup_scan_resources(
             run_id=run_id,
@@ -334,6 +368,8 @@ async def _run_scan(args: argparse.Namespace, console: Console) -> int:
             session_bundle=session_bundle,
             console=console,
         )
+        if scan_result is not None:
+            _print_summary_table(console, scan_result)
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -40,18 +40,25 @@ from synapse.tools.output_store import (
 
 
 if TYPE_CHECKING:
+    from agents.models.interface import ModelProvider
     from agents.sandbox import SandboxAgent
     from agents.sandbox.session import BaseSandboxSession
 
     from synapse.config.settings import Settings
+    from synapse.core.agents import AgentCoordinator
     from synapse.llm.request_log import RequestLogger, TokenCostLedger
+    from synapse.report.state import ReportState
     from synapse.server.events import MissionEventBus
     from synapse.skills import RoleType
+    from synapse.tools.blackboard import CoverageStore, NotesStore, TodosStore
+    from synapse.tools.threat_model import ThreatModelStore
 
 
 logger = logging.getLogger(__name__)
 
 _MAX_TRANSIENT_ATTEMPTS = 4
+_MAX_RESUME_CYCLES = 40
+_MAX_CLOSURE_NUDGES = 2
 
 
 @dataclass
@@ -69,6 +76,16 @@ class AgentRunContext:
     request_logger: RequestLogger | None = None
     settings: Settings | None = None
     model_name: str | None = None
+    coordinator: AgentCoordinator | None = None
+    report_state: ReportState | None = None
+    threat_model_store: ThreatModelStore | None = None
+    notes_store: NotesStore | None = None
+    todos_store: TodosStore | None = None
+    coverage_store: CoverageStore | None = None
+    interactive: bool = False
+    user_input_callback: Any = None
+    report_id: str | None = None
+    disable_dedupe: bool = False
     loaded_skills: set[str] = field(default_factory=set)
     tool_flags: dict[str, bool] = field(default_factory=dict)
     extra: dict[str, Any] = field(default_factory=dict)
@@ -83,6 +100,17 @@ class AgentRunContext:
             "role": self.role,
             "caido_client": self.caido_client,
             "event_bus": self.event_bus,
+            "settings": self.settings,
+            "coordinator": self.coordinator,
+            "report_state": self.report_state,
+            "threat_model_store": self.threat_model_store,
+            "notes_store": self.notes_store,
+            "todos_store": self.todos_store,
+            "coverage_store": self.coverage_store,
+            "interactive": self.interactive,
+            "user_input_callback": self.user_input_callback,
+            "report_id": self.report_id,
+            "disable_dedupe": self.disable_dedupe,
             "loaded_skills": self.loaded_skills,
             **self.tool_flags,
             **self.extra,
@@ -351,6 +379,17 @@ async def _attempt_recovery(
     return False, policy_retried, None
 
 
+def _is_confirmed_finish(tool_name: str, output_text: str, role: str) -> bool:
+    expected = "finish_scan" if role == "CORE" else "agent_finish"
+    if tool_name != expected:
+        return False
+    try:
+        parsed = json.loads(output_text)
+    except ValueError:
+        return True
+    return not isinstance(parsed, dict) or parsed.get("success") is not False
+
+
 async def _stream_single_attempt(
     *,
     agent: SandboxAgent[Any],
@@ -362,8 +401,9 @@ async def _stream_single_attempt(
     model_name: str,
     call_id_to_name: dict[str, str],
     turn_started: float,
-) -> Any:
+) -> tuple[Any, bool]:
     """Run one streamed Runner execution and forward reasoning/tool/usage events."""
+    finish_confirmed = False
     stream_res = Runner.run_streamed(
         agent,
         input=current_input,
@@ -397,7 +437,12 @@ async def _stream_single_attempt(
                 run_ctx=run_ctx,
                 call_id_to_name=call_id_to_name,
             )
-    return stream_res.final_output
+            item = stream_event.item
+            if stream_event.name == "tool_output" and isinstance(item, ToolCallOutputItem):
+                tname = call_id_to_name.get(str(item.call_id or ""), "")
+                if _is_confirmed_finish(tname, str(item.output), run_ctx.role):
+                    finish_confirmed = True
+    return stream_res.final_output, finish_confirmed
 
 
 def _seed_run_context_from_agent(agent: SandboxAgent[Any], run_ctx: AgentRunContext) -> None:
@@ -408,6 +453,131 @@ def _seed_run_context_from_agent(agent: SandboxAgent[Any], run_ctx: AgentRunCont
             run_ctx.tool_flags.setdefault(flag_key, flag_val)
 
 
+async def _run_with_transient_retries(
+    *,
+    agent: SandboxAgent[Any],
+    current_input: str,
+    run_ctx: AgentRunContext,
+    model_provider: ModelProvider,
+    model_settings: Any,
+    sandbox_session: BaseSandboxSession | None,
+    sqlite_session: SQLiteSession | None,
+    cfg: Settings,
+    max_turns: int,
+    model_name: str,
+    call_id_to_name: dict[str, str],
+    pool: KeyPoolManager,
+    last_leased_key: list[str | None],
+) -> tuple[bool, Any, bool, str | None]:
+    """Execute streamed run with context compaction, safety rewrite, and 429/5xx retries."""
+    policy_retried = False
+    active_input = current_input
+    last_error: str | None = None
+
+    for attempt in range(1, _MAX_TRANSIENT_ATTEMPTS + 1):
+        turn_started = time.monotonic()
+        if sqlite_session is not None:
+            await scrub_context_images(
+                sqlite_session,
+                max_images=cfg.runtime.max_context_images,
+            )
+            await maybe_compact_session(sqlite_session, context_settings=cfg.context)
+
+        run_cfg = RunConfig(
+            model_provider=model_provider,
+            model_settings=model_settings,
+            tracing_disabled=True,
+            sandbox=(
+                SandboxRunConfig(session=sandbox_session) if sandbox_session is not None else None
+            ),
+        )
+        try:
+            final_output, finish_confirmed = await _stream_single_attempt(
+                agent=agent,
+                current_input=active_input,
+                run_ctx=run_ctx,
+                run_cfg=run_cfg,
+                sqlite_session=sqlite_session,
+                max_turns=max_turns,
+                model_name=model_name,
+                call_id_to_name=call_id_to_name,
+                turn_started=turn_started,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            err_msg = failure_text(exc)
+            last_error = err_msg
+            if run_ctx.request_logger is not None:
+                run_ctx.request_logger.log(
+                    agent_id=run_ctx.agent_id,
+                    role=run_ctx.role,
+                    model=model_name,
+                    latency_ms=(time.monotonic() - turn_started) * 1000.0,
+                    status="error",
+                    error=err_msg,
+                )
+            retry, policy_retried, next_input = await _attempt_recovery(
+                exc,
+                attempt=attempt,
+                cfg=cfg,
+                sqlite_session=sqlite_session,
+                policy_retried=policy_retried,
+                pool=pool,
+                last_leased_key=last_leased_key[0],
+            )
+            if retry:
+                if next_input is not None:
+                    active_input = next_input
+                continue
+            logger.exception("Agent %s failed: %s", run_ctx.agent_name, err_msg)
+            return False, None, False, last_error
+        else:
+            return True, final_output, finish_confirmed, None
+
+    return False, None, False, last_error
+
+
+def _closure_nudge_prompt(role: str) -> str:
+    finish_tool = "finish_scan" if role == "CORE" else "agent_finish"
+    return (
+        f"You ended your turn with plain text instead of invoking `{finish_tool}`"
+        f"{' or `wait_for_agents`' if role == 'CORE' else ''}. "
+        f"Continue testing or call `{finish_tool}` when your assignment is genuinely complete."
+    )
+
+
+async def _next_coordination_input(
+    *,
+    run_ctx: AgentRunContext,
+    coord: AgentCoordinator,
+    closure_nudges: int,
+) -> tuple[str | None, int]:
+    """Resolve wakeup/inbox input or 2-turn closure nudge; return ``(None, nudges)`` to stop."""
+    if coord.is_waiting(run_ctx.agent_id):
+        _emit_event(run_ctx, "agent_lifecycle", {"status": "waiting"})
+        wake_payload = await coord.await_wakeup(run_ctx.agent_id)
+        _emit_event(
+            run_ctx,
+            "agent_lifecycle",
+            {"status": "running", "timed_out": wake_payload.get("timed_out", False)},
+        )
+        return coord.format_wakeup_prompt(wake_payload), closure_nudges
+
+    if coord.has_unread_messages(run_ctx.agent_id):
+        msgs = coord.drain_inbox(run_ctx.agent_id)
+        agents = coord.graph_snapshot()["agents"]
+        prompt = coord.format_wakeup_prompt(
+            {"timed_out": False, "messages": msgs, "agents": agents}
+        )
+        return prompt, closure_nudges
+
+    if closure_nudges < _MAX_CLOSURE_NUDGES:
+        return _closure_nudge_prompt(run_ctx.role), closure_nudges + 1
+
+    return None, closure_nudges
+
+
 async def run_agent_loop(
     *,
     agent: SandboxAgent[Any],
@@ -416,10 +586,10 @@ async def run_agent_loop(
     session_bundle: dict[str, Any] | None = None,
     sqlite_session: SQLiteSession | None = None,
     max_turns: int = 500,
-    provider: SynapseProvider | None = None,
+    provider: ModelProvider | None = None,
     key_pool: KeyPoolManager | None = None,
 ) -> AgentLoopResult:
-    """Execute *agent* cleanly with live reasoning/tool events and retry recovery."""
+    """Execute *agent* cleanly with wait/mailbox resume, reasoning/tool events, and retries."""
     cfg: Settings = run_ctx.settings or load_settings()
     model_name = (
         run_ctx.model_name
@@ -447,84 +617,61 @@ async def run_agent_loop(
 
     call_id_to_name: dict[str, str] = {}
     current_input = initial_input
-    policy_retried = False
     final_output: Any = None
     last_error: str | None = None
-    succeeded = False
+    status: Literal["completed", "failed", "stopped"] = "failed"
+    closure_nudges = 0
+    coord = run_ctx.coordinator
 
     try:
-        for attempt in range(1, _MAX_TRANSIENT_ATTEMPTS + 1):
-            turn_started = time.monotonic()
-            if sqlite_session is not None:
-                await scrub_context_images(
-                    sqlite_session,
-                    max_images=cfg.runtime.max_context_images,
-                )
-                await maybe_compact_session(sqlite_session, context_settings=cfg.context)
-
-            run_cfg = RunConfig(
+        for _cycle in range(_MAX_RESUME_CYCLES):
+            ok, final_output, finish_ok, last_error = await _run_with_transient_retries(
+                agent=agent,
+                current_input=current_input,
+                run_ctx=run_ctx,
                 model_provider=model_provider,
                 model_settings=model_settings,
-                tracing_disabled=True,
-                sandbox=(
-                    SandboxRunConfig(session=sandbox_session)
-                    if sandbox_session is not None
-                    else None
-                ),
+                sandbox_session=sandbox_session,
+                sqlite_session=sqlite_session,
+                cfg=cfg,
+                max_turns=max_turns,
+                model_name=model_name,
+                call_id_to_name=call_id_to_name,
+                pool=pool,
+                last_leased_key=last_leased_key,
             )
-            try:
-                final_output = await _stream_single_attempt(
-                    agent=agent,
-                    current_input=current_input,
-                    run_ctx=run_ctx,
-                    run_cfg=run_cfg,
-                    sqlite_session=sqlite_session,
-                    max_turns=max_turns,
-                    model_name=model_name,
-                    call_id_to_name=call_id_to_name,
-                    turn_started=turn_started,
-                )
-                succeeded = True
+            if not ok:
+                status = "failed"
                 break
-            except Exception as exc:
-                err_msg = failure_text(exc)
-                last_error = err_msg
-                if run_ctx.request_logger is not None:
-                    run_ctx.request_logger.log(
-                        agent_id=run_ctx.agent_id,
-                        role=run_ctx.role,
-                        model=model_name,
-                        latency_ms=(time.monotonic() - turn_started) * 1000.0,
-                        status="error",
-                        error=err_msg,
-                    )
-                retry, policy_retried, next_input = await _attempt_recovery(
-                    exc,
-                    attempt=attempt,
-                    cfg=cfg,
-                    sqlite_session=sqlite_session,
-                    policy_retried=policy_retried,
-                    pool=pool,
-                    last_leased_key=last_leased_key[0],
-                )
-                if retry:
-                    if next_input is not None:
-                        current_input = next_input
-                    continue
-                logger.exception("Agent %s failed: %s", run_ctx.agent_name, err_msg)
+            if finish_ok or coord is None:
+                status = "completed"
                 break
+
+            next_input, closure_nudges = await _next_coordination_input(
+                run_ctx=run_ctx,
+                coord=coord,
+                closure_nudges=closure_nudges,
+            )
+            if next_input is None:
+                status = "completed"
+                break
+            current_input = next_input
+    except asyncio.CancelledError:
+        status = "stopped"
+        last_error = "Stopped by parent or mission shutdown."
+        _emit_event(run_ctx, "agent_lifecycle", {"status": "stopped", "error": last_error})
+        raise
     finally:
         with contextlib.suppress(Exception):
             reset_spill_writer(spill_token)
 
     reqs, in_t, cached_t, out_t, reason_t, cost = _snapshot_metrics(run_ctx)
-    status: Literal["completed", "failed"] = "completed" if succeeded else "failed"
     _emit_event(
         run_ctx,
         "agent_lifecycle",
         {
             "status": status,
-            "error": None if succeeded else last_error,
+            "error": last_error if status != "completed" else None,
             "cost_usd": cost,
             "requests": reqs,
         },
@@ -535,7 +682,7 @@ async def run_agent_loop(
         role=run_ctx.role,
         status=status,
         final_output=final_output,
-        error=None if succeeded else last_error,
+        error=last_error if status != "completed" else None,
         requests=reqs,
         input_tokens=in_t,
         cached_input_tokens=cached_t,

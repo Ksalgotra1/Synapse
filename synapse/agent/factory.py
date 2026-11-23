@@ -7,7 +7,7 @@ import logging
 import weakref
 from typing import TYPE_CHECKING, Any, cast
 
-from agents import FunctionTool, StopAtTools, function_tool
+from agents import FunctionTool, ToolsToFinalOutputResult, function_tool
 from agents.sandbox import SandboxAgent
 from agents.sandbox.capabilities import Filesystem, Shell
 
@@ -24,6 +24,7 @@ from synapse.config.tool_call_arguments import (
     repair_json_arguments,
 )
 from synapse.skills import RoleType, validate_requested_skills
+from synapse.tools.agents_graph import agent_finish, finish_scan
 from synapse.tools.load_skill import load_skill
 from synapse.tools.output_store import bound_and_store
 from synapse.tools.proxy import PROXY_TOOLS
@@ -32,10 +33,12 @@ from synapse.tools.proxy import PROXY_TOOLS
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+    from agents.agent import ToolsToFinalOutputFunction
+    from agents.run_context import RunContextWrapper
     from agents.sandbox.capabilities import Capability
     from agents.sandbox.capabilities.filesystem import FilesystemToolSet
     from agents.sandbox.capabilities.shell import ShellToolSet
-    from agents.tool import Tool
+    from agents.tool import FunctionToolResult, Tool
     from agents.tool_context import ToolContext
 
     from synapse.config.settings import ContextSettings, Settings
@@ -58,29 +61,43 @@ def think(thought: str) -> str:
     return json.dumps({"recorded": True, "characters": len(thought or "")})
 
 
-@function_tool
-def agent_finish(summary: str, findings_count: int = 0) -> str:
-    """Complete a BREACH, MEND, or GATE agent assignment and hand back the summary."""
-    return json.dumps(
-        {
-            "finished": True,
-            "summary": summary,
-            "findings_count": findings_count,
-        },
-        ensure_ascii=False,
-    )
+def _parse_tool_json(raw: Any) -> dict[str, Any] | None:
+    if isinstance(raw, dict):
+        return raw
+    if not isinstance(raw, str):
+        return None
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
 
 
-@function_tool
-def finish_scan(executive_summary: str) -> str:
-    """Conclude the root CORE orchestration mission after all children finish."""
-    return json.dumps(
-        {
-            "scan_finished": True,
-            "executive_summary": executive_summary,
-        },
-        ensure_ascii=False,
-    )
+def _build_tool_use_behavior(finish_tool_name: str) -> ToolsToFinalOutputFunction[Any]:
+    """Stop loop cleanly on confirmed finish tools or an active ``wait_for_agents`` block."""
+
+    async def _check_final_output(
+        _ctx: RunContextWrapper[Any],
+        tool_results: list[FunctionToolResult],
+    ) -> ToolsToFinalOutputResult:
+        for result in tool_results:
+            if result.tool.name == finish_tool_name:
+                parsed = _parse_tool_json(result.output)
+                if parsed is None or parsed.get("success") is not False:
+                    return ToolsToFinalOutputResult(
+                        is_final_output=True,
+                        final_output=result.output,
+                    )
+            elif result.tool.name == "wait_for_agents":
+                parsed = _parse_tool_json(result.output)
+                if parsed is not None and parsed.get("status") == "waiting":
+                    return ToolsToFinalOutputResult(
+                        is_final_output=True,
+                        final_output=result.output,
+                    )
+        return ToolsToFinalOutputResult(is_final_output=False, final_output=None)
+
+    return _check_final_output
 
 
 def _decode_stdin_escapes(chars: str) -> str:
@@ -299,7 +316,11 @@ def build_synapse_agent(
     extra_tools: Sequence[Tool] | None = None,
     extra_context: str | None = None,
     settings: Settings | None = None,
-    run_as: str | None = "pentester",
+    # The Kali sandbox image already runs non-root as USER pentester; running injected sessions
+    # reject capability changes to manifest.users when run_as is set.
+    run_as: str | None = None,
+    interactive: bool = False,
+    include_proxy_tools: bool = True,
 ) -> SandboxAgent[Any]:
     """Construct a configured ``SandboxAgent`` for *role* on the unified engine."""
     cfg = settings or load_settings()
@@ -326,7 +347,9 @@ def build_synapse_agent(
         )
 
     finish_tool: FunctionTool = finish_scan if role == "CORE" else agent_finish
-    raw_tools: list[Tool] = [think, finish_tool, load_skill, *PROXY_TOOLS]
+    raw_tools: list[Tool] = [think, finish_tool, load_skill]
+    if include_proxy_tools:
+        raw_tools.extend(PROXY_TOOLS)
     if extra_tools:
         existing_names = {t.name for t in raw_tools}
         for extra in extra_tools:
@@ -348,6 +371,7 @@ def build_synapse_agent(
         is_whitebox=is_whitebox,
         is_diff_scoped=is_diff_scoped,
         parallel_tool_calls=cfg.llm.parallel_tool_calls,
+        interactive=interactive,
         available_tools=registered_tool_names,
         extra_context=extra_context,
     )
@@ -360,7 +384,7 @@ def build_synapse_agent(
         instructions=system_prompt,
         tools=tools,
         capabilities=capabilities,
-        tool_use_behavior=StopAtTools(stop_at_tool_names=[finish_tool.name]),
+        tool_use_behavior=_build_tool_use_behavior(finish_tool.name),
         run_as=run_as,
     )
     preloaded_names = resolve_preloaded_skill_names(
