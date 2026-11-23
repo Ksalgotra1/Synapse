@@ -1,0 +1,671 @@
+"""Bounded ``MEND <-> GATE`` evaluator-optimizer remediation pipeline."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import os
+import uuid
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING, Any, Literal
+
+from synapse.agent.factory import build_synapse_agent
+from synapse.config.loader import load_settings
+from synapse.config.models import DEFAULT_MODEL
+from synapse.core.execution import AgentRunContext, run_agent_loop
+from synapse.core.sessions import create_agent_session
+from synapse.llm.reasoning_stream import KeyPoolManager
+from synapse.llm.request_log import RequestLogger, TokenCostLedger
+from synapse.remediation.prompts import (
+    build_gate_prompt,
+    build_mend_prompt,
+    build_mend_retry_prompt,
+    extract_fix_pr_body,
+)
+from synapse.remediation.scratch import (
+    DiffCaptureResult,
+    ScratchWorkspaceInfo,
+    capture_scratch_diff,
+    cleanup_scratch_workspace,
+    parse_unified_diff_hunks,
+    prepare_scratch_workspace,
+    resolve_workspace_subdir_for_finding,
+)
+from synapse.report.writer import atomic_write_json
+from synapse.tools.agents_graph import extract_gate_verdict_json
+from synapse.tools.blackboard import CoverageStore
+from synapse.tools.registry import build_mission_tools
+from synapse.tools.threat_model import ThreatModelStore
+
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
+    from pathlib import Path
+
+    from agents import SQLiteSession
+    from agents.models.interface import ModelProvider
+
+    from synapse.config.settings import Settings
+    from synapse.core.execution import AgentLoopResult
+    from synapse.report.state import ReportState
+    from synapse.server.events import MissionEventBus
+
+
+@dataclass(frozen=True)
+class RemediationAttempt:
+    """Telemetry and verdict record for a single ``MEND -> GATE`` cycle."""
+
+    attempt: int
+    mend_agent_id: str
+    gate_agent_id: str
+    decision: Literal["approve", "withhold"]
+    diff_sha256: str
+    gate_reported_sha256: str
+    reason: str
+    scope: str
+    untracked_files: list[str] = field(default_factory=list)
+    provenance_error: str | None = None
+
+
+@dataclass(frozen=True)
+class RemediationResult:
+    """Final outcome of bounded ``MEND <-> GATE`` remediation for one finding."""
+
+    report_id: str
+    approved: bool
+    decision: Literal["approve", "withhold", "error"]
+    diff_sha256: str
+    patch_path: Path | None
+    metadata_path: Path | None
+    attempts: list[RemediationAttempt]
+    reason: str
+    scope: str
+    reviewer_agent_id: str | None
+    cost_usd: float
+    error: str | None = None
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        tmp_path.write_bytes(data)
+        tmp_path.replace(path)
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+
+
+def _unwrap_finish_summary(raw_output: Any, extra: Mapping[str, Any]) -> str:
+    explicit = extra.get("_finish_summary")
+    if isinstance(explicit, str) and explicit.strip():
+        return explicit.strip()
+    text = str(raw_output or "").strip()
+    if not text:
+        return ""
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        return text
+    if isinstance(parsed, dict) and isinstance(parsed.get("summary"), str):
+        return str(parsed["summary"]).strip()
+    return text
+
+
+def _verify_gate_provenance(
+    *,
+    raw_decision: str,
+    gate_sha: str,
+    pre_capture: DiffCaptureResult,
+    post_capture: DiffCaptureResult,
+) -> tuple[Literal["approve", "withhold"], str | None]:
+    errors: list[str] = []
+    if not pre_capture.tag_intact or not post_capture.tag_intact:
+        errors.append("Scratch baseline tag `synapse-base` was altered.")
+    if post_capture.workspace_dirty_delta:
+        errors.append(
+            f"Reference /workspace tree was modified: {post_capture.workspace_dirty_delta[:5]}"
+        )
+    if post_capture.diff_sha256 != pre_capture.diff_sha256:
+        errors.append(
+            "Scratch diff changed during read-only GATE audit "
+            f"(before={pre_capture.diff_sha256[:12]}, after={post_capture.diff_sha256[:12]})."
+        )
+    if raw_decision == "approve" and gate_sha.lower() != pre_capture.diff_sha256.lower():
+        errors.append(
+            f"GATE reported diff_sha256={gate_sha!r} != captured {pre_capture.diff_sha256!r}."
+        )
+    if errors:
+        return "withhold", " ".join(errors)
+    decision: Literal["approve", "withhold"] = (
+        "approve" if raw_decision == "approve" else "withhold"
+    )
+    return decision, None
+
+
+def persist_approved_patch(
+    *,
+    report_state: ReportState,
+    report_id: str,
+    scratch_info: ScratchWorkspaceInfo,
+    capture: DiffCaptureResult,
+    mend_agent_id: str,
+    mend_summary: str,
+    gate_agent_id: str,
+    gate_reason: str,
+    gate_scope: str,
+    attempts_count: int,
+) -> tuple[Path, Path]:
+    """Write binary patch + provenance JSON, attach fix metadata, and regenerate reports."""
+    patches_dir = report_state.run_dir / "patches"
+    patch_path = patches_dir / f"{report_id}.patch"
+    meta_path = patches_dir / f"{report_id}.json"
+    _atomic_write_bytes(patch_path, capture.diff_bytes)
+
+    patch_meta = {
+        "report_id": report_id,
+        "diff_sha256": capture.diff_sha256,
+        "patch_path": str(patch_path),
+        "workspace_subdir": scratch_info.workspace_subdir,
+        "is_git_repo": scratch_info.is_git_repo,
+        "base_commit": scratch_info.base_commit,
+        "host_head_commit": scratch_info.host_head_commit,
+        "base_is_dirty": scratch_info.base_is_dirty,
+        "changed_files": list(capture.changed_files),
+        "mend_agent_id": mend_agent_id,
+        "reviewer_agent_id": gate_agent_id,
+        "attempts": attempts_count,
+        "approved_at": datetime.now(UTC).isoformat(),
+    }
+    atomic_write_json(meta_path, patch_meta)
+
+    hunks = parse_unified_diff_hunks(capture.unified_diff)
+
+    fix_verification = (
+        f"GATE `{gate_agent_id}` approved diff SHA-256 `{capture.diff_sha256}`.\n"
+        f"Scope: {gate_scope or 'verified finding boundary'}\n"
+        f"Audit Notes: {gate_reason}\n\n"
+        f"{mend_summary.strip()}"
+    ).strip()
+
+    report_state.update_finding(
+        report_id,
+        {
+            "diff_sha256": capture.diff_sha256,
+            "patch_path": str(patch_path),
+            "fix_verification": fix_verification,
+            "fix_pr_body": extract_fix_pr_body(mend_summary),
+            "fix_locations": hunks,
+        },
+        agent_id=mend_agent_id,
+        agent_name="SYNAPSE MEND",
+        role="MEND",
+    )
+    threat_models = ThreatModelStore(report_state.run_dir).all_models()
+    coverage_entries = CoverageStore(report_state.run_dir).list_entries()
+    report_state.write_final_report(
+        executive_summary=(
+            report_state.executive_summary
+            or "Security assessment and verified remediation complete."
+        ),
+        threat_models=threat_models,
+        coverage_entries=coverage_entries,
+        status=report_state.status or "completed",
+    )
+    return patch_path, meta_path
+
+
+async def _run_gate_once(
+    *,
+    attempt: int,
+    report_id: str,
+    finding: Mapping[str, Any],
+    scratch_info: ScratchWorkspaceInfo,
+    mend_summary: str,
+    pre_capture: DiffCaptureResult,
+    cfg: Settings,
+    report_state: ReportState,
+    session_bundle: dict[str, Any] | None,
+    event_bus: MissionEventBus | None,
+    ledger: TokenCostLedger,
+    request_logger: RequestLogger,
+    key_pool: KeyPoolManager,
+    provider: ModelProvider | None,
+    model_name: str | None,
+    max_turns: int,
+    run_as: str | None,
+) -> tuple[str, dict[str, Any], AgentLoopResult]:
+    gate_id = f"gate-{report_id}-r{attempt}-{uuid.uuid4().hex[:6]}"
+    gate_agent = build_synapse_agent(
+        name=f"GATE-{report_id}-r{attempt}",
+        role="GATE",
+        model_name=model_name,
+        extra_tools=build_mission_tools(role="GATE", single_agent=True, settings=cfg),
+        settings=cfg,
+        run_as=run_as,
+        interactive=False,
+        include_proxy_tools=False,
+    )
+    gate_ctx = AgentRunContext(
+        run_id=report_state.run_id,
+        run_dir=report_state.run_dir,
+        agent_id=gate_id,
+        agent_name=f"GATE {report_id} (#{attempt})",
+        role="GATE",
+        event_bus=event_bus,
+        ledger=ledger,
+        request_logger=request_logger,
+        settings=cfg,
+        model_name=model_name,
+        report_state=report_state,
+        report_id=report_id,
+        extra={"auto_record_gate_verdict": False},
+    )
+    gate_session: SQLiteSession = create_agent_session(report_state.run_dir, gate_id)
+    try:
+        gate_res = await run_agent_loop(
+            agent=gate_agent,
+            run_ctx=gate_ctx,
+            initial_input=build_gate_prompt(finding, scratch_info, mend_summary, pre_capture),
+            session_bundle=session_bundle,
+            sqlite_session=gate_session,
+            max_turns=min(max_turns, 60),
+            provider=provider,
+            key_pool=key_pool,
+            require_finish_tool=True,
+        )
+    finally:
+        with contextlib.suppress(Exception):
+            gate_session.close()
+
+    if gate_res.status != "completed":
+        return gate_id, {}, gate_res
+
+    raw_summary = _unwrap_finish_summary(gate_res.final_output, gate_ctx.extra)
+    parsed = extract_gate_verdict_json(raw_summary) or {
+        "decision": "withhold",
+        "diff_sha256": "",
+        "reason": f"GATE returned non-JSON verdict: {raw_summary[:200]}",
+        "scope": "invalid verdict payload",
+    }
+    return gate_id, parsed, gate_res
+
+
+async def _run_single_attempt(
+    *,
+    attempt_num: int,
+    report_id: str,
+    finding: Mapping[str, Any],
+    scratch_info: ScratchWorkspaceInfo,
+    last_attempt: RemediationAttempt | None,
+    mend_id: str,
+    mend_agent: Any,
+    mend_session: SQLiteSession,
+    sandbox_session: Any,
+    session_bundle: dict[str, Any],
+    report_state: ReportState,
+    caido_client: Any,
+    bus: MissionEventBus | None,
+    active_ledger: TokenCostLedger,
+    active_req_logger: RequestLogger,
+    cfg: Settings,
+    model_name: str | None,
+    max_turns: int,
+    provider: ModelProvider | None,
+    active_pool: KeyPoolManager,
+    run_as: str | None,
+) -> tuple[RemediationAttempt | None, DiffCaptureResult | None, str, str | None]:
+    mend_input = (
+        build_mend_prompt(finding, scratch_info)
+        if attempt_num == 1 or last_attempt is None
+        else build_mend_retry_prompt(last_attempt, scratch_info)
+    )
+    mend_ctx = AgentRunContext(
+        run_id=report_state.run_id,
+        run_dir=report_state.run_dir,
+        agent_id=mend_id,
+        agent_name=f"MEND {report_id}",
+        role="MEND",
+        caido_client=caido_client or session_bundle.get("caido_client"),
+        event_bus=bus,
+        ledger=active_ledger,
+        request_logger=active_req_logger,
+        settings=cfg,
+        model_name=model_name,
+        report_state=report_state,
+        report_id=report_id,
+    )
+    mend_res = await run_agent_loop(
+        agent=mend_agent,
+        run_ctx=mend_ctx,
+        initial_input=mend_input,
+        session_bundle=session_bundle,
+        sqlite_session=mend_session,
+        max_turns=max_turns,
+        provider=provider,
+        key_pool=active_pool,
+        require_finish_tool=True,
+    )
+    if mend_res.status != "completed":
+        return None, None, "", mend_res.error or f"MEND terminated with status={mend_res.status}"
+
+    mend_summary = _unwrap_finish_summary(mend_res.final_output, mend_ctx.extra)
+    pre_capture = await capture_scratch_diff(sandbox_session, scratch_info)
+
+    if not pre_capture.diff_bytes.strip():
+        empty_reason = (
+            "Scratch diff is empty against baseline commit; remember to edit files "
+            "in scratch and stage any newly created files via `git add <file>`."
+        )
+        report_state.record_gate_verdict(
+            report_id,
+            decision="withhold",
+            diff_sha256=pre_capture.diff_sha256,
+            reason=empty_reason,
+            scope="empty scratch diff",
+            reviewer_agent_id=f"gate-precheck-{report_id}",
+            reviewer_agent_name="GATE Precheck",
+        )
+        attempt_rec = RemediationAttempt(
+            attempt=attempt_num,
+            mend_agent_id=mend_id,
+            gate_agent_id=f"gate-precheck-{report_id}",
+            decision="withhold",
+            diff_sha256=pre_capture.diff_sha256,
+            gate_reported_sha256="",
+            reason=empty_reason,
+            scope="empty scratch diff",
+            untracked_files=pre_capture.untracked_files,
+        )
+        return attempt_rec, pre_capture, mend_summary, None
+
+    gate_id, parsed_verdict, gate_res = await _run_gate_once(
+        attempt=attempt_num,
+        report_id=report_id,
+        finding=finding,
+        scratch_info=scratch_info,
+        mend_summary=mend_summary,
+        pre_capture=pre_capture,
+        cfg=cfg,
+        report_state=report_state,
+        session_bundle=session_bundle,
+        event_bus=bus,
+        ledger=active_ledger,
+        request_logger=active_req_logger,
+        key_pool=active_pool,
+        provider=provider,
+        model_name=model_name,
+        max_turns=max_turns,
+        run_as=run_as,
+    )
+    if gate_res.status != "completed":
+        err = gate_res.error or f"GATE terminated with status={gate_res.status}"
+        return None, pre_capture, mend_summary, err
+
+    post_capture = await capture_scratch_diff(sandbox_session, scratch_info)
+    raw_decision = str(parsed_verdict.get("decision") or "withhold").strip().lower()
+    gate_sha = str(parsed_verdict.get("diff_sha256") or "").strip()
+    reason = str(parsed_verdict.get("reason") or "").strip() or "No reason supplied."
+    scope = str(parsed_verdict.get("scope") or "").strip() or "unspecified"
+
+    decision, prov_err = _verify_gate_provenance(
+        raw_decision=raw_decision,
+        gate_sha=gate_sha,
+        pre_capture=pre_capture,
+        post_capture=post_capture,
+    )
+    effective_reason = (
+        f"[Provenance Mismatch] {prov_err} ({reason})" if prov_err else reason
+    )
+    report_state.record_gate_verdict(
+        report_id,
+        decision=decision,
+        diff_sha256=pre_capture.diff_sha256,
+        reason=effective_reason,
+        scope=scope,
+        reviewer_agent_id=gate_id,
+        reviewer_agent_name=f"GATE {report_id} (#{attempt_num})",
+    )
+    attempt_rec = RemediationAttempt(
+        attempt=attempt_num,
+        mend_agent_id=mend_id,
+        gate_agent_id=gate_id,
+        decision=decision,
+        diff_sha256=pre_capture.diff_sha256,
+        gate_reported_sha256=gate_sha,
+        reason=effective_reason,
+        scope=scope,
+        untracked_files=pre_capture.untracked_files,
+        provenance_error=prov_err,
+    )
+    return attempt_rec, pre_capture, mend_summary, None
+
+
+async def remediate_finding(
+    report_id: str,
+    *,
+    report_state: ReportState,
+    session_bundle: dict[str, Any],
+    workspace_mounts: Sequence[Mapping[str, Any]] | None = None,
+    caido_client: Any = None,
+    settings: Settings | None = None,
+    event_bus: MissionEventBus | None = None,
+    model_name: str | None = None,
+    max_turns: int = 120,
+    max_gate_retries: int | None = None,
+    provider: ModelProvider | None = None,
+    key_pool: KeyPoolManager | None = None,
+    ledger: TokenCostLedger | None = None,
+    request_logger: RequestLogger | None = None,
+    run_as: str | None = None,
+    cleanup_scratch: bool = True,
+) -> RemediationResult:
+    """Execute bounded ``MEND <-> GATE`` evaluator-optimizer remediation for *report_id*."""
+    cfg = settings or load_settings()
+    finding = report_state.get_finding(report_id)
+    if finding is None:
+        raise KeyError(f"Finding {report_id!r} not found in run {report_state.run_id!r}.")
+    sandbox_session = session_bundle.get("session")
+    if sandbox_session is None:
+        raise RuntimeError("Active sandbox session is required to remediate findings.")
+
+    bus = event_bus or report_state.event_bus
+    active_ledger = ledger or TokenCostLedger()
+    start_cost = active_ledger.snapshot().total_cost_usd
+    active_req_logger = request_logger or RequestLogger(report_state.run_dir)
+    effective_model = (model_name or cfg.llm.model_for_role("MEND") or DEFAULT_MODEL).strip()
+    active_pool = key_pool or KeyPoolManager(cfg.llm.resolved_api_keys(effective_model))
+
+    mounts = workspace_mounts if workspace_mounts is not None else report_state.workspace_mounts
+    workspace_subdir = resolve_workspace_subdir_for_finding(finding, mounts)
+    scratch_info = await prepare_scratch_workspace(
+        sandbox_session,
+        report_id=report_id,
+        workspace_subdir=workspace_subdir,
+    )
+    retries = (
+        cfg.remediation.max_gate_retries
+        if max_gate_retries is None
+        else max(0, int(max_gate_retries))
+    )
+    mend_tools = [
+        tool
+        for tool in build_mission_tools(role="MEND", single_agent=True, settings=cfg)
+        if tool.name != "update_vulnerability_report"
+    ]
+    mend_id = f"mend-{report_id}-{uuid.uuid4().hex[:6]}"
+    mend_agent = build_synapse_agent(
+        name=f"MEND-{report_id}",
+        role="MEND",
+        model_name=model_name,
+        extra_tools=mend_tools,
+        settings=cfg,
+        run_as=run_as,
+        interactive=False,
+        include_proxy_tools=True,
+    )
+    mend_session = create_agent_session(report_state.run_dir, mend_id)
+    attempts: list[RemediationAttempt] = []
+    last_attempt: RemediationAttempt | None = None
+
+    if bus is not None:
+        bus.emit(
+            "mission_status",
+            agent_id=mend_id,
+            agent_name=f"MEND {report_id}",
+            role="MEND",
+            data={"status": "remediating", "message": f"Starting MEND <-> GATE for {report_id}"},
+        )
+
+    try:
+        for attempt_num in range(1, 2 + retries):
+            attempt_rec, pre_capture, mend_summary, loop_error = await _run_single_attempt(
+                attempt_num=attempt_num,
+                report_id=report_id,
+                finding=finding,
+                scratch_info=scratch_info,
+                last_attempt=last_attempt,
+                mend_id=mend_id,
+                mend_agent=mend_agent,
+                mend_session=mend_session,
+                sandbox_session=sandbox_session,
+                session_bundle=session_bundle,
+                report_state=report_state,
+                caido_client=caido_client,
+                bus=bus,
+                active_ledger=active_ledger,
+                active_req_logger=active_req_logger,
+                cfg=cfg,
+                model_name=model_name,
+                max_turns=max_turns,
+                provider=provider,
+                active_pool=active_pool,
+                run_as=run_as,
+            )
+            delta_cost = max(0.0, active_ledger.snapshot().total_cost_usd - start_cost)
+            if loop_error is not None or attempt_rec is None or pre_capture is None:
+                err_text = loop_error or "Remediation attempt failed without output."
+                return RemediationResult(
+                    report_id=report_id,
+                    approved=False,
+                    decision="error",
+                    diff_sha256=pre_capture.diff_sha256 if pre_capture else "",
+                    patch_path=None,
+                    metadata_path=None,
+                    attempts=attempts,
+                    reason=err_text,
+                    scope="agent execution error",
+                    reviewer_agent_id=attempts[-1].gate_agent_id if attempts else None,
+                    cost_usd=delta_cost,
+                    error=err_text,
+                )
+            last_attempt = attempt_rec
+            attempts.append(last_attempt)
+            if last_attempt.decision == "approve":
+                patch_path, meta_path = persist_approved_patch(
+                    report_state=report_state,
+                    report_id=report_id,
+                    scratch_info=scratch_info,
+                    capture=pre_capture,
+                    mend_agent_id=mend_id,
+                    mend_summary=mend_summary,
+                    gate_agent_id=last_attempt.gate_agent_id,
+                    gate_reason=last_attempt.reason,
+                    gate_scope=last_attempt.scope,
+                    attempts_count=attempt_num,
+                )
+                return RemediationResult(
+                    report_id=report_id,
+                    approved=True,
+                    decision="approve",
+                    diff_sha256=pre_capture.diff_sha256,
+                    patch_path=patch_path,
+                    metadata_path=meta_path,
+                    attempts=attempts,
+                    reason=last_attempt.reason,
+                    scope=last_attempt.scope,
+                    reviewer_agent_id=last_attempt.gate_agent_id,
+                    cost_usd=delta_cost,
+                )
+
+        assert last_attempt is not None
+        return RemediationResult(
+            report_id=report_id,
+            approved=False,
+            decision="withhold",
+            diff_sha256=last_attempt.diff_sha256,
+            patch_path=None,
+            metadata_path=None,
+            attempts=attempts,
+            reason=last_attempt.reason,
+            scope=last_attempt.scope,
+            reviewer_agent_id=last_attempt.gate_agent_id,
+            cost_usd=max(0.0, active_ledger.snapshot().total_cost_usd - start_cost),
+        )
+    finally:
+        with contextlib.suppress(Exception):
+            mend_session.close()
+        if cleanup_scratch:
+            with contextlib.suppress(Exception):
+                await cleanup_scratch_workspace(sandbox_session, scratch_info)
+
+
+async def remediate_findings(
+    report_ids: Sequence[str],
+    *,
+    report_state: ReportState,
+    session_bundle: dict[str, Any],
+    max_parallel: int = 1,
+    **kwargs: Any,
+) -> list[RemediationResult]:
+    """Run ``remediate_finding`` across *report_ids* (sequential by default)."""
+    ordered_ids = [rid.strip() for rid in report_ids if rid and rid.strip()]
+
+    async def _run_isolated(rid: str) -> RemediationResult:
+        try:
+            return await remediate_finding(
+                rid,
+                report_state=report_state,
+                session_bundle=session_bundle,
+                **kwargs,
+            )
+        except Exception as exc:  # noqa: BLE001
+            return RemediationResult(
+                report_id=rid,
+                approved=False,
+                decision="error",
+                diff_sha256="",
+                patch_path=None,
+                metadata_path=None,
+                attempts=[],
+                reason=f"Remediation failed: {exc}",
+                scope="error",
+                reviewer_agent_id=None,
+                cost_usd=0.0,
+                error=str(exc),
+            )
+
+    if max_parallel <= 1:
+        return [await _run_isolated(rid) for rid in ordered_ids]
+
+    sem = asyncio.Semaphore(max_parallel)
+
+    async def _bounded(rid: str) -> RemediationResult:
+        async with sem:
+            return await _run_isolated(rid)
+
+    return list(await asyncio.gather(*(_bounded(rid) for rid in ordered_ids)))
+
+
+__all__ = [
+    "RemediationAttempt",
+    "RemediationResult",
+    "build_gate_prompt",
+    "build_mend_prompt",
+    "build_mend_retry_prompt",
+    "persist_approved_patch",
+    "remediate_finding",
+    "remediate_findings",
+]

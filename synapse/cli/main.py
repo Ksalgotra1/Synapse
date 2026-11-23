@@ -14,10 +14,18 @@ from typing import TYPE_CHECKING, Any, cast
 from rich.console import Console
 from rich.table import Table
 
+from synapse.cli.remediate import (
+    print_remediation_summary,
+    run_pr_command,
+    run_remediate_command,
+    run_warm_post_scan_remediation,
+)
 from synapse.cli.renderer import RichMissionRenderer, replay_events_file
 from synapse.config.loader import load_settings
 from synapse.config.settings import DEFAULT_MAX_TURNS
 from synapse.core.runner import ScanRunResult, run_synapse_scan
+from synapse.llm.request_log import TokenCostLedger
+from synapse.report.state import ReportState
 from synapse.runtime import session_manager
 from synapse.runtime.api_spec import fetch_postman_collection
 from synapse.runtime.intake import (
@@ -112,6 +120,23 @@ def _build_parser() -> argparse.ArgumentParser:
     scan.add_argument("--diff-base", default=None, help="Base git ref for diff-scoped analysis")
     scan.add_argument("--max-turns", type=int, default=DEFAULT_MAX_TURNS)
     scan.add_argument("--run-dir", type=Path, default=None)
+    scan.add_argument(
+        "--auto-remediate",
+        action="store_true",
+        help="Automatically run MEND <-> GATE remediation on filed findings",
+    )
+    scan.add_argument(
+        "--no-remediate",
+        action="store_true",
+        help="Skip interactive post-scan remediation prompt",
+    )
+    scan.add_argument(
+        "--auto-pr",
+        action="store_true",
+        help="Stage/publish per-exploit GitHub PRs for GATE-approved patches",
+    )
+    scan.add_argument("--draft-pr", action="store_true", help="Open generated PRs as drafts")
+    scan.add_argument("--max-gate-retries", type=int, default=None)
     scan.add_argument("--verbose", action="store_true")
     scan.add_argument("--no-live", action="store_true", help="Disable Live footer updates")
 
@@ -119,12 +144,33 @@ def _build_parser() -> argparse.ArgumentParser:
     replay.add_argument("events_path", type=Path, help="Path to <run_dir>/events.jsonl")
     replay.add_argument("--verbose", action="store_true")
 
+    rem = sub.add_parser("remediate", help="Run MEND <-> GATE remediation for a completed run")
+    rem.add_argument("run_id", help="Run ID under synapse_runs/ or path to a run directory")
+    rem.add_argument("--findings", action="append", default=None, help="Comma-separated report IDs")
+    rem.add_argument("--all", action="store_true", help="Remediate all findings in the run")
+    rem.add_argument("--model", default=None, help="LLM model identifier override")
+    rem.add_argument("--max-turns", type=int, default=120)
+    rem.add_argument("--max-gate-retries", type=int, default=None)
+    rem.add_argument("--auto-pr", action="store_true", help="Stage/publish PRs after approval")
+    rem.add_argument("--draft-pr", action="store_true", help="Open generated PRs as drafts")
+    rem.add_argument("--verbose", action="store_true")
+    rem.add_argument("--no-live", action="store_true", help="Disable Live footer updates")
+
+    pr = sub.add_parser("pr", help="Create per-exploit fix branch and optional GitHub PR")
+    pr.add_argument("run_id", help="Run ID under synapse_runs/ or path to a run directory")
+    pr.add_argument("finding_id", help="GATE-approved report ID (e.g. vuln-0001)")
+    pr.add_argument("--publish", action="store_true", help="Push branch and open GitHub PR")
+    pr.add_argument("--draft", action="store_true", help="Open GitHub PR as a draft")
+    pr.add_argument(
+        "--force-publish",
+        action="store_true",
+        help="Override SECURITY.md private-disclosure block when publishing",
+    )
+    pr.add_argument("--base", default=None, help="Explicit base git ref/branch for the PR")
+    pr.add_argument("--repo-path", default=None, help="Explicit local host git repo checkout")
+    pr.add_argument("--remote", default="origin", help="Git remote name for push (default: origin)")
+
     sub.add_parser("tui", help="Interactive Textual split-pane TUI (coming soon)")
-    rem = sub.add_parser("remediate", help="Run MEND <-> GATE remediation (coming soon)")
-    rem.add_argument("run_id")
-    pr = sub.add_parser("pr", help="Generate/publish per-exploit GitHub PR (coming soon)")
-    pr.add_argument("run_id")
-    pr.add_argument("finding_id")
     sub.add_parser("serve", help="Start FastAPI REST + SSE server (coming soon)")
     return parser
 
@@ -273,6 +319,30 @@ def _print_summary_table(console: Console, result: ScanRunResult) -> None:
     console.print(table)
 
 
+def _build_persisted_mounts(
+    targets_info: list[dict[str, Any]],
+    local_sources: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    by_subdir: dict[str, dict[str, Any]] = {}
+    for target in targets_info:
+        details = target.get("details") or {}
+        subdir = str(details.get("workspace_subdir") or "").strip()
+        if subdir:
+            by_subdir[subdir] = target
+    enriched: list[dict[str, Any]] = []
+    for src in local_sources:
+        item = dict(src)
+        subdir = str(item.get("workspace_subdir") or "").strip()
+        t_info = by_subdir.get(subdir)
+        if t_info is not None:
+            item["source_type"] = t_info.get("type", "local_code")
+            repo_url = (t_info.get("details") or {}).get("target_repo")
+            if repo_url and item["source_type"] == "repository":
+                item["repo_url"] = str(repo_url)
+        enriched.append(item)
+    return enriched
+
+
 async def _run_scan(args: argparse.Namespace, console: Console) -> int:
     cfg = load_settings()
     if args.model:
@@ -288,6 +358,8 @@ async def _run_scan(args: argparse.Namespace, console: Console) -> int:
     renderer: RichMissionRenderer | None = None
     session_bundle: dict[str, Any] | None = None
     scan_result: ScanRunResult | None = None
+    rem_results: list[Any] = []
+    pr_outcomes: dict[str, Any] = {}
 
     try:
         local_sources, diff_text = _prepare_targets(
@@ -301,10 +373,12 @@ async def _run_scan(args: argparse.Namespace, console: Console) -> int:
         run_dir.mkdir(parents=True, exist_ok=True)
 
         bus = MissionEventBus(run_dir, run_id=run_id)
+        ledger = TokenCostLedger()
         renderer = RichMissionRenderer(
             console=console,
             verbose=bool(args.verbose),
             live_footer=not args.no_live and console.is_terminal,
+            ledger=ledger,
         )
         agent_id = f"{role.lower()}-root"
         agent_name = "SYNAPSE Core" if role == "CORE" else f"SYNAPSE {role}"
@@ -336,11 +410,12 @@ async def _run_scan(args: argparse.Namespace, console: Console) -> int:
             settings=cfg,
         )
 
+        persisted_mounts = _build_persisted_mounts(targets_info, local_sources)
         scan_result = await run_synapse_scan(
             targets=_build_scope_targets(targets_info),
             run_dir=run_dir,
             run_id=run_id,
-            workspace_mounts=local_sources,
+            workspace_mounts=persisted_mounts,
             instruction=args.instruction,
             role=role,
             single_agent=bool(args.single_agent),
@@ -357,7 +432,37 @@ async def _run_scan(args: argparse.Namespace, console: Console) -> int:
             event_bus=bus,
             session_bundle=session_bundle,
             caido_client=session_bundle.get("caido_client"),
+            ledger=ledger,
         )
+        if scan_result.findings_count > 0:
+            rem_results, pr_outcomes = await run_warm_post_scan_remediation(
+                args=args,
+                cfg=cfg,
+                run_dir=run_dir,
+                session_bundle=session_bundle,
+                renderer=renderer,
+                bus=bus,
+                console=console,
+                ledger=ledger,
+            )
+            report_state_after = ReportState.from_run_dir(run_dir)
+            rem_agents = sum(1 + len(r.attempts) for r in rem_results)
+            scan_result = ScanRunResult(
+                run_id=scan_result.run_id,
+                run_dir=scan_result.run_dir,
+                status=scan_result.status,
+                role=scan_result.role,
+                single_agent=scan_result.single_agent,
+                executive_summary=scan_result.executive_summary,
+                findings_count=len(report_state_after.list_findings()),
+                severity_counts=report_state_after.severity_counts(),
+                report_md_path=scan_result.report_md_path,
+                sarif_path=scan_result.sarif_path,
+                vulns_json_path=scan_result.vulns_json_path,
+                agents_count=scan_result.agents_count + rem_agents,
+                root_result=scan_result.root_result,
+                total_cost_usd=ledger.snapshot().total_cost_usd,
+            )
         return 0 if scan_result.status == "completed" else 1
     finally:
         await _cleanup_scan_resources(
@@ -368,8 +473,26 @@ async def _run_scan(args: argparse.Namespace, console: Console) -> int:
             session_bundle=session_bundle,
             console=console,
         )
+        if rem_results:
+            print_remediation_summary(console, rem_results, pr_outcomes)
         if scan_result is not None:
             _print_summary_table(console, scan_result)
+
+
+def _run_async_command(
+    coro: Any,
+    *,
+    console: Console,
+    failure_label: str,
+) -> int:
+    try:
+        return int(asyncio.run(coro))
+    except KeyboardInterrupt:
+        console.print("[yellow]Interrupted by operator.[/yellow]")
+        return 130
+    except Exception as exc:  # noqa: BLE001
+        console.print(f"[bold red]{failure_label}:[/bold red] {exc}")
+        return 1
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -379,15 +502,21 @@ def main(argv: list[str] | None = None) -> int:
     console = Console()
 
     if args.command == "scan":
-        try:
-            return asyncio.run(_run_scan(args, console))
-        except KeyboardInterrupt:
-            console.print("[yellow]Interrupted by operator.[/yellow]")
-            return 130
-        except Exception as exc:  # noqa: BLE001
-            console.print(f"[bold red]Scan failed:[/bold red] {exc}")
-            return 1
-
+        return _run_async_command(
+            _run_scan(args, console), console=console, failure_label="Scan failed"
+        )
+    if args.command == "remediate":
+        return _run_async_command(
+            run_remediate_command(args, console),
+            console=console,
+            failure_label="Remediation failed",
+        )
+    if args.command == "pr":
+        return _run_async_command(
+            run_pr_command(args, console),
+            console=console,
+            failure_label="PR generation failed",
+        )
     if args.command == "replay":
         if not args.events_path.is_file():
             console.print(f"[bold red]Events file not found:[/bold red] {args.events_path}")
@@ -402,7 +531,7 @@ def main(argv: list[str] | None = None) -> int:
 
     console.print(
         f"[cyan]`synapse {args.command}` is not yet enabled. "
-        "Use `synapse scan` or `synapse replay`.[/cyan]"
+        "Use `synapse scan`, `synapse remediate`, `synapse pr`, or `synapse replay`.[/cyan]"
     )
     return 0
 

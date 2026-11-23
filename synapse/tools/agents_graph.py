@@ -48,7 +48,8 @@ def _no_coordinator() -> str:
     )
 
 
-def _extract_gate_verdict_json(raw: str) -> dict[str, Any] | None:
+def extract_gate_verdict_json(raw: str) -> dict[str, Any] | None:
+    """Extract a ``{"decision": "approve" | "withhold", ...}`` JSON object from GATE output."""
     text = raw.strip()
     if not text:
         return None
@@ -67,9 +68,20 @@ def _extract_gate_verdict_json(raw: str) -> dict[str, Any] | None:
             parsed = json.loads(candidate)
         except ValueError:
             continue
-        if isinstance(parsed, dict) and "decision" in parsed:
-            return parsed
+        if isinstance(parsed, dict):
+            if "decision" in parsed:
+                return parsed
+            nested = parsed.get("summary")
+            if isinstance(nested, dict) and "decision" in nested:
+                return nested
+            if isinstance(nested, str) and nested.strip() and nested.strip() != candidate.strip():
+                resolved = extract_gate_verdict_json(nested)
+                if resolved is not None:
+                    return resolved
     return None
+
+
+_extract_gate_verdict_json = extract_gate_verdict_json
 
 
 @function_tool
@@ -290,7 +302,8 @@ def agent_finish(
 
     if role == "GATE" and (bound_report_id is not None or report_state is not None):
         verdict = _extract_gate_verdict_json(clean_summary)
-        if verdict is None or verdict.get("decision") not in ("approve", "withhold"):
+        decision_norm = str(verdict.get("decision") or "").strip().lower() if verdict else ""
+        if verdict is None or decision_norm not in ("approve", "withhold"):
             if bound_report_id is not None:
                 return json.dumps(
                     {
@@ -302,11 +315,11 @@ def agent_finish(
                     },
                     ensure_ascii=False,
                 )
-        elif report_state is not None:
+        elif report_state is not None and inner.get("auto_record_gate_verdict", True):
             target_report = clean_optional(verdict.get("report_id")) or bound_report_id
             if target_report:
                 decision: Literal["approve", "withhold"] = (
-                    "approve" if verdict["decision"] == "approve" else "withhold"
+                    "approve" if decision_norm == "approve" else "withhold"
                 )
                 report_state.record_gate_verdict(
                     target_report,

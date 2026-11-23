@@ -1,0 +1,879 @@
+"""Offline tests for scratch workspace isolation, pure-Git capture, and MEND <-> GATE."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import io
+import json
+import os
+import re
+import stat
+import subprocess
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from agents.items import ModelResponse
+from agents.models.interface import Model, ModelProvider
+from agents.sandbox.manifest import Manifest
+from agents.sandbox.session.base_sandbox_session import BaseSandboxSession
+from agents.sandbox.session.sandbox_session_state import SandboxSessionState
+from agents.sandbox.snapshot import NoopSnapshot
+from agents.sandbox.types import ExecResult
+from agents.usage import Usage
+from openai.types.responses import (
+    Response,
+    ResponseCompletedEvent,
+    ResponseFunctionToolCall,
+    ResponseOutputItemDoneEvent,
+    ResponseOutputMessage,
+    ResponseOutputText,
+)
+
+from synapse.config.settings import RemediationSettings, Settings
+from synapse.llm.request_log import TokenCostLedger
+from synapse.remediation import (
+    capture_scratch_diff,
+    parse_unified_diff_hunks,
+    prepare_scratch_workspace,
+    remediate_finding,
+    remediate_findings,
+    resolve_workspace_subdir_for_finding,
+)
+from synapse.report import ReportState, resolve_run_dir
+from synapse.report.sarif import _approved_fixes
+from synapse.server.events import MissionEventBus
+
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator, Callable
+
+
+_AGENT_NAME_RE = re.compile(r"- Agent Name:\s*(.+)")
+
+
+class _LocalFsSandboxSession(BaseSandboxSession):
+    """Test double mapping ``/workspace`` and ``/tmp/synapse-scratch`` onto ``tmp_path``."""
+
+    def __init__(self, workspace_root: Path, scratch_root: Path) -> None:
+        self.workspace_root = workspace_root
+        self.scratch_root = scratch_root
+        self.workspace_root.mkdir(parents=True, exist_ok=True)
+        self.scratch_root.mkdir(parents=True, exist_ok=True)
+        self.state = SandboxSessionState(
+            type="local-fs",
+            snapshot=NoopSnapshot(id="local-fs"),
+            manifest=Manifest(root=str(workspace_root)),
+        )
+
+    def _translate(self, token: str) -> str:
+        updated = token.replace("/tmp/synapse-scratch", str(self.scratch_root))
+        return updated.replace("/workspace", str(self.workspace_root))
+
+    def supports_pty(self) -> bool:
+        return False
+
+    async def running(self) -> bool:
+        return True
+
+    async def _exec_internal(
+        self,
+        *command: str | Path,
+        timeout: float | None = None,
+    ) -> ExecResult:
+        str_cmd = [str(part) for part in command]
+        if len(str_cmd) >= 3 and str_cmd[0] in ("bash", "sh") and str_cmd[1] in ("-c", "-lc"):
+            argv = [str_cmd[0], str_cmd[1], self._translate(str_cmd[2])]
+        else:
+            argv = [self._translate(part) for part in str_cmd]
+
+        proc = await asyncio.create_subprocess_exec(
+            *argv,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout or 30.0)
+        return ExecResult(
+            stdout=stdout_b,
+            stderr=stderr_b,
+            exit_code=int(proc.returncode or 0),
+        )
+
+    async def read(self, path: Path, *, user: Any = None) -> io.IOBase:
+        mapped = Path(self._translate(str(path)))
+        return io.BytesIO(mapped.read_bytes())
+
+    async def write(self, path: Path, data: io.IOBase, *, user: Any = None) -> None:
+        mapped = Path(self._translate(str(path)))
+        mapped.parent.mkdir(parents=True, exist_ok=True)
+        mapped.write_bytes(data.read())
+
+    async def persist_workspace(self) -> io.IOBase:
+        return io.BytesIO(b"")
+
+    async def hydrate_workspace(self, data: io.IOBase) -> None:
+        return None
+
+
+def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
+    return subprocess.run(
+        ["git", "-C", str(repo), *args],
+        check=True,
+        capture_output=True,
+    )
+
+
+def _init_sample_git_repo(repo: Path) -> None:
+    repo.mkdir(parents=True, exist_ok=True)
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.name", "Test User")
+    _git(repo, "config", "user.email", "test@example.com")
+    (repo / "app.py").write_text("def load_item(db, item_id):\n    return db.get(item_id)\n")
+    (repo / "old_unused.py").write_text("legacy = True\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "initial commit")
+
+
+def _tool_turn(turn_id: str, calls: list[tuple[str, dict[str, Any]]]) -> list[Any]:
+    items: list[Any] = []
+    events: list[Any] = []
+    for idx, (tool_name, args) in enumerate(calls, start=1):
+        call = ResponseFunctionToolCall(
+            id=f"fc_{turn_id}_{idx}",
+            call_id=f"call_{turn_id}_{idx}",
+            name=tool_name,
+            arguments=json.dumps(args),
+            type="function_call",
+        )
+        items.append(call)
+        events.append(
+            ResponseOutputItemDoneEvent(
+                type="response.output_item.done",
+                item=call,
+                output_index=idx - 1,
+                sequence_number=idx,
+            )
+        )
+    resp = Response.model_construct(
+        id=f"resp_{turn_id}",
+        created_at=1.0,
+        model="gpt-5",
+        object="response",
+        output=items,
+        parallel_tool_calls=False,
+        tool_choice="auto",
+        tools=[],
+        usage={"input_tokens": 90, "output_tokens": 30, "total_tokens": 120},
+    )
+    events.append(
+        ResponseCompletedEvent(
+            type="response.completed",
+            response=resp,
+            sequence_number=len(events) + 1,
+        )
+    )
+    return events
+
+
+def _text_turn(turn_id: str, text: str) -> list[Any]:
+    msg = ResponseOutputMessage(
+        id=f"msg_{turn_id}",
+        type="message",
+        role="assistant",
+        status="completed",
+        content=[ResponseOutputText(type="output_text", text=text, annotations=[])],
+    )
+    resp = Response.model_construct(
+        id=f"resp_{turn_id}",
+        created_at=1.0,
+        model="gpt-5",
+        object="response",
+        output=[msg],
+        parallel_tool_calls=False,
+        tool_choice="auto",
+        tools=[],
+        usage={"input_tokens": 40, "output_tokens": 15, "total_tokens": 55},
+    )
+    return [
+        ResponseOutputItemDoneEvent(
+            type="response.output_item.done",
+            item=msg,
+            output_index=0,
+            sequence_number=1,
+        ),
+        ResponseCompletedEvent(
+            type="response.completed",
+            response=resp,
+            sequence_number=2,
+        ),
+    ]
+
+
+class _RoleTurnModel(Model):
+    def __init__(
+        self,
+        handler: Callable[[str, int, Any], list[Any]],
+    ) -> None:
+        self._handler = handler
+        self._turns: dict[str, int] = {}
+        self.tools_by_agent: dict[str, list[str]] = {}
+
+    async def get_response(self, *args: Any, **kwargs: Any) -> ModelResponse:  # type: ignore[override]
+        return ModelResponse(output=[], usage=Usage(), response_id="sync")
+
+    async def stream_response(
+        self,
+        system_instructions: str | None,
+        input: Any,  # noqa: A002
+        model_settings: Any,
+        tools: Any,
+        output_schema: Any,
+        handoffs: Any,
+        tracing: Any,
+        *,
+        previous_response_id: str | None,
+        conversation_id: str | None,
+        prompt: Any,
+    ) -> AsyncIterator[Any]:
+        match = _AGENT_NAME_RE.search(system_instructions or "")
+        agent_name = match.group(1).strip() if match else "unknown"
+        if agent_name not in self.tools_by_agent:
+            self.tools_by_agent[agent_name] = [
+                str(getattr(t, "name", t)) for t in (tools or ())
+            ]
+        turn = self._turns.get(agent_name, 0) + 1
+        self._turns[agent_name] = turn
+        for ev in self._handler(agent_name, turn, input):
+            yield ev
+
+
+class _StaticProvider(ModelProvider):
+    def __init__(self, model: Model) -> None:
+        self._model = model
+
+    def get_model(self, _model_name: str | None) -> Model:
+        return self._model
+
+
+async def test_prepare_scratch_handles_ro_git_dirty_tree_worktree_and_nongit(
+    tmp_path: Path,
+) -> None:
+    ws_root = tmp_path / "workspace"
+    scratch_root = tmp_path / "scratch"
+    sandbox = _LocalFsSandboxSession(ws_root, scratch_root)
+
+    # 1. Read-only .git repo with edit, deletion, untracked file, and gitignored vendor dir
+    repo_a = ws_root / "app-ro"
+    _init_sample_git_repo(repo_a)
+    (repo_a / ".gitignore").write_text("node_modules/\n")
+    (repo_a / "app.py").write_text("def load_item(db, item_id):\n    return db.fetch(item_id)\n")
+    (repo_a / "old_unused.py").unlink()
+    (repo_a / "notes.tmp").write_text("existing local edit\n")
+    (repo_a / "node_modules" / "heavy").mkdir(parents=True)
+    (repo_a / "node_modules" / "heavy" / "index.js").write_text("ignored()\n")
+
+    git_dir = repo_a / ".git"
+    ro_paths: list[Path] = []
+    for root_str, _, files in os.walk(git_dir):
+        root_p = Path(root_str)
+        ro_paths.append(root_p)
+        for fname in files:
+            fpath = root_p / fname
+            ro_paths.append(fpath)
+            fpath.chmod(stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
+
+    try:
+        info_a = await prepare_scratch_workspace(
+            sandbox, report_id="vuln-0001", workspace_subdir="app-ro"
+        )
+        assert info_a.is_git_repo is True
+        assert info_a.base_is_dirty is True
+        assert len(info_a.base_commit) == 40
+        assert (scratch_root / "vuln-0001" / "notes.tmp").read_text() == "existing local edit\n"
+        assert not (scratch_root / "vuln-0001" / "old_unused.py").exists()
+        assert not (scratch_root / "vuln-0001" / "node_modules").exists()
+
+        cap_a = await capture_scratch_diff(sandbox, info_a)
+        assert cap_a.diff_bytes == b""
+        assert cap_a.changed_files == []
+        assert cap_a.tag_intact is True
+    finally:
+        for p in ro_paths:
+            if p.is_dir():
+                p.chmod(0o755)
+            elif p.exists():
+                p.chmod(0o644)
+
+    # 2. Broken .git worktree pointer -> non-git baseline snapshot fallback
+    repo_wt = ws_root / "broken-wt"
+    repo_wt.mkdir()
+    (repo_wt / ".git").write_text("gitdir: /nonexistent/host/worktree\n")
+    (repo_wt / "server.py").write_text("print('ok')\n")
+    info_wt = await prepare_scratch_workspace(
+        sandbox, report_id="vuln-0002", workspace_subdir="broken-wt"
+    )
+    assert info_wt.is_git_repo is False
+    assert (scratch_root / "vuln-0002" / "server.py").is_file()
+
+    # 3. Non-git directory fallback & /workspace mutation detection
+    plain_dir = ws_root / "plain"
+    plain_dir.mkdir()
+    (plain_dir / "index.js").write_text("module.exports = {}\n")
+    info_plain = await prepare_scratch_workspace(
+        sandbox, report_id="vuln-0003", workspace_subdir="plain"
+    )
+    assert info_plain.is_git_repo is False
+    assert len(info_plain.base_commit) == 40
+    assert (await capture_scratch_diff(sandbox, info_plain)).workspace_dirty_delta == []
+    (plain_dir / "index.js").write_text("module.exports = { tampered: true }\n")
+    plain_delta = (await capture_scratch_diff(sandbox, info_plain)).workspace_dirty_delta
+    assert any("index.js" in entry for entry in plain_delta)
+
+
+async def test_capture_scratch_diff_git_edge_cases_and_integrity_checks(
+    tmp_path: Path,
+) -> None:
+    ws_root = tmp_path / "workspace"
+    scratch_root = tmp_path / "scratch"
+    sandbox = _LocalFsSandboxSession(ws_root, scratch_root)
+
+    repo = ws_root / "demo"
+    _init_sample_git_repo(repo)
+    info = await prepare_scratch_workspace(sandbox, report_id="vuln-0010", workspace_subdir="demo")
+    sc = scratch_root / "vuln-0010"
+
+    # Multi-commit + empty file + binary fixture + deleted file + re-edited test + untracked junk
+    (sc / "app.py").write_text("def load_item(db, item_id, user_id):\n    return db.get(item_id)\n")
+    _git(sc, "commit", "-am", "step 1")
+
+    (sc / "pkg").mkdir()
+    (sc / "pkg" / "__init__.py").write_text("")
+    (sc / "fixture.bin").write_bytes(b"\x00\x01\x02\xfe\xff")
+    (sc / "test_fix.py").write_text("# v1\n")
+    _git(sc, "add", "pkg/__init__.py", "fixture.bin", "test_fix.py")
+    (sc / "test_fix.py").write_text("def test_idor():\n    assert True\n")
+    (sc / "old_unused.py").unlink()
+    (sc / "app.db").write_bytes(b"SQLite format 3\x00untracked")
+    (sc / "debug.log").write_text("trace output\n")
+    (sc / "my dir").mkdir()
+    (sc / "my dir" / "caf\u00e9.py").write_text("x = 1\n")
+    _git(sc, "add", "my dir/café.py")
+    (sc / "caf\u00e9_untracked.log").write_text("utf8\n")
+
+    cap = await capture_scratch_diff(sandbox, info)
+    assert cap.tag_intact is True
+    assert not cap.workspace_dirty_delta
+    assert set(cap.untracked_files) == {"app.db", "debug.log", "café_untracked.log"}
+    assert "GIT binary patch" in cap.unified_diff
+    assert "pkg/__init__.py" in cap.changed_files
+    assert "test_fix.py" in cap.changed_files
+    assert "old_unused.py" in cap.changed_files
+    assert "my dir/café.py" in cap.changed_files
+    assert "app.db" not in cap.unified_diff
+    assert "debug.log" not in cap.unified_diff
+
+    _git(sc, "tag", "-f", "synapse-base", "HEAD")
+    assert (await capture_scratch_diff(sandbox, info)).tag_intact is False
+
+    (repo / "app.py").write_text("# tampered reference workspace\n")
+    mutated_ws = await capture_scratch_diff(sandbox, info)
+    assert any("app.py" in line for line in mutated_ws.workspace_dirty_delta)
+
+
+def test_parse_unified_diff_hunks_handles_add_delete_binary_quotes_and_noeol() -> None:
+    diff_text = r"""diff --git "a/my dir/caf\303\251.py" "b/my dir/caf\303\251.py"
+--- "a/my dir/caf\303\251.py"
++++ "b/my dir/caf\303\251.py"
+@@ -4,7 +4,7 @@ def f():
+ ctx_before_1
+ ctx_before_2
+ ctx_before_3
+-    return raw
+\ No newline at end of file
++    return safe(raw)
+ ctx_after_1
+diff --git a/multi.py b/multi.py
+--- a/multi.py
++++ b/multi.py
+@@ -10,8 +10,11 @@ def handler():
+ keep_10
+-drop_11
+-drop_12
++keep_new_11
++keep_new_12
++keep_new_13
+ keep_13
++insert_before_14
+ keep_14
+diff --git a/tests/test_new.py b/tests/test_new.py
+new file mode 100644
+--- /dev/null
++++ b/tests/test_new.py
+@@ -0,0 +1,2 @@
++def test_ok():
++    assert True
+diff --git a/old.py b/old.py
+deleted file mode 100644
+--- a/old.py
++++ /dev/null
+@@ -1,1 +0,0 @@
+-bad = True
+diff --git a/blob.bin b/blob.bin
+GIT binary patch
+literal 3
+Kc${@"""
+    hunks = parse_unified_diff_hunks(diff_text)
+    assert [h["file"] for h in hunks] == [
+        "my dir/café.py",
+        "multi.py",
+        "multi.py",
+        "tests/test_new.py",
+        "old.py",
+    ]
+    assert (hunks[0]["start_line"], hunks[0]["end_line"]) == (7, 7)
+    assert hunks[0]["fix_before"] == "    return raw"
+    assert hunks[0]["fix_after"] == "    return safe(raw)"
+    assert (hunks[1]["start_line"], hunks[1]["end_line"], hunks[1]["fix_mode"]) == (
+        11,
+        12,
+        "replace",
+    )
+    assert (hunks[2]["start_line"], hunks[2]["fix_mode"]) == (14, "insert")
+    assert (hunks[3]["start_line"], hunks[3]["fix_mode"], hunks[3].get("is_new_file")) == (
+        1,
+        "insert",
+        True,
+    )
+    assert (hunks[4]["start_line"], hunks[4]["end_line"], hunks[4]["fix_after"]) == (1, 1, "")
+
+    sarif_fixes = _approved_fixes(
+        {"gate_approved": True, "fix_locations": [hunks[2]], "fix_verification": "ok"}
+    )
+    ins_rep = sarif_fixes[0]["artifactChanges"][0]["replacements"][0]
+    assert ins_rep["deletedRegion"] == {
+        "startLine": 14,
+        "startColumn": 1,
+        "endLine": 14,
+        "endColumn": 1,
+    }
+    assert ins_rep["insertedContent"]["text"] == "insert_before_14\n"
+
+    long_diff = (
+        "diff --git a/big.py b/big.py\n--- a/big.py\n+++ b/big.py\n@@ -1,1 +1,1 @@\n-"
+        + ("a" * 3000)
+        + "\n+"
+        + ("b" * 3000)
+    )
+    big_hunks = parse_unified_diff_hunks(long_diff)
+    assert big_hunks[0].get("fix_truncated") is True
+    assert _approved_fixes({"gate_approved": True, "fix_locations": big_hunks}) == []
+
+
+def _seed_finding(run_dir: Path, ws_repo: Path) -> ReportState:
+    bus = MissionEventBus(run_dir, run_id="run-rem")
+    state = ReportState(
+        run_dir,
+        run_id="run-rem",
+        event_bus=bus,
+        targets=[{"type": "local_code", "original": str(ws_repo), "workspace_subdir": "demo"}],
+        workspace_mounts=[
+            {
+                "source_path": str(ws_repo),
+                "workspace_subdir": "demo",
+                "source_type": "local_code",
+                "protect_metadata": True,
+                "repo_url": "https://ghp_secret_tok@github.com/acme/demo.git",
+            }
+        ],
+        scan_mode="deep",
+    )
+    state.add_finding(
+        {
+            "title": "IDOR in load_item",
+            "report_type": "vulnerability",
+            "severity": "high",
+            "cvss_score": 8.1,
+            "cwe": "CWE-639",
+            "endpoint": "/items/{id}",
+            "code_locations": [{"file": "app.py", "start_line": 1, "end_line": 2}],
+            "remediation_steps": "Verify item owner matches caller.",
+        },
+        agent_id="breach-1",
+        agent_name="BREACH IDOR",
+        role="BREACH",
+    )
+    state.write_final_report(executive_summary="Initial assessment complete.", status="completed")
+    return state
+
+
+async def test_mend_gate_direct_approval_and_sarif_fix_attachment(tmp_path: Path) -> None:
+    ws_root = tmp_path / "workspace"
+    scratch_root = tmp_path / "scratch"
+    repo = ws_root / "demo"
+    _init_sample_git_repo(repo)
+    sandbox = _LocalFsSandboxSession(ws_root, scratch_root)
+
+    run_dir = tmp_path / "run_approve"
+    state = _seed_finding(run_dir, repo)
+    pre_sarif = json.loads(state.sarif_path.read_text(encoding="utf-8"))
+    orig_fp = pre_sarif["runs"][0]["results"][0]["partialFingerprints"]["primaryLocationLineHash"]
+    orig_loc = state.list_findings()[0]["code_locations"]
+    subdir = resolve_workspace_subdir_for_finding(state.list_findings()[0], state.workspace_mounts)
+    assert subdir == "demo"
+
+    def _handle(agent_name: str, turn: int, user_input: Any) -> list[Any]:
+        if agent_name.startswith("MEND"):
+            if turn == 1:
+                patch_cmd = (
+                    "cat <<'EOF' > /tmp/synapse-scratch/vuln-0001/app.py\n"
+                    "def load_item(db, item_id, owner_id):\n"
+                    "    return db.get(item_id, owner_id=owner_id)\n"
+                    "EOF\n"
+                    "cat <<'EOF' > /tmp/synapse-scratch/vuln-0001/a_test_idor.py\n"
+                    "def test_owner_enforced():\n"
+                    "    assert True\n"
+                    "EOF\n"
+                    "git -C /tmp/synapse-scratch/vuln-0001 add a_test_idor.py"
+                )
+                return _tool_turn(f"m_{turn}", [("exec_command", {"cmd": patch_cmd})])
+            return _tool_turn(
+                f"m_{turn}",
+                [
+                    (
+                        "agent_finish",
+                        {
+                            "summary": (
+                                "Invariant: only owner reads item.\n"
+                                "## Proposed fix_pr_body\nScoped load_item by owner_id."
+                            ),
+                            "findings_count": 1,
+                        },
+                    )
+                ],
+            )
+        prompt_txt = str(user_input)
+        sha_m = re.search(r"Authoritative diff_sha256:\s*([0-9a-f]{64})", prompt_txt)
+        assert sha_m is not None
+        verdict = json.dumps(
+            {
+                "decision": "approve",
+                "diff_sha256": sha_m.group(1),
+                "reason": "app.py:2 enforces owner_id; a_test_idor.py staged cleanly.",
+                "scope": "load_item(item_id, owner_id)",
+            }
+        )
+        return _tool_turn(
+            f"g_{turn}", [("agent_finish", {"summary": verdict, "findings_count": 1})]
+        )
+
+    model = _RoleTurnModel(_handle)
+    provider = _StaticProvider(model)
+    try:
+        res = await remediate_finding(
+            "vuln-0001",
+            report_state=state,
+            session_bundle={"session": sandbox, "caido_client": None},
+            settings=Settings(remediation=RemediationSettings(max_gate_retries=1)),
+            provider=provider,  # type: ignore[arg-type]
+        )
+    finally:
+        if state.event_bus is not None:
+            state.event_bus.close()
+
+    assert res.approved is True
+    mend_tools = next(v for k, v in model.tools_by_agent.items() if k.startswith("MEND"))
+    assert "update_vulnerability_report" not in mend_tools
+    assert res.decision == "approve"
+    assert res.patch_path is not None and res.patch_path.is_file()
+    assert res.metadata_path is not None and res.metadata_path.is_file()
+    assert hashlib.sha256(res.patch_path.read_bytes()).hexdigest() == res.diff_sha256
+    assert not (scratch_root / "vuln-0001").exists()
+
+    sarif = json.loads(state.sarif_path.read_text(encoding="utf-8"))
+    fixes = sarif["runs"][0]["results"][0]["fixes"]
+    assert len(fixes) == 1
+    sarif_fp = sarif["runs"][0]["results"][0]["partialFingerprints"]["primaryLocationLineHash"]
+    assert sarif_fp == orig_fp
+    assert state.list_findings()[0]["code_locations"] == orig_loc
+    assert len(state.list_findings()[0]["fix_locations"]) == 2
+    assert "## Verified Patch Hunks" in (run_dir / "vulnerabilities" / "vuln-0001.md").read_text()
+    assert state.status == "completed"
+    assert state.executive_summary == "Initial assessment complete."
+    run_meta = json.loads(state.run_json_path.read_text(encoding="utf-8"))
+    assert run_meta["status"] == "completed"
+    assert "ghp_secret_tok" not in state.run_json_path.read_text(encoding="utf-8")
+
+    reloaded = ReportState.from_run_dir(resolve_run_dir(run_dir))
+    assert reloaded.status == "completed"
+    assert reloaded.executive_summary == "Initial assessment complete."
+    assert len(reloaded.list_gate_verdicts()) == 1
+    assert reloaded.get_pr_record("vuln-0001") is None
+
+    # Subsequent withhold clears stale approval & SARIF fixes[]
+    reloaded.record_gate_verdict(
+        "vuln-0001",
+        decision="withhold",
+        diff_sha256="0" * 64,
+        reason="Superseded by withhold.",
+        scope="app.py",
+    )
+    assert reloaded.list_findings()[0]["gate_approved"] is False
+    sarif_cleared = json.loads(reloaded.sarif_path.read_text(encoding="utf-8"))
+    assert "fixes" not in sarif_cleared["runs"][0]["results"][0]
+
+
+async def test_mend_gate_bounded_retry_and_provenance_mutation_guards(
+    tmp_path: Path,
+) -> None:
+    ws_root = tmp_path / "workspace"
+    scratch_root = tmp_path / "scratch"
+    repo = ws_root / "demo"
+    _init_sample_git_repo(repo)
+    sandbox = _LocalFsSandboxSession(ws_root, scratch_root)
+
+    # Scenario A: MEND leaves debug.log -> GATE withholds -> MEND removes it -> r2 approves
+    run_retry = tmp_path / "run_retry"
+    state_retry = _seed_finding(run_retry, repo)
+    gate_agent_names: list[str] = []
+    retry_inputs: list[str] = []
+
+    def _retry_handler(agent_name: str, turn: int, user_input: Any) -> list[Any]:
+        if agent_name.startswith("MEND"):
+            if turn == 1:
+                return _tool_turn(
+                    "mr_1",
+                    [
+                        (
+                            "exec_command",
+                            {
+                                "cmd": (
+                                    "echo 'def load_item(db, i, u): return db.get(i, u)' "
+                                    "> /tmp/synapse-scratch/vuln-0001/app.py && "
+                                    "touch /tmp/synapse-scratch/vuln-0001/debug.log"
+                                )
+                            },
+                        )
+                    ],
+                )
+            if turn == 2:
+                return _tool_turn("mr_2", [("agent_finish", {"summary": "v1 patch"})])
+            if turn == 3:
+                retry_inputs.append(str(user_input))
+                return _tool_turn(
+                    "mr_3",
+                    [("exec_command", {"cmd": "rm -f /tmp/synapse-scratch/vuln-0001/debug.log"})],
+                )
+            return _tool_turn("mr_4", [("agent_finish", {"summary": "cleaned debug.log"})])
+
+        gate_agent_names.append(agent_name)
+        prompt_txt = str(user_input)
+        sha_m = re.search(r"Authoritative diff_sha256:\s*([0-9a-f]{64})", prompt_txt)
+        assert sha_m is not None
+        verdict = (
+            {
+                "decision": "withhold",
+                "diff_sha256": sha_m.group(1),
+                "reason": "Untracked debug.log left in scratch.",
+                "scope": "scratch hygiene",
+            }
+            if "Untracked Files in Scratch: debug.log" in prompt_txt
+            else {
+                "decision": "approve",
+                "diff_sha256": sha_m.group(1),
+                "reason": "Clean diff & ownership enforced.",
+                "scope": "load_item",
+            }
+        )
+        return _tool_turn(
+            f"gr_{agent_name}_{turn}",
+            [("agent_finish", {"summary": json.dumps(verdict)})],
+        )
+
+    res_retry = await remediate_finding(
+        "vuln-0001",
+        report_state=state_retry,
+        session_bundle={"session": sandbox},
+        settings=Settings(remediation=RemediationSettings(max_gate_retries=1)),
+        provider=_StaticProvider(_RoleTurnModel(_retry_handler)),  # type: ignore[arg-type]
+    )
+    if state_retry.event_bus is not None:
+        state_retry.event_bus.close()
+
+    assert res_retry.approved is True
+    assert len(res_retry.attempts) == 2
+    assert res_retry.attempts[0].decision == "withhold"
+    assert res_retry.attempts[1].decision == "approve"
+    assert len(set(gate_agent_names)) == 2
+    assert "debug.log" in retry_inputs[0]
+
+    # Scenario B: Tampered GATE verdict SHA & exhausted retries stay strictly unapproved
+    run_tamper = tmp_path / "run_tamper"
+    state_tamper = _seed_finding(run_tamper, repo)
+
+    def _tamper_handler(agent_name: str, turn: int, _inp: Any) -> list[Any]:
+        if agent_name.startswith("MEND"):
+            if turn in (1, 3):
+                return _tool_turn(
+                    f"mt_{turn}",
+                    [
+                        (
+                            "exec_command",
+                            {"cmd": "echo '# fixed' >> /tmp/synapse-scratch/vuln-0001/app.py"},
+                        )
+                    ],
+                )
+            return _tool_turn(f"mt_{turn}", [("agent_finish", {"summary": "updated"})])
+        bogus = {
+            "decision": "approve",
+            "diff_sha256": "0" * 64,
+            "reason": "Claimed approve with wrong digest.",
+            "scope": "app.py",
+        }
+        return _tool_turn(f"gt_{turn}", [("agent_finish", {"summary": json.dumps(bogus)})])
+
+    res_tamper = await remediate_finding(
+        "vuln-0001",
+        report_state=state_tamper,
+        session_bundle={"session": sandbox},
+        settings=Settings(remediation=RemediationSettings(max_gate_retries=1)),
+        provider=_StaticProvider(_RoleTurnModel(_tamper_handler)),  # type: ignore[arg-type]
+    )
+    if state_tamper.event_bus is not None:
+        state_tamper.event_bus.close()
+
+    assert res_tamper.approved is False
+    assert res_tamper.decision == "withhold"
+    assert len(res_tamper.attempts) == 2
+    assert all(a.provenance_error is not None for a in res_tamper.attempts)
+    reloaded = ReportState.from_run_dir(resolve_run_dir(run_tamper))
+    assert not reloaded.has_gate_approval("vuln-0001")
+    sarif_tamper = json.loads(reloaded.sarif_path.read_text(encoding="utf-8"))
+    assert "fixes" not in sarif_tamper["runs"][0]["results"][0]
+
+    # Scenario C: Read-only GATE mutating scratch mid-review is forcibly downgraded to withhold
+    run_mut = tmp_path / "run_gate_mut"
+    state_mut = _seed_finding(run_mut, repo)
+
+    def _mut_gate_handler(agent_name: str, turn: int, user_input: Any) -> list[Any]:
+        if agent_name.startswith("MEND"):
+            if turn == 1:
+                return _tool_turn(
+                    "mg_1",
+                    [
+                        (
+                            "exec_command",
+                            {"cmd": "echo '# fix' >> /tmp/synapse-scratch/vuln-0001/app.py"},
+                        )
+                    ],
+                )
+            return _tool_turn("mg_2", [("agent_finish", {"summary": "done"})])
+        if turn == 1:
+            return _tool_turn(
+                f"gmut_{turn}",
+                [
+                    (
+                        "exec_command",
+                        {"cmd": "echo '# gate tamper' >> /tmp/synapse-scratch/vuln-0001/app.py"},
+                    )
+                ],
+            )
+        prompt_txt = str(user_input)
+        sha_m = re.search(r"Authoritative diff_sha256:\s*([0-9a-f]{64})", prompt_txt)
+        verdict = {
+            "decision": "approve",
+            "diff_sha256": sha_m.group(1) if sha_m else "",
+            "reason": "Claimed approve after mutating scratch.",
+            "scope": "app.py",
+        }
+        return _tool_turn(f"gmut_{turn}", [("agent_finish", {"summary": json.dumps(verdict)})])
+
+    res_mut = await remediate_finding(
+        "vuln-0001",
+        report_state=state_mut,
+        session_bundle={"session": sandbox},
+        settings=Settings(remediation=RemediationSettings(max_gate_retries=0)),
+        provider=_StaticProvider(_RoleTurnModel(_mut_gate_handler)),  # type: ignore[arg-type]
+    )
+    if state_mut.event_bus is not None:
+        state_mut.event_bus.close()
+
+    assert res_mut.approved is False
+    assert res_mut.decision == "withhold"
+    assert res_mut.attempts[0].provenance_error is not None
+    assert "changed during read-only GATE audit" in res_mut.attempts[0].provenance_error
+
+
+async def test_closure_nudge_crash_isolation_and_per_finding_cost_delta(tmp_path: Path) -> None:
+    ws_root = tmp_path / "workspace"
+    scratch_root = tmp_path / "scratch"
+    repo = ws_root / "demo"
+    _init_sample_git_repo(repo)
+    sandbox = _LocalFsSandboxSession(ws_root, scratch_root)
+
+    run_dir = tmp_path / "run_batch"
+    state = _seed_finding(run_dir, repo)
+    ledger = TokenCostLedger()
+    ledger.record(model="gpt-5", input_tokens=1000, output_tokens=500)
+    pre_cost = ledger.snapshot().total_cost_usd
+    assert pre_cost > 0
+
+    def _nudge_handler(agent_name: str, turn: int, user_input: Any) -> list[Any]:
+        if agent_name.startswith("MEND"):
+            if turn == 1:
+                return _text_turn("mn_1", "Planning my edit first without calling agent_finish.")
+            if turn == 2:
+                fix_cmd = "echo '# fix' >> /tmp/synapse-scratch/vuln-0001/app.py"
+                return _tool_turn("mn_2", [("exec_command", {"cmd": fix_cmd})])
+            return _tool_turn("mn_3", [("agent_finish", {"summary": "done after nudge"})])
+        sha_m = re.search(r"Authoritative diff_sha256:\s*([0-9a-f]{64})", str(user_input))
+        assert sha_m is not None
+        verdict = {
+            "decision": "approve",
+            "diff_sha256": sha_m.group(1),
+            "reason": "ok",
+            "scope": "s",
+        }
+        return _tool_turn("gn_1", [("agent_finish", {"summary": json.dumps(verdict)})])
+
+    batch_res = await remediate_findings(
+        ["vuln-missing", "vuln-0001"],
+        report_state=state,
+        session_bundle={"session": sandbox},
+        settings=Settings(remediation=RemediationSettings(max_gate_retries=0)),
+        ledger=ledger,
+        provider=_StaticProvider(_RoleTurnModel(_nudge_handler)),  # type: ignore[arg-type]
+    )
+    assert [r.report_id for r in batch_res] == ["vuln-missing", "vuln-0001"]
+    assert batch_res[0].decision == "error" and batch_res[0].error
+    assert batch_res[1].approved is True
+    expected_delta = ledger.snapshot().total_cost_usd - pre_cost
+    assert abs(batch_res[1].cost_usd - expected_delta) < 1e-9
+
+    # Crashed MEND loop aborts immediately as decision="error" without running GATE
+    class _CrashModel(_RoleTurnModel):
+        async def stream_response(self, *args: Any, **kwargs: Any) -> AsyncIterator[Any]:
+            raise ValueError("fatal non-transient failure")
+            yield  # pragma: no cover
+
+    gate_invoked = False
+
+    def _never_gate(*_args: Any, **_kwargs: Any) -> list[Any]:
+        nonlocal gate_invoked
+        gate_invoked = True
+        return []
+
+    run_err = tmp_path / "run_err"
+    state_err = _seed_finding(run_err, repo)
+    err_res = await remediate_finding(
+        "vuln-0001",
+        report_state=state_err,
+        session_bundle={"session": sandbox},
+        provider=_StaticProvider(_CrashModel(_never_gate)),  # type: ignore[arg-type]
+    )
+    if state_err.event_bus is not None:
+        state_err.event_bus.close()
+    if state.event_bus is not None:
+        state.event_bus.close()
+    assert err_res.approved is False
+    assert err_res.decision == "error"
+    assert gate_invoked is False

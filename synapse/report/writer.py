@@ -31,10 +31,14 @@ def atomic_write_json(path: Path, data: Any) -> None:
     atomic_write_text(path, payload)
 
 
-def _render_code_locations(locations: Sequence[Mapping[str, Any]]) -> list[str]:
+def _render_code_locations(
+    locations: Sequence[Mapping[str, Any]],
+    *,
+    heading: str = "Code Locations",
+) -> list[str]:
     if not locations:
         return []
-    lines = ["## Code Locations", ""]
+    lines = [f"## {heading}", ""]
     for idx, loc in enumerate(locations, 1):
         label = str(loc.get("label") or f"Location {idx}")
         file_path = str(loc.get("file") or "")
@@ -122,6 +126,12 @@ def render_finding_markdown(finding: Mapping[str, Any]) -> str:
         lines.extend(["### PoC Script / Command", "", "```", poc_script, "```", ""])
 
     lines.extend(_render_code_locations(finding.get("code_locations") or ()))
+    lines.extend(
+        _render_code_locations(
+            finding.get("fix_locations") or (),
+            heading="Verified Patch Hunks",
+        )
+    )
     return "\n".join(lines).rstrip() + "\n"
 
 

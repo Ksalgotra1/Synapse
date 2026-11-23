@@ -9,6 +9,7 @@ from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
+from urllib.parse import urlsplit, urlunsplit
 
 from synapse.report.sarif import write_sarif_report
 from synapse.report.writer import (
@@ -81,6 +82,76 @@ def _has_fix_after(locations: Sequence[Mapping[str, Any]]) -> bool:
     return any(str(loc.get("fix_after") or "").strip() for loc in locations)
 
 
+def _scrub_url_credentials(raw_url: str) -> str:
+    cleaned = str(raw_url or "").strip()
+    if not cleaned:
+        return ""
+    if "://" not in cleaned:
+        return cleaned
+    parts = urlsplit(cleaned)
+    if parts.scheme not in ("http", "https"):
+        return cleaned
+    if parts.username is None and parts.password is None:
+        return cleaned
+    hostname = parts.hostname or ""
+    if ":" in hostname and not hostname.startswith("["):
+        hostname = f"[{hostname}]"
+    netloc = f"{hostname}:{parts.port}" if parts.port is not None else hostname
+    return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+
+
+def sanitize_workspace_mounts(
+    mounts: Sequence[Mapping[str, Any]] | None,
+) -> list[dict[str, Any]]:
+    """Return credential-free mount metadata safe to persist inside ``run.json``."""
+    sanitized: list[dict[str, Any]] = []
+    for entry in mounts or ():
+        subdir = str(entry.get("workspace_subdir") or "").strip()
+        if not subdir:
+            continue
+        host_path = str(entry.get("host_source_path") or entry.get("source_path") or "").strip()
+        repo_url = _scrub_url_credentials(str(entry.get("repo_url") or ""))
+        source_type = str(
+            entry.get("source_type") or ("repository" if repo_url else "local_code")
+        ).strip()
+        item: dict[str, Any] = {
+            "workspace_subdir": subdir,
+            "source_type": source_type,
+            "read_only": bool(entry.get("read_only")),
+            "protect_metadata": bool(entry.get("protect_metadata", False)),
+        }
+        if host_path:
+            item["host_source_path"] = host_path
+        if repo_url:
+            item["repo_url"] = repo_url
+        sanitized.append(item)
+    return sanitized
+
+
+def resolve_run_dir(
+    run_id_or_path: str | Path,
+    *,
+    base_dir: Path | None = None,
+) -> Path:
+    """Resolve an existing SYNAPSE run directory from an ID or filesystem path."""
+    raw = str(run_id_or_path or "").strip()
+    if not raw:
+        raise FileNotFoundError("Run identifier cannot be empty.")
+    direct = Path(raw).expanduser()
+    has_artifacts = (direct / "run.json").is_file() or (direct / "vulnerabilities.json").is_file()
+    if direct.is_dir() and has_artifacts:
+        return direct.resolve()
+    runs_root = (base_dir or (Path.cwd() / "synapse_runs")).expanduser()
+    named = runs_root / raw
+    if named.is_dir():
+        return named.resolve()
+    if direct.is_dir():
+        return direct.resolve()
+    raise FileNotFoundError(
+        f"SYNAPSE run directory not found for {raw!r} (checked direct path and {runs_root})."
+    )
+
+
 class ReportState:
     """Thread-safe artifact manager for findings, GATE verdicts, PRs, and reports."""
 
@@ -91,12 +162,14 @@ class ReportState:
         run_id: str,
         event_bus: MissionEventBus | None = None,
         targets: Sequence[Mapping[str, Any]] = (),
+        workspace_mounts: Sequence[Mapping[str, Any]] = (),
         scan_mode: str = "standard",
     ) -> None:
         self.run_dir = Path(run_dir)
         self.run_id = run_id
         self.event_bus = event_bus
         self.targets = [dict(t) for t in targets]
+        self.workspace_mounts = sanitize_workspace_mounts(workspace_mounts)
         self.scan_mode = scan_mode
 
         self.vulns_dir = self.run_dir / "vulnerabilities"
@@ -113,10 +186,92 @@ class ReportState:
         self._pr_records: dict[str, dict[str, Any]] = {}
         self._next_seq = 1
         self._created_at = datetime.now(UTC).isoformat()
+        self._status = "running"
+        self._executive_summary: str | None = None
 
         self._load_existing()
 
+    @property
+    def status(self) -> str:
+        """Latest persisted mission status (``running``, ``completed``, etc.)."""
+        return self._status
+
+    @property
+    def executive_summary(self) -> str | None:
+        """Executive summary stored in ``run.json`` if available."""
+        return self._executive_summary
+
+    @classmethod
+    def from_run_dir(
+        cls,
+        run_dir: Path | str,
+        *,
+        event_bus: MissionEventBus | None = None,
+    ) -> ReportState:
+        """Rehydrate a ``ReportState`` directly from an existing run directory."""
+        resolved = Path(run_dir).expanduser()
+        run_json = resolved / "run.json"
+        vulns_json = resolved / "vulnerabilities.json"
+        if not run_json.is_file() and not vulns_json.is_file():
+            raise FileNotFoundError(
+                f"Run directory {resolved} contains neither run.json nor vulnerabilities.json."
+            )
+        meta: dict[str, Any] = {}
+        if run_json.is_file():
+            try:
+                parsed = json.loads(run_json.read_text(encoding="utf-8"))
+                if isinstance(parsed, dict):
+                    meta = parsed
+            except ValueError:
+                meta = {}
+        raw_targets = meta.get("targets")
+        raw_mounts = meta.get("workspace_mounts")
+        targets_seq: list[Mapping[str, Any]] = (
+            [t for t in raw_targets if isinstance(t, Mapping)]
+            if isinstance(raw_targets, list)
+            else []
+        )
+        mounts_seq: list[Mapping[str, Any]] = (
+            [m for m in raw_mounts if isinstance(m, Mapping)]
+            if isinstance(raw_mounts, list)
+            else []
+        )
+        return cls(
+            resolved,
+            run_id=str(meta.get("run_id") or resolved.name or "run"),
+            event_bus=event_bus,
+            targets=targets_seq,
+            workspace_mounts=mounts_seq,
+            scan_mode=str(meta.get("scan_mode") or "standard"),
+        )
+
+    def _load_run_json_meta(self) -> None:
+        if not self.run_json_path.is_file():
+            return
+        try:
+            meta = json.loads(self.run_json_path.read_text(encoding="utf-8"))
+        except ValueError:
+            return
+        if not isinstance(meta, dict):
+            return
+        raw_targets = meta.get("targets")
+        if not self.targets and isinstance(raw_targets, list):
+            self.targets = [dict(t) for t in raw_targets if isinstance(t, Mapping)]
+        raw_mounts = meta.get("workspace_mounts")
+        if not self.workspace_mounts and isinstance(raw_mounts, list):
+            self.workspace_mounts = sanitize_workspace_mounts(
+                [m for m in raw_mounts if isinstance(m, Mapping)]
+            )
+        if isinstance(meta.get("created_at"), str) and meta["created_at"]:
+            self._created_at = meta["created_at"]
+        if isinstance(meta.get("status"), str) and meta["status"]:
+            self._status = meta["status"]
+        if isinstance(meta.get("executive_summary"), str):
+            self._executive_summary = meta["executive_summary"]
+
     def _load_existing(self) -> None:
+        self._load_run_json_meta()
+
         if self.vulns_json_path.is_file():
             try:
                 parsed = json.loads(self.vulns_json_path.read_text(encoding="utf-8"))
@@ -169,33 +324,44 @@ class ReportState:
                 data=data,
             )
 
-    def _persist_findings_locked(self, *, status: str = "running") -> None:
+    def _persist_findings_locked(self, *, status: str | None = None) -> None:
+        resolved_status = status or self._status
         atomic_write_json(self.vulns_json_path, self._findings)
         write_sarif_report(self.sarif_path, self._findings)
         for item in self._findings:
             rid = str(item["report_id"])
             atomic_write_text(self.vulns_dir / f"{rid}.md", render_finding_markdown(item))
-        atomic_write_json(self.run_json_path, self._build_run_meta_locked(status=status))
+        atomic_write_json(
+            self.run_json_path,
+            self._build_run_meta_locked(
+                status=resolved_status,
+                executive_summary=self._executive_summary,
+            ),
+        )
 
     def _build_run_meta_locked(
         self,
         *,
-        status: str = "running",
+        status: str | None = None,
         executive_summary: str | None = None,
     ) -> dict[str, Any]:
         counts = self.severity_counts()
+        resolved_summary = (
+            executive_summary if executive_summary is not None else self._executive_summary
+        )
         meta: dict[str, Any] = {
             "run_id": self.run_id,
             "scan_mode": self.scan_mode,
-            "status": status,
+            "status": status or self._status,
             "created_at": self._created_at,
             "updated_at": datetime.now(UTC).isoformat(),
             "targets": self.targets,
+            "workspace_mounts": self.workspace_mounts,
             "findings_count": len(self._findings),
             "severity_counts": counts,
         }
-        if executive_summary is not None:
-            meta["executive_summary"] = executive_summary
+        if resolved_summary is not None:
+            meta["executive_summary"] = resolved_summary
         return meta
 
     def severity_counts(self) -> dict[str, int]:
@@ -275,9 +441,12 @@ class ReportState:
             for key, value in patch.items():
                 if value is not None:
                     target[key] = value
-            if _has_fix_after(target.get("code_locations") or ()) and self.has_gate_approval(
-                report_id
-            ):
+            has_verified_fix = (
+                _has_fix_after(target.get("fix_locations") or ())
+                or _has_fix_after(target.get("code_locations") or ())
+                or bool(str(target.get("diff_sha256") or target.get("patch_path") or "").strip())
+            )
+            if has_verified_fix and self.has_gate_approval(report_id):
                 target["gate_approved"] = True
             target["updated_at"] = datetime.now(UTC).isoformat()
             self._persist_findings_locked()
@@ -381,6 +550,17 @@ class ReportState:
         with self._lock:
             self._gate_verdicts[report_id] = verdict
             atomic_write_json(self.gate_verdicts_path, self._gate_verdicts)
+            if decision == "withhold":
+                target = next((f for f in self._findings if f.get("report_id") == report_id), None)
+                if target is not None and (
+                    target.get("gate_approved")
+                    or any(k in target for k in ("diff_sha256", "patch_path", "fix_locations"))
+                ):
+                    target["gate_approved"] = False
+                    for stale_key in ("diff_sha256", "patch_path", "fix_locations"):
+                        target.pop(stale_key, None)
+                    target["updated_at"] = datetime.now(UTC).isoformat()
+                    self._persist_findings_locked()
         self._emit(
             "gate_verdict",
             agent_id=reviewer_agent_id,
@@ -401,6 +581,17 @@ class ReportState:
         with self._lock:
             verdict = self._gate_verdicts.get(report_id)
             return bool(verdict and verdict.get("decision") == "approve")
+
+    def list_gate_verdicts(self) -> dict[str, dict[str, Any]]:
+        """Return shallow copies of all persisted GATE verdicts keyed by ``report_id``."""
+        with self._lock:
+            return {rid: dict(verdict) for rid, verdict in self._gate_verdicts.items()}
+
+    def get_pr_record(self, report_id: str) -> dict[str, Any] | None:
+        """Return latest persisted PR staging/publication status for *report_id*."""
+        with self._lock:
+            found = self._pr_records.get(report_id)
+            return dict(found) if found is not None else None
 
     def record_pr_status(self, report_id: str, record: Mapping[str, Any]) -> dict[str, Any]:
         """Persist per-finding PR generation/publication state."""
@@ -427,6 +618,8 @@ class ReportState:
     ) -> tuple[Path, Path]:
         """Write final ``penetration_test_report.md``, ``results.sarif``, and ``run.json``."""
         with self._lock:
+            self._status = status
+            self._executive_summary = executive_summary
             meta = self._build_run_meta_locked(
                 status=status,
                 executive_summary=executive_summary,
@@ -448,5 +641,7 @@ class ReportState:
 __all__ = [
     "ReportState",
     "normalize_repo_relative_path",
+    "resolve_run_dir",
+    "sanitize_workspace_mounts",
     "validate_code_locations",
 ]

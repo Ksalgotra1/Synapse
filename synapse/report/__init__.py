@@ -18,6 +18,8 @@ from synapse.report.sarif import SARIF_SCHEMA_URL, build_sarif_log, write_sarif_
 from synapse.report.state import (
     ReportState,
     normalize_repo_relative_path,
+    resolve_run_dir,
+    sanitize_workspace_mounts,
     validate_code_locations,
 )
 from synapse.report.writer import (
@@ -44,6 +46,8 @@ __all__ = [
     "normalize_repo_relative_path",
     "render_executive_report",
     "render_finding_markdown",
+    "resolve_run_dir",
+    "sanitize_workspace_mounts",
     "score_to_severity",
     "validate_code_locations",
     "write_sarif_report",
