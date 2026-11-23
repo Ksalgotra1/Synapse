@@ -27,6 +27,8 @@ EventType = Literal[
     "finding_deleted",
     "gate_verdict",
     "pr_status",
+    "operator_message",
+    "user_input_requested",
     "mission_status",
 ]
 
@@ -42,6 +44,8 @@ EVENT_TYPES: tuple[EventType, ...] = (
     "finding_deleted",
     "gate_verdict",
     "pr_status",
+    "operator_message",
+    "user_input_requested",
     "mission_status",
 )
 
@@ -177,6 +181,12 @@ class MissionEventBus:
         """Return all persisted events with ``id > last_event_id``."""
         with self._lock:
             return [ev for ev in self._history if ev.id > last_event_id]
+
+    @property
+    def is_closed(self) -> bool:
+        """Return True once ``close()`` has been called on this event bus."""
+        with self._lock:
+            return self._closed
 
     def close(self) -> None:
         """Signal end-of-stream (``None`` sentinel) to all active subscribers."""

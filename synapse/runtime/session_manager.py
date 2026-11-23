@@ -237,6 +237,37 @@ async def _resolve_extra_file_archive(
     return build_extra_file_archive(files, local_sources) if files else None
 
 
+def _build_deferred_bundle(
+    scan_id: str,
+    *,
+    bring_up: asyncio.Task[tuple[Any, Any]],
+    manifest: Manifest,
+    caido_url_fn: Any,
+    caido_fn: Any,
+) -> dict[str, Any]:
+    deferred = DeferredSandboxSession(
+        bring_up,
+        manifest=manifest,
+        exposed_ports=(_CONTAINER_CAIDO_PORT,),
+    )
+    bundle: dict[str, Any] = {
+        "client": DeferredSandboxClient(deferred),
+        "session": deferred,
+        "host_caido_url": None,
+    }
+
+    async def _caido_when_up() -> Any:
+        session = await deferred.resolve()
+        resolved_url = await caido_url_fn(session)
+        bundle["host_caido_url"] = resolved_url
+        return await caido_fn(session, resolved_url)
+
+    bundle["caido_client"] = CaidoBootstrapHandle(
+        asyncio.create_task(_caido_when_up(), name=f"caido-bootstrap-{scan_id}")
+    )
+    return bundle
+
+
 async def create_or_reuse(
     scan_id: str,
     *,
@@ -328,23 +359,13 @@ async def create_or_reuse(
 
     if defer:
         bring_up = asyncio.create_task(_bring_up(), name=f"sandbox-bring-up-{scan_id}")
-        deferred = DeferredSandboxSession(
-            bring_up,
+        bundle = _build_deferred_bundle(
+            scan_id,
+            bring_up=bring_up,
             manifest=manifest,
-            exposed_ports=(_CONTAINER_CAIDO_PORT,),
+            caido_url_fn=_caido_url,
+            caido_fn=_caido,
         )
-
-        async def _caido_when_up() -> Any:
-            session = await deferred.resolve()
-            return await _caido(session, await _caido_url(session))
-
-        bundle = {
-            "client": DeferredSandboxClient(deferred),
-            "session": deferred,
-            "caido_client": CaidoBootstrapHandle(
-                asyncio.create_task(_caido_when_up(), name=f"caido-bootstrap-{scan_id}")
-            ),
-        }
         _SESSION_CACHE[scan_id] = bundle
         logger.info("Sandbox session for scan %s deferred and cached", scan_id)
         return bundle
@@ -359,6 +380,7 @@ async def create_or_reuse(
         "client": client,
         "session": session,
         "caido_client": caido_client,
+        "host_caido_url": host_caido_url,
     }
     _SESSION_CACHE[scan_id] = bundle
     logger.info("Sandbox session for scan %s ready and cached", scan_id)

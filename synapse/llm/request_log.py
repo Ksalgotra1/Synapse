@@ -168,3 +168,41 @@ class RequestLogger:
     def snapshot_summary(self, ledger: TokenCostLedger) -> dict[str, Any]:
         """Return *ledger* metrics as a plain JSON-serializable dict."""
         return asdict(ledger.snapshot())
+
+
+def summarize_request_log(run_dir: Path | str) -> TokenCostSnapshot:
+    """Aggregate accumulated request/token/cost metrics from ``llm_requests.jsonl``."""
+    log_path = Path(run_dir) / "llm_requests.jsonl"
+    if not log_path.is_file():
+        return TokenCostSnapshot(0, 0, 0, 0, 0, 0.0)
+
+    requests = 0
+    in_tok = 0
+    cached_tok = 0
+    out_tok = 0
+    reason_tok = 0
+    total_cost = 0.0
+    for raw_line in log_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            parsed = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(parsed, dict):
+            continue
+        requests += 1
+        in_tok += max(0, int(parsed.get("input_tokens") or 0))
+        cached_tok += max(0, int(parsed.get("cached_input_tokens") or 0))
+        out_tok += max(0, int(parsed.get("output_tokens") or 0))
+        reason_tok += max(0, int(parsed.get("reasoning_tokens") or 0))
+        total_cost += max(0.0, float(parsed.get("cost_usd") or 0.0))
+    return TokenCostSnapshot(
+        requests=requests,
+        input_tokens=in_tok,
+        cached_input_tokens=cached_tok,
+        output_tokens=out_tok,
+        reasoning_tokens=reason_tok,
+        total_cost_usd=round(total_cost, 6),
+    )

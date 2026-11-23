@@ -30,6 +30,7 @@ if TYPE_CHECKING:
     from agents.models.interface import ModelProvider
 
     from synapse.config.settings import Settings
+    from synapse.core.mission_handle import LiveMissionHandle
     from synapse.skills import RoleType
 
 
@@ -77,6 +78,40 @@ def _extract_executive_summary(
     return "Security assessment completed."
 
 
+def _attach_live_mission_handle(
+    mission_handle: LiveMissionHandle | None,
+    *,
+    effective_model: str,
+    targets: Sequence[Mapping[str, Any]],
+    workspace_mounts: Sequence[Mapping[str, Any]],
+    coordinator: AgentCoordinator | None,
+    report_state: ReportState,
+    threat_model_store: ThreatModelStore,
+    notes_store: NotesStore,
+    todos_store: TodosStore,
+    coverage_store: CoverageStore,
+    session_bundle: dict[str, Any] | None,
+    root_id: str,
+    root_name: str,
+) -> None:
+    if mission_handle is None:
+        return
+    mission_handle.model_name = effective_model
+    mission_handle.targets = [dict(t) for t in targets]
+    mission_handle.workspace_mounts = [dict(m) for m in workspace_mounts]
+    mission_handle.attach_runtime(
+        coordinator=coordinator,
+        report_state=report_state,
+        threat_model_store=threat_model_store,
+        notes_store=notes_store,
+        todos_store=todos_store,
+        coverage_store=coverage_store,
+        session_bundle=session_bundle,
+        root_agent_id=root_id,
+        root_agent_name=root_name,
+    )
+
+
 async def run_synapse_scan(
     *,
     targets: Sequence[Mapping[str, Any]],
@@ -104,14 +139,26 @@ async def run_synapse_scan(
     provider: ModelProvider | None = None,
     run_as: str | None = None,
     ledger: TokenCostLedger | None = None,
+    mission_handle: LiveMissionHandle | None = None,
 ) -> ScanRunResult:
     """Execute a complete single- or multi-agent SYNAPSE scan and persist final reports."""
     cfg = settings or load_settings()
-    resolved_run_id = run_id or f"run-{uuid.uuid4().hex[:8]}"
+    resolved_run_id = run_id or (
+        mission_handle.run_id if mission_handle is not None else f"run-{uuid.uuid4().hex[:8]}"
+    )
     resolved_run_dir = Path(run_dir)
     resolved_run_dir.mkdir(parents=True, exist_ok=True)
 
-    bus = event_bus or MissionEventBus(resolved_run_dir, run_id=resolved_run_id)
+    bus = event_bus or (
+        mission_handle.event_bus
+        if mission_handle is not None
+        else MissionEventBus(resolved_run_dir, run_id=resolved_run_id)
+    )
+    active_ledger = ledger or (
+        mission_handle.ledger if mission_handle is not None else TokenCostLedger()
+    )
+    if mission_handle is not None:
+        mission_handle.status = "running"
     bus.emit(
         "mission_status",
         agent_id="mission",
@@ -125,7 +172,6 @@ async def run_synapse_scan(
         },
     )
 
-    active_ledger = ledger or TokenCostLedger()
     req_logger = RequestLogger(resolved_run_dir)
     report_state = ReportState(
         resolved_run_dir,
@@ -140,10 +186,17 @@ async def run_synapse_scan(
     todos_store = TodosStore(resolved_run_dir)
     coverage_store = CoverageStore(resolved_run_dir)
 
+    effective_user_input_callback = user_input_callback or (
+        mission_handle.make_user_input_callback()
+        if interactive and mission_handle is not None
+        else None
+    )
+
     effective_model = (model_name or cfg.llm.model_for_role(role) or DEFAULT_MODEL).strip()
     key_pool = KeyPoolManager(cfg.llm.resolved_api_keys(effective_model))
-    root_id = f"{role.lower()}-root"
-    root_name = "SYNAPSE Core" if role == "CORE" else f"SYNAPSE {role}"
+    root_id, root_name = f"{role.lower()}-root", (
+        "SYNAPSE Core" if role == "CORE" else f"SYNAPSE {role}"
+    )
     root_session = create_agent_session(resolved_run_dir, root_id)
 
     initial_input = build_initial_task_input(
@@ -177,7 +230,7 @@ async def run_synapse_scan(
             is_whitebox=is_whitebox,
             is_diff_scoped=is_diff_scoped,
             interactive=interactive,
-            user_input_callback=user_input_callback,
+            user_input_callback=effective_user_input_callback,
             provider=provider,
             key_pool=key_pool,
             model_override=model_name,
@@ -194,6 +247,22 @@ async def run_synapse_scan(
             task=initial_input,
             session=root_session,
         )
+
+    _attach_live_mission_handle(
+        mission_handle,
+        effective_model=effective_model,
+        targets=targets,
+        workspace_mounts=workspace_mounts,
+        coordinator=coordinator,
+        report_state=report_state,
+        threat_model_store=threat_model_store,
+        notes_store=notes_store,
+        todos_store=todos_store,
+        coverage_store=coverage_store,
+        session_bundle=session_bundle,
+        root_id=root_id,
+        root_name=root_name,
+    )
 
     extra_tools = build_mission_tools(
         role=role,
@@ -235,7 +304,8 @@ async def run_synapse_scan(
         todos_store=todos_store,
         coverage_store=coverage_store,
         interactive=interactive,
-        user_input_callback=user_input_callback,
+        user_input_callback=effective_user_input_callback,
+        operator_inbox=mission_handle.operator_inbox if mission_handle is not None else None,
         disable_dedupe=disable_dedupe,
     )
 
@@ -251,6 +321,8 @@ async def run_synapse_scan(
             key_pool=key_pool,
         )
     finally:
+        if mission_handle is not None:
+            mission_handle.cancel_pending_prompt()
         if coordinator is not None:
             await coordinator.shutdown_all("Mission concluded")
             agents_count = coordinator.graph_snapshot()["total"]
@@ -269,6 +341,9 @@ async def run_synapse_scan(
     severity_counts = report_state.severity_counts()
     total_findings = len(report_state.list_findings())
     total_cost = active_ledger.snapshot().total_cost_usd
+    if mission_handle is not None:
+        mission_handle.status = root_result.status
+        mission_handle.error = root_result.error
 
     bus.emit(
         "mission_status",

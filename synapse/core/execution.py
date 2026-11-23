@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from agents import RunConfig, Runner, SQLiteSession
 from agents.items import MessageOutputItem, ToolCallItem, ToolCallOutputItem
+from agents.run_config import CallModelData, ModelInputData
 from agents.sandbox import SandboxRunConfig
 from agents.stream_events import RawResponsesStreamEvent, RunItemStreamEvent
 
@@ -40,12 +41,15 @@ from synapse.tools.output_store import (
 
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from agents.models.interface import ModelProvider
     from agents.sandbox import SandboxAgent
     from agents.sandbox.session import BaseSandboxSession
 
     from synapse.config.settings import Settings
     from synapse.core.agents import AgentCoordinator
+    from synapse.core.mission_handle import OperatorInbox
     from synapse.llm.request_log import RequestLogger, TokenCostLedger
     from synapse.report.state import ReportState
     from synapse.server.events import MissionEventBus
@@ -84,6 +88,7 @@ class AgentRunContext:
     coverage_store: CoverageStore | None = None
     interactive: bool = False
     user_input_callback: Any = None
+    operator_inbox: OperatorInbox | None = None
     report_id: str | None = None
     disable_dedupe: bool = False
     loaded_skills: set[str] = field(default_factory=set)
@@ -453,6 +458,49 @@ def _seed_run_context_from_agent(agent: SandboxAgent[Any], run_ctx: AgentRunCont
             run_ctx.tool_flags.setdefault(flag_key, flag_val)
 
 
+def _build_steering_input_filter(
+    run_ctx: AgentRunContext,
+) -> Callable[[CallModelData[Any]], ModelInputData]:
+    """Drain live mailbox/operator steering messages mid-turn without cache-busting when idle."""
+
+    def _filter(call_data: CallModelData[Any]) -> ModelInputData:
+        coord = run_ctx.coordinator
+        fresh: list[dict[str, Any]] = []
+        if coord is not None and coord.has_unread_messages(run_ctx.agent_id):
+            fresh.extend(coord.drain_inbox(run_ctx.agent_id))
+        inbox = run_ctx.operator_inbox
+        if coord is None and inbox is not None and inbox.has_unread():
+            fresh.extend(inbox.drain())
+
+        buffered = run_ctx.extra.get("_active_cycle_messages")
+        if fresh:
+            if not isinstance(buffered, list):
+                buffered = []
+                run_ctx.extra["_active_cycle_messages"] = buffered
+            buffered.extend(fresh)
+
+        if not isinstance(buffered, list) or not buffered:
+            return call_data.model_data
+
+        lines = [
+            "",
+            "[LIVE OPERATOR / COORDINATION MESSAGES]",
+            "Account for these newly received messages immediately on your next step:",
+        ]
+        for msg in buffered:
+            sender_name = str(msg.get("sender_name") or msg.get("sender_id") or "Operator")
+            sender_role = str(msg.get("sender_role") or "OPERATOR")
+            lines.append(f"- [{sender_role}] {sender_name}: {msg.get('message', '')}")
+        base_inst = call_data.model_data.instructions or ""
+        updated_inst = f"{base_inst}\n" + "\n".join(lines) if base_inst else "\n".join(lines[1:])
+        return ModelInputData(
+            input=call_data.model_data.input,
+            instructions=updated_inst,
+        )
+
+    return _filter
+
+
 async def _run_with_transient_retries(
     *,
     agent: SandboxAgent[Any],
@@ -487,6 +535,7 @@ async def _run_with_transient_retries(
             model_provider=model_provider,
             model_settings=model_settings,
             tracing_disabled=True,
+            call_model_input_filter=_build_steering_input_filter(run_ctx),
             sandbox=(
                 SandboxRunConfig(session=sandbox_session) if sandbox_session is not None else None
             ),
@@ -547,6 +596,26 @@ def _closure_nudge_prompt(role: str) -> str:
     )
 
 
+def _next_single_agent_input(
+    run_ctx: AgentRunContext,
+    *,
+    closure_nudges: int,
+    require_finish_tool: bool,
+) -> tuple[str | None, int]:
+    inbox = run_ctx.operator_inbox
+    if inbox is not None and inbox.has_unread():
+        msgs = inbox.drain()
+        lines = ["[Operator Steering Update]"]
+        for msg in msgs:
+            sender = msg.get("sender_name", "Operator")
+            lines.append(f"- {sender}: {msg.get('message', '')}")
+        lines.append("Apply the operator instruction above and continue your work.")
+        return "\n".join(lines), closure_nudges
+    if require_finish_tool and closure_nudges < _MAX_CLOSURE_NUDGES:
+        return _closure_nudge_prompt(run_ctx.role), closure_nudges + 1
+    return None, closure_nudges
+
+
 async def _next_coordination_input(
     *,
     run_ctx: AgentRunContext,
@@ -556,9 +625,11 @@ async def _next_coordination_input(
 ) -> tuple[str | None, int]:
     """Resolve wakeup/inbox input or closure nudge; return ``(None, nudges)`` to stop."""
     if coord is None:
-        if require_finish_tool and closure_nudges < _MAX_CLOSURE_NUDGES:
-            return _closure_nudge_prompt(run_ctx.role), closure_nudges + 1
-        return None, closure_nudges
+        return _next_single_agent_input(
+            run_ctx,
+            closure_nudges=closure_nudges,
+            require_finish_tool=require_finish_tool,
+        )
 
     if coord.is_waiting(run_ctx.agent_id):
         _emit_event(run_ctx, "agent_lifecycle", {"status": "waiting"})
@@ -632,6 +703,7 @@ async def run_agent_loop(
 
     try:
         for _cycle in range(_MAX_RESUME_CYCLES):
+            run_ctx.extra.pop("_active_cycle_messages", None)
             ok, final_output, finish_ok, last_error = await _run_with_transient_retries(
                 agent=agent,
                 current_input=current_input,

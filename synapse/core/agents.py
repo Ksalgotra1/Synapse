@@ -266,6 +266,32 @@ class AgentCoordinator:
         with self._lock:
             return self._nodes.get(agent_id)
 
+    def resolve_agent_id(self, query: str) -> str | None:
+        """Resolve exact agent ID, or unambiguous prefix on ID or display name."""
+        cleaned = str(query or "").strip()
+        if not cleaned:
+            return None
+        with self._lock:
+            if cleaned in self._nodes:
+                return cleaned
+            lowered = cleaned.lower()
+            id_matches = [aid for aid in self._nodes if aid.lower() == lowered]
+            if len(id_matches) == 1:
+                return id_matches[0]
+            name_exact = [
+                aid for aid, node in self._nodes.items() if node.name.lower() == lowered
+            ]
+            if len(name_exact) == 1:
+                return name_exact[0]
+            prefix_matches = [
+                aid
+                for aid, node in self._nodes.items()
+                if aid.lower().startswith(lowered) or node.name.lower().startswith(lowered)
+            ]
+            if len(prefix_matches) == 1:
+                return prefix_matches[0]
+        return None
+
     def running_children(self, agent_id: str) -> list[str]:
         """Return IDs of non-terminal child agents descending from *agent_id*."""
         with self._lock:
@@ -543,6 +569,8 @@ class AgentCoordinator:
         message: str,
         message_type: str = "information",
         priority: str = "normal",
+        sender_name: str | None = None,
+        sender_role: str | None = None,
     ) -> dict[str, Any]:
         """Deliver a mailbox message to *target_agent_id* and wake it if waiting."""
         with self._lock:
@@ -550,11 +578,23 @@ class AgentCoordinator:
             if target is None:
                 raise KeyError(f"Unknown target agent {target_agent_id!r}.")
             sender = self._nodes.get(sender_id)
+            default_name = "Operator" if sender_id == "operator" else sender_id
+            default_role = "OPERATOR" if sender_id == "operator" else "BREACH"
+            resolved_name = (
+                sender_name
+                if sender_name is not None
+                else (sender.name if sender is not None else default_name)
+            )
+            resolved_role = (
+                sender_role
+                if sender_role is not None
+                else (sender.role if sender is not None else default_role)
+            )
             msg = InboxMessage(
                 message_id=f"msg-{uuid.uuid4().hex[:8]}",
                 sender_id=sender_id,
-                sender_name=sender.name if sender is not None else sender_id,
-                sender_role=sender.role if sender is not None else "BREACH",
+                sender_name=resolved_name,
+                sender_role=resolved_role,
                 target_id=target_agent_id,
                 message=message,
                 message_type=message_type,
@@ -563,11 +603,31 @@ class AgentCoordinator:
             self._inboxes.setdefault(target_agent_id, []).append(msg)
             was_waiting = target.status == "waiting"
             self._ensure_wake_event_locked(target_agent_id).set()
-            return {
-                "message_id": msg.message_id,
-                "delivered_to": target_agent_id,
-                "woke_recipient": was_waiting,
-            }
+            target_name = target.name
+            target_role = target.role
+
+        if resolved_role == "OPERATOR" and self.event_bus is not None:
+            self.event_bus.emit(
+                "operator_message",
+                agent_id=target_agent_id,
+                agent_name=target_name,
+                role=target_role,
+                data={
+                    "message_id": msg.message_id,
+                    "sender_id": sender_id,
+                    "sender_name": resolved_name,
+                    "sender_role": resolved_role,
+                    "message": message,
+                    "priority": priority,
+                    "mode": "mailbox",
+                    "woke_recipient": was_waiting,
+                },
+            )
+        return {
+            "message_id": msg.message_id,
+            "delivered_to": target_agent_id,
+            "woke_recipient": was_waiting,
+        }
 
     def has_unread_messages(self, agent_id: str) -> bool:
         """Return True if *agent_id* has unread mailbox messages."""
