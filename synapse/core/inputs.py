@@ -120,7 +120,7 @@ def make_model_settings(
 
     if effort != "none":
         reasoning_cfg = (
-            Reasoning(effort=effort, summary="auto")
+            Reasoning(effort=effort, summary=cfg.llm.reasoning_summary)
             if is_responses_api_model(target_model, cfg)
             else Reasoning(effort=effort)
         )

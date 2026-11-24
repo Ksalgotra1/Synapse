@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import TYPE_CHECKING, Any
 
@@ -20,10 +21,10 @@ from openai.types.responses import (
 from textual.widgets import Collapsible, DataTable, Input, Static, TabbedContent, Tree
 
 from synapse.cli.main import main as cli_main
-from synapse.cli.tui import LiveScanConfig, SynapseTUIApp
+from synapse.cli.tui import MAX_MOUNTED_BLOCKS, LiveScanConfig, SynapseTUIApp
 from synapse.cli.tui_banner import format_unified_diff, render_dot_matrix_wordmark
 from synapse.cli.tui_modals import FindingDetailModal, PRPublishModal
-from synapse.cli.tui_state import TUIStateStore, parse_slash_command
+from synapse.cli.tui_state import TUIStateStore, append_reasoning_delta, parse_slash_command
 from synapse.config.settings import Settings
 from synapse.report.writer import atomic_write_json
 from synapse.server.events import MissionEvent, MissionEventBus
@@ -529,3 +530,504 @@ def test_cli_tui_missing_run_and_serve_dispatch(tmp_path: Path, monkeypatch: Any
     assert served["host"] == "127.0.0.1"
     assert served["port"] == 9123
     assert served["api_key"] == "abc"
+
+
+def test_tui_state_store_assistant_delta_coalescing_and_pty_formatting() -> None:
+    store = TUIStateStore(run_id="run-delta-coalesce")
+    for idx, chunk in enumerate(("Plan ", "step 1"), start=1):
+        emitted = store.ingest_event(
+            MissionEvent(
+                id=idx,
+                timestamp=f"t{idx}",
+                run_id="run-delta-coalesce",
+                type="reasoning_delta",
+                agent_id="core-root",
+                agent_name="SYNAPSE Core",
+                role="CORE",
+                data={"delta": chunk},
+            )
+        )
+        assert emitted == []
+
+    tokens = ("Check ", "the ", "repo ", "scope ", "and ", "map ", "all ", "auth ", "routes", ".")
+    for offset, tok in enumerate(tokens, start=10):
+        emitted = store.ingest_event(
+            MissionEvent(
+                id=offset,
+                timestamp=f"t{offset}",
+                run_id="run-delta-coalesce",
+                type="assistant_delta",
+                agent_id="core-root",
+                agent_name="SYNAPSE Core",
+                role="CORE",
+                data={"delta": tok},
+            )
+        )
+        if offset == 10:
+            assert len(emitted) == 1
+            assert emitted[0].kind == "thinking"
+            assert emitted[0].body == "Plan step 1"
+        else:
+            assert emitted == []
+
+    final_cards = store.ingest_event(
+        MissionEvent(
+            id=30,
+            timestamp="t30",
+            run_id="run-delta-coalesce",
+            type="assistant_message",
+            agent_id="core-root",
+            agent_name="SYNAPSE Core",
+            role="CORE",
+            data={"content": "".join(tokens)},
+        )
+    )
+    assert len(final_cards) == 1
+    assert final_cards[0].kind == "assistant"
+    assert [e.kind for e in store.trace_entries] == ["thinking", "assistant"]
+
+    # assistant_delta followed directly by tool_call flushes 1 coalesced assistant card.
+    for offset, tok in enumerate(("Calling ", "exec ", "now"), start=40):
+        assert (
+            store.ingest_event(
+                MissionEvent(
+                    id=offset,
+                    timestamp=f"t{offset}",
+                    run_id="run-delta-coalesce",
+                    type="assistant_delta",
+                    agent_id="b1",
+                    agent_name="BREACH-1",
+                    role="BREACH",
+                    data={"delta": tok},
+                )
+            )
+            == []
+        )
+    poll_cards = store.ingest_event(
+        MissionEvent(
+            id=50,
+            timestamp="t50",
+            run_id="run-delta-coalesce",
+            type="tool_call",
+            agent_id="b1",
+            agent_name="BREACH-1",
+            role="BREACH",
+            data={
+                "tool_name": "write_stdin",
+                "arguments": {"session_id": 78434, "chars": ""},
+            },
+        )
+    )
+    assert [c.kind for c in poll_cards] == ["assistant", "tool_call"]
+    assert poll_cards[0].body == "Calling exec now"
+    assert poll_cards[1].title == "poll PTY #78434"
+
+    # Subsequent assistant_message matching already-flushed delta is deduplicated.
+    dup_cards = store.ingest_event(
+        MissionEvent(
+            id=50_000,
+            timestamp="t50b",
+            run_id="run-delta-coalesce",
+            type="assistant_message",
+            agent_id="b1",
+            agent_name="BREACH-1",
+            role="BREACH",
+            data={"content": "Calling exec now"},
+        )
+    )
+    assert dup_cards == []
+
+    ctrl_cards = store.ingest_event(
+        MissionEvent(
+            id=51,
+            timestamp="t51",
+            run_id="run-delta-coalesce",
+            type="tool_call",
+            agent_id="b1",
+            agent_name="BREACH-1",
+            role="BREACH",
+            data={
+                "tool_name": "write_stdin",
+                "arguments": {"session_id": 78434, "chars": "\x03"},
+            },
+        )
+    )
+    assert ctrl_cards[0].title == "$ stdin #78434: ^C"
+
+    res_cards = store.ingest_event(
+        MissionEvent(
+            id=52,
+            timestamp="t52",
+            run_id="run-delta-coalesce",
+            type="tool_result",
+            agent_id="b1",
+            agent_name="BREACH-1",
+            role="BREACH",
+            data={
+                "tool_name": "exec_command",
+                "output": (
+                    "Chunk ID: ff8485\nWall time: 1.6s\nProcess exited with code 1\n"
+                    "Output:\nTraceback (most recent call last):"
+                ),
+            },
+        )
+    )
+    assert "(exit 1)" in res_cards[0].title
+    assert "Traceback" in res_cards[0].title
+
+
+async def test_tui_pilot_eviction_over_max_mounted_blocks_stays_responsive() -> None:
+    app = SynapseTUIApp(animate_banner=False)
+    async with app.run_test(size=(140, 42)) as pilot:
+        await pilot.pause(0.05)
+        for idx in range(1, MAX_MOUNTED_BLOCKS + 36):
+            app._ingest_and_mount(
+                MissionEvent(
+                    id=idx,
+                    timestamp=f"t{idx}",
+                    run_id="welcome",
+                    type="assistant_message",
+                    agent_id="b1",
+                    agent_name="BREACH-1",
+                    role="BREACH",
+                    data={"content": f"Verified step {idx} cleanly."},
+                )
+            )
+        await pilot.pause(0.1)
+        assert len(app._mounted_trace_widgets) == MAX_MOUNTED_BLOCKS
+        assert len(app.query_one("#trace-items").children) <= MAX_MOUNTED_BLOCKS
+
+        # Ensure UI remains fully interactive after crossing MAX_MOUNTED_BLOCKS.
+        await pilot.press("2")
+        assert app.query_one("#drawer-tabs", TabbedContent).active == "tab-threat"
+        await pilot.press("b")
+        assert app.query_one("#sidebar").has_class("hidden")
+        await pilot.press("b")
+        assert not app.query_one("#sidebar").has_class("hidden")
+        await pilot.press("ctrl+t")
+        assert app.theme == "tokyo-night"
+
+
+async def test_tui_continuous_core_chat_work_groups_skills_and_egress_alerts(
+    tmp_path: Path,
+) -> None:
+    run_dir = tmp_path / "run-continuous-chat"
+    _seed_rich_run_dir(run_dir)
+    atomic_write_json(
+        run_dir / "state" / "agents.json",
+        {
+            "run_id": run_dir.name,
+            "agents": [
+                {
+                    "agent_id": "core-root",
+                    "name": "SYNAPSE Core",
+                    "role": "CORE",
+                    "parent_id": None,
+                    "depth": 0,
+                    "skills": ["analysis/counterevidence", "analysis/severity_calibration"],
+                    "status": "running",
+                },
+                {
+                    "agent_id": "breach-01",
+                    "name": "input-runtime",
+                    "role": "BREACH",
+                    "parent_id": "core-root",
+                    "depth": 1,
+                    "skills": ["analysis/zero_day_hunting"],
+                    "status": "running",
+                },
+            ],
+        },
+    )
+    bus = MissionEventBus(run_dir, run_id=run_dir.name)
+    bus.emit(
+        "reasoning_delta",
+        agent_id="core-root",
+        agent_name="SYNAPSE Core",
+        role="CORE",
+        data={"delta": "Mapping target attack surface"},
+    )
+    bus.emit(
+        "assistant_message",
+        agent_id="core-root",
+        agent_name="SYNAPSE Core",
+        role="CORE",
+        data={"content": "Threat model built; delegated input-runtime."},
+    )
+    for idx in range(1, 5):
+        bus.emit(
+            "tool_call",
+            agent_id="breach-01",
+            agent_name="input-runtime",
+            role="BREACH",
+            data={"tool_name": "exec_command", "arguments": {"cmd": f"echo step {idx}"}},
+        )
+        bus.emit(
+            "tool_result",
+            agent_id="breach-01",
+            agent_name="input-runtime",
+            role="BREACH",
+            data={
+                "tool_name": "exec_command",
+                "output": f"Process exited with code 0\nOutput:\nok {idx}",
+            },
+        )
+    bus.emit(
+        "tool_call",
+        agent_id="breach-01",
+        agent_name="input-runtime",
+        role="BREACH",
+        data={
+            "tool_name": "load_skill",
+            "arguments": {"skills": ["vulnerabilities/sql_injection"]},
+        },
+    )
+    bus.emit(
+        "tool_result",
+        agent_id="breach-01",
+        agent_name="input-runtime",
+        role="BREACH",
+        data={
+            "tool_name": "load_skill",
+            "output": json.dumps(
+                {
+                    "success": True,
+                    "role": "BREACH",
+                    "results": [
+                        {
+                            "skill": "vulnerabilities/sql_injection",
+                            "status": "loaded",
+                            "content": "# SQLi\n" + ("x" * 1800),
+                        }
+                    ],
+                }
+            ),
+        },
+    )
+    bus.emit(
+        "agent_lifecycle",
+        agent_id="breach-01",
+        agent_name="input-runtime",
+        role="BREACH",
+        data={
+            "status": "running",
+            "skills": ["analysis/zero_day_hunting", "vulnerabilities/sql_injection"],
+            "skills_updated": True,
+        },
+    )
+    bus.emit(
+        "egress_blocked",
+        agent_id="egress-gateway",
+        agent_name="Egress Gateway",
+        role="CORE",
+        data={"host": "releases.astral.sh", "port": 443, "reason": "domain_not_allowlisted"},
+    )
+    bus.close()
+
+    app = SynapseTUIApp(run_dir=run_dir, animate_banner=False)
+    async with app.run_test(size=(140, 42)) as pilot:
+        await pilot.pause(0.1)
+        assert app._selected_agent_id == "core-root"
+        skills_text = app.query_one("#skills-strip", Static).render().plain
+        assert "analysis/counterevidence" in skills_text
+        assert app.state_store.egress_blocked_count == 1
+        trace_widgets = app.query_one("#trace-items").children
+        assert any(
+            "Egress Blocked" in w.render().plain
+            for w in trace_widgets
+            if isinstance(w, Static)
+        )
+        assert any(
+            "vuln-0001" in w.render().plain
+            for w in trace_widgets
+            if isinstance(w, Static)
+        )
+
+        # Switch to BREACH specialist -> consecutive tool/skill steps collapse into Worked groups.
+        tree = app.query_one("#agent-tree", Tree)
+        breach_node = tree.root.children[0].children[0]
+        tree.select_node(breach_node)
+        await pilot.pause(0.1)
+        breach_skills = app.query_one("#skills-strip", Static).render().plain
+        assert "vulnerabilities/sql_injection" in breach_skills
+        work_groups = list(app.query(Collapsible))
+        assert len(work_groups) >= 1
+        assert all("Worked" in str(col.title) for col in work_groups)
+        await pilot.press("v")
+        assert all(not col.collapsed for col in app.query(Collapsible))
+
+
+def test_reasoning_delta_spacing_egress_exclusion_and_clean_finding_updates() -> None:
+    joined = append_reasoning_delta("**Preparing runtime check**", "**Considering follow-up**")
+    assert joined == "**Preparing runtime check**\n\n**Considering follow-up**"
+    mid_bold = append_reasoning_delta("**Checking", " auth**")
+    assert mid_bold == "**Checking auth**"
+    inline_bold = append_reasoning_delta("Inspecting ", "**app.py**")
+    assert inline_bold == "Inspecting **app.py**"
+
+    store = TUIStateStore(run_id="tui-polish")
+    store.ingest_event(
+        MissionEvent(
+            id=1,
+            timestamp="2026-01-01T00:00:01Z",
+            run_id="tui-polish",
+            type="agent_lifecycle",
+            agent_id="core-root",
+            agent_name="SYNAPSE Core",
+            role="CORE",
+            data={"status": "running"},
+        )
+    )
+    store.ingest_event(
+        MissionEvent(
+            id=2,
+            timestamp="2026-01-01T00:00:02Z",
+            run_id="tui-polish",
+            type="agent_lifecycle",
+            agent_id="b-retry",
+            agent_name="Exposure controls retry",
+            role="BREACH",
+            data={"status": "stopped", "parent_id": "core-root", "depth": 1},
+        )
+    )
+    store.ingest_event(
+        MissionEvent(
+            id=3,
+            timestamp="2026-01-01T00:00:03Z",
+            run_id="tui-polish",
+            type="egress_blocked",
+            agent_id="egress-gateway",
+            agent_name="Egress Gateway",
+            role="CORE",
+            data={"host": "api.caido.io", "port": 443, "reason": "domain_not_in_allowlist"},
+        )
+    )
+    store.ingest_event(
+        MissionEvent(
+            id=4,
+            timestamp="2026-01-01T00:00:04Z",
+            run_id="tui-polish",
+            type="finding_reported",
+            agent_id="b-retry",
+            agent_name="Exposure controls retry",
+            role="BREACH",
+            data={"report_id": "vuln-0007", "title": "Email ReDoS", "severity": "medium"},
+        )
+    )
+    minor_entries = store.ingest_event(
+        MissionEvent(
+            id=5,
+            timestamp="2026-01-01T00:00:05Z",
+            run_id="tui-polish",
+            type="finding_updated",
+            agent_id="b-retry",
+            agent_name="Exposure controls retry",
+            role="BREACH",
+            data={
+                "report_id": "vuln-0007",
+                "title": "Email ReDoS",
+                "previous_severity": "medium",
+                "severity": "medium",
+                "cvss_score": 4.3,
+                "gate_approved": False,
+            },
+        )
+    )
+    material_entries = store.ingest_event(
+        MissionEvent(
+            id=6,
+            timestamp="2026-01-01T00:00:06Z",
+            run_id="tui-polish",
+            type="finding_updated",
+            agent_id="b-retry",
+            agent_name="Exposure controls retry",
+            role="BREACH",
+            data={
+                "report_id": "vuln-0007",
+                "title": "Email ReDoS",
+                "previous_severity": "medium",
+                "severity": "high",
+                "gate_approved": True,
+            },
+        )
+    )
+
+    assert "egress-gateway" not in store.agents
+    egress_entry = next(e for e in store.trace_entries if e.kind == "egress_blocked")
+    assert egress_entry.role == "EGRESS"
+
+    assert len(minor_entries) == 1
+    assert minor_entries[0].kind == "finding_update"
+    assert "{'report_id'" not in minor_entries[0].body
+    assert "report details refined" in minor_entries[0].body
+    assert minor_entries[0] not in store.entries_for_filter("core-root")
+
+    assert len(material_entries) == 1
+    assert material_entries[0].kind == "finding"
+    assert "Severity: MEDIUM -> HIGH" in material_entries[0].body
+    assert "GATE approved" in material_entries[0].body
+    assert material_entries[0] in store.entries_for_filter("core-root")
+
+    stopped_label = SynapseTUIApp._format_agent_label(store.agents["b-retry"]).plain
+    assert "■ stopped" in stopped_label
+
+
+async def test_tui_remediate_queues_multiple_presses_without_cancelling(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    import synapse.cli.tui as tui_mod
+
+    run_dir = tmp_path / "run-queue-rem"
+    _seed_rich_run_dir(run_dir)
+
+    started_1 = asyncio.Event()
+    release_1 = asyncio.Event()
+    done_2 = asyncio.Event()
+    order: list[str] = []
+    cancelled_first = False
+
+    async def _fake_remediate_findings(report_ids: list[str], **_kwargs: Any) -> list[Any]:
+        nonlocal cancelled_first
+        rid = report_ids[0]
+        if rid == "vuln-0001":
+            started_1.set()
+            try:
+                await release_1.wait()
+            except asyncio.CancelledError:
+                cancelled_first = True
+                raise
+        order.append(rid)
+        if rid == "vuln-0002":
+            done_2.set()
+        return [
+            type(
+                "_Res",
+                (),
+                {"report_id": rid, "approved": False, "decision": "withhold"},
+            )()
+        ]
+
+    monkeypatch.setattr(tui_mod, "remediate_findings", _fake_remediate_findings)
+    app = SynapseTUIApp(run_dir=run_dir, animate_banner=False)
+    async with app.run_test(size=(140, 42)) as pilot:
+        app._warm_session_bundle = {"session": object()}
+        tbl = app.query_one("#findings-table", DataTable)
+        tbl.move_cursor(row=0)
+        app._selected_report_id = "vuln-0001"
+        await pilot.press("r")
+        await asyncio.wait_for(started_1.wait(), timeout=2.0)
+
+        # Pressing 'r' again for vuln-0002 queues cleanly instead of cancelling vuln-0001.
+        app._selected_report_id = "vuln-0002"
+        tbl.move_cursor(row=1)
+        await pilot.press("r")
+        await pilot.press("r")
+        assert len(app._remediation_queue) == 1
+
+        release_1.set()
+        await asyncio.wait_for(done_2.wait(), timeout=2.0)
+        await pilot.pause(0.05)
+
+    assert cancelled_first is False
+    assert order == ["vuln-0001", "vuln-0002"]

@@ -20,7 +20,8 @@ if [ -n "${SYNAPSE_CAIDO_ALLOWED_DOMAINS:-}" ]; then
   done
 fi
 
-caido-cli --listen 0.0.0.0:${CAIDO_PORT} \
+env -u HTTP_PROXY -u HTTPS_PROXY -u http_proxy -u https_proxy -u ALL_PROXY -u all_proxy \
+          caido-cli --listen 0.0.0.0:${CAIDO_PORT} \
           --data-path "$CAIDO_DATA" \
           --allow-guests \
           --no-logging \
@@ -42,7 +43,7 @@ for i in {1..30}; do
     exit 1
   fi
 
-  if curl -s -o /dev/null -w "%{http_code}" http://localhost:${CAIDO_PORT}/graphql/ | grep -qE "^(200|400)$"; then
+  if curl --noproxy '*' -s -o /dev/null -w "%{http_code}" http://localhost:${CAIDO_PORT}/graphql/ | grep -qE "^(200|400)$"; then
     echo "Caido API is ready (attempt $i)."
     CAIDO_READY=true
     break

@@ -260,6 +260,14 @@ RUN set -eux; \
     rm -f /tmp/trivy /tmp/trivy.tgz; \
     trivy --version
 
+ENV TRIVY_CACHE_DIR=/home/pentester/.cache/trivy
+RUN set -eux; \
+    mkdir -p /home/pentester/.cache/trivy; \
+    trivy image --download-db-only --cache-dir /home/pentester/.cache/trivy; \
+    trivy version --cache-dir /home/pentester/.cache/trivy --format json \
+        | jq -e '.VulnerabilityDB.UpdatedAt != null'; \
+    chown -R pentester:pentester /home/pentester/.cache
+
 RUN apt-get install -y wapiti
 
 ARG BROTLI_DEB_VERSION=1.2.0-4.1
@@ -302,7 +310,8 @@ RUN set -eux; \
     chmod -R a+rX /opt/opengrep-rules
 
 COPY containers/opengrep-rules/ /opt/opengrep-rules/synapse/
-RUN chmod -R a+rX /opt/opengrep-rules/synapse
+RUN chmod -R a+rX /opt/opengrep-rules/synapse && \
+    opengrep scan --validate --config /opt/opengrep-rules/synapse
 
 USER pentester
 
@@ -422,6 +431,19 @@ RUN set -eux; \
     test -s /home/pentester/tools/wordlists/dirb/common.txt; \
     /app/.venv/bin/python -c "import caido_api, egress_policy, egress_gateway, hypothesis, flask_unsign, websockets, aiohttp"
 RUN rm -f /usr/local/bin/curl
+ENV UV_PYTHON_INSTALL_DIR=/opt/uv-python
+ENV TRIVY_SKIP_VERSION_CHECK=true
+ENV TRIVY_DISABLE_TELEMETRY=true
+RUN set -eux; \
+    mkdir -p /opt/uv-python; \
+    uv python install 3.11 3.12; \
+    chmod -R a+rX /opt/uv-python; \
+    uv python list --only-installed
+RUN printf '%s\n' \
+        '#!/bin/sh' \
+        'exec /usr/bin/curl --proxy http://127.0.0.1:48080 --noproxy "" "$@"' \
+        > /usr/local/bin/caido-curl && \
+    chmod 0755 /usr/local/bin/caido-curl
 ENV NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt
 
 # Bake proxy environment, Chromium NSS Root CA trust, remove NOPASSWD sudo, and grant
@@ -437,6 +459,10 @@ RUN set -eux; \
         'export REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt' \
         'export SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt' \
         'export NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt' \
+        'export TRIVY_CACHE_DIR=/home/pentester/.cache/trivy' \
+        'export TRIVY_SKIP_VERSION_CHECK=true' \
+        'export TRIVY_DISABLE_TELEMETRY=true' \
+        'export UV_PYTHON_INSTALL_DIR=/opt/uv-python' \
         > /etc/profile.d/proxy.sh; \
     printf '%s\n' \
         'http_proxy=http://127.0.0.1:48080' \
@@ -448,6 +474,10 @@ RUN set -eux; \
         'REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt' \
         'SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt' \
         'NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt' \
+        'TRIVY_CACHE_DIR=/home/pentester/.cache/trivy' \
+        'TRIVY_SKIP_VERSION_CHECK=true' \
+        'TRIVY_DISABLE_TELEMETRY=true' \
+        'UV_PYTHON_INSTALL_DIR=/opt/uv-python' \
         > /etc/environment; \
     printf '%s\n' \
         'use_proxy=yes' \

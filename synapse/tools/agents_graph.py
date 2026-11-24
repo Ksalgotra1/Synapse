@@ -97,8 +97,13 @@ async def create_agent(
     inherit_context: bool = False,
     report_id: str | None = None,
 ) -> str:
-    """Spawn a specialized child agent (``BREACH``, ``MEND``, or ``GATE``) in the coordinator."""
-    inner, caller_id, _, _ = _actor_meta(ctx)
+    """Spawn a specialized child agent (``BREACH``, ``MEND``, or ``GATE``) cleanly.
+
+    Cross-role spawns (``CORE`` -> ``BREACH``) and remediation roles (``MEND`` / ``GATE``)
+    always run with isolated history (``inherit_context=False``); pass context via the
+    Threat Model, shared Notes, and a self-contained ``task`` brief.
+    """
+    inner, caller_id, _, caller_role = _actor_meta(ctx)
     coordinator = inner.get("coordinator")
     if coordinator is None:
         return _no_coordinator()
@@ -129,8 +134,10 @@ async def create_agent(
             ensure_ascii=False,
         )
 
-    forced_isolated = norm_role in ("MEND", "GATE") and bool(inherit_context)
-    effective_inherit = False if norm_role in ("MEND", "GATE") else bool(inherit_context)
+    cross_role = caller_role.strip().upper() != norm_role
+    force_isolate = norm_role in ("MEND", "GATE") or cross_role
+    forced_isolated = force_isolate and bool(inherit_context)
+    effective_inherit = False if force_isolate else bool(inherit_context)
 
     try:
         node = await coordinator.spawn_child(
@@ -234,6 +241,28 @@ def wait_for_agents(
     return json.dumps({"success": True, **outcome}, ensure_ascii=False)
 
 
+def _ledger_snapshot_meta(inner: dict[str, Any]) -> dict[str, Any]:
+    report_state = inner.get("report_state")
+    coverage_store = inner.get("coverage_store")
+    findings = report_state.list_findings() if report_state is not None else []
+    report_ids = [str(f.get("report_id") or "") for f in findings]
+    meta: dict[str, Any] = {
+        "findings_count": len(report_ids),
+        "report_ids": report_ids,
+        "findings": [
+            {
+                "report_id": f.get("report_id"),
+                "severity": f.get("severity"),
+                "title": f.get("title"),
+            }
+            for f in findings
+        ],
+    }
+    if coverage_store is not None:
+        meta["coverage_count"] = len(coverage_store.list_entries())
+    return meta
+
+
 @function_tool
 async def stop_agent(
     ctx: RunContextWrapper[Any],
@@ -259,8 +288,15 @@ async def stop_agent(
     except (KeyError, ValueError) as exc:
         return json.dumps({"success": False, "error": str(exc)}, ensure_ascii=False)
 
+    inner = ctx.context if isinstance(ctx.context, dict) else {}
+    snapshot_meta = _ledger_snapshot_meta(inner)
     return json.dumps(
-        {"success": True, "stopped_agent_ids": stopped_ids, "count": len(stopped_ids)},
+        {
+            "success": True,
+            "stopped_agent_ids": stopped_ids,
+            "count": len(stopped_ids),
+            **snapshot_meta,
+        },
         ensure_ascii=False,
     )
 
@@ -490,6 +526,31 @@ def finish_scan(ctx: RunContextWrapper[Any], executive_summary: str) -> str:
                 ensure_ascii=False,
             )
 
+    snapshot_meta = _ledger_snapshot_meta(inner)
+    report_ids: list[str] = snapshot_meta["report_ids"]
+    seen_ids = inner.get("_last_reports_seen_ids")
+    if (
+        report_ids
+        and seen_ids is not None
+        and seen_ids != report_ids
+        and not inner.get("_finish_stale_rejected_once")
+    ):
+        if isinstance(ctx.context, dict):
+            ctx.context["_finish_stale_rejected_once"] = True
+        return json.dumps(
+            {
+                "success": False,
+                "error": (
+                    f"New findings were filed since your last list_reports() call "
+                    f"({len(report_ids)} total: {report_ids}). Call list_reports() and "
+                    "unfiltered list_coverage() to reconcile before calling finish_scan."
+                ),
+                "findings_count": len(report_ids),
+                "report_ids": report_ids,
+            },
+            ensure_ascii=False,
+        )
+
     if isinstance(ctx.context, dict):
         ctx.context["_executive_summary"] = clean_summary
 
@@ -498,6 +559,8 @@ def finish_scan(ctx: RunContextWrapper[Any], executive_summary: str) -> str:
             "status": "scan_finished",
             "success": True,
             "executive_summary": clean_summary,
+            "findings_count": len(report_ids),
+            "report_ids": report_ids,
         },
         ensure_ascii=False,
     )

@@ -23,8 +23,11 @@ from openai.types.responses import (
 
 from synapse.config.settings import Settings
 from synapse.core.agents import AgentCoordinator
+from synapse.core.mission_handle import LiveMissionHandle
 from synapse.core.runner import run_synapse_scan
 from synapse.core.sessions import clone_session_history, create_agent_session
+from synapse.llm.request_log import TokenCostLedger
+from synapse.server.events import MissionEventBus
 from synapse.tools.blackboard import CoverageStore, NotesStore, TodosStore
 from synapse.tools.threat_model import ThreatModelStore
 from tests.test_event_bus_and_cli import _InMemorySandboxSession
@@ -134,8 +137,11 @@ class _ScriptedRouterModel(Model):
     def __init__(
         self,
         handler: Callable[[str, int, Any], AsyncIterator[Any] | list[Any]],
+        *,
+        on_request: Callable[[str, int, str | None, Any], None] | None = None,
     ) -> None:
         self._handler = handler
+        self._on_request = on_request
         self._turns: dict[str, int] = {}
 
     async def get_response(self, *args: Any, **kwargs: Any) -> ModelResponse:  # type: ignore[override]
@@ -158,6 +164,8 @@ class _ScriptedRouterModel(Model):
         agent_name = _extract_agent_name(system_instructions)
         turn = self._turns.get(agent_name, 0) + 1
         self._turns[agent_name] = turn
+        if self._on_request is not None:
+            self._on_request(agent_name, turn, system_instructions, input)
         result = self._handler(agent_name, turn, input)
         if isinstance(result, list):
             for ev in result:
@@ -468,7 +476,7 @@ async def test_child_crash_and_max_turns_prevent_parent_wait_deadlock(tmp_path: 
 
 @pytest.mark.asyncio
 async def test_mend_gate_force_isolation_and_clone_strips_unmatched_calls(tmp_path: Path) -> None:
-    # 1) Direct clone_session_history test: unmatched call + trailing reasoning dropped cleanly.
+    # 1) Direct clone_session_history test: drop unmatched/orchestration calls + tail reasoning.
     parent_s = create_agent_session(tmp_path, "parent")
     child_s = create_agent_session(tmp_path, "child")
     await parent_s.add_items(
@@ -476,11 +484,18 @@ async def test_mend_gate_force_isolation_and_clone_strips_unmatched_calls(tmp_pa
             {"role": "user", "content": "Investigate"},
             {"type": "function_call", "call_id": "call_done", "name": "think", "arguments": "{}"},
             {"type": "function_call_output", "call_id": "call_done", "output": "ok"},
+            {
+                "type": "function_call",
+                "call_id": "call_orch",
+                "name": "create_agent",
+                "arguments": '{"name":"helper"}',
+            },
+            {"type": "function_call_output", "call_id": "call_orch", "output": '{"success":true}'},
             {"type": "reasoning", "id": "rs_orphan", "summary": []},
             {
                 "type": "function_call",
                 "call_id": "call_spawn_inflight",
-                "name": "create_agent",
+                "name": "exec_command",
                 "arguments": "{}",
             },
         ]  # type: ignore[arg-type]
@@ -490,11 +505,13 @@ async def test_mend_gate_force_isolation_and_clone_strips_unmatched_calls(tmp_pa
     cloned_items = await child_s.get_items()
     assert len(cloned_items) == 3
     assert all(it.get("call_id") != "call_spawn_inflight" for it in cloned_items)
+    assert all(it.get("call_id") != "call_orch" for it in cloned_items)
     assert all(it.get("id") != "rs_orphan" for it in cloned_items)
     parent_s.close()
     child_s.close()
 
-    # 2) Live coordinator forcing MEND & GATE inherit_context=False while cloning BREACH.
+    # 2) Live coordinator enforcing cross-role (CORE -> BREACH) & MEND/GATE inherit_context=False
+    # while allowing same-role BREACH -> BREACH inheritance (with orchestration calls stripped).
     run_dir = tmp_path / "run-isolation"
     coord = AgentCoordinator(
         run_id="iso",
@@ -517,8 +534,27 @@ async def test_mend_gate_force_isolation_and_clone_strips_unmatched_calls(tmp_pa
     try:
         breach_node = await coord.spawn_child(
             parent_id="core-root",
-            name="BREACH Inherited",
+            name="BREACH CrossRole",
             task="Follow up",
+            role="BREACH",
+            inherit_context=True,
+        )
+        await coord._sessions[breach_node.agent_id].add_items(
+            [
+                {"role": "user", "content": "BREACH finding detail"},
+                {
+                    "type": "function_call",
+                    "call_id": "b_orch",
+                    "name": "wait_for_agents",
+                    "arguments": '{"reason":"wait"}',
+                },
+                {"type": "function_call_output", "call_id": "b_orch", "output": "{}"},
+            ]  # type: ignore[arg-type]
+        )
+        peer_breach = await coord.spawn_child(
+            parent_id=breach_node.agent_id,
+            name="BREACH SameRole",
+            task="Deep dive",
             role="BREACH",
             inherit_context=True,
         )
@@ -538,12 +574,16 @@ async def test_mend_gate_force_isolation_and_clone_strips_unmatched_calls(tmp_pa
             inherit_context=True,
             report_id="vuln-0001",
         )
-        assert breach_node.inherit_context is True
+        assert breach_node.inherit_context is False
+        assert peer_breach.inherit_context is True
         assert mend_node.inherit_context is False
         assert gate_node.inherit_context is False
 
         breach_items = await coord._sessions[breach_node.agent_id].get_items()
-        assert any("Root history message" in str(it) for it in breach_items)
+        assert not any("Root history message" in str(it) for it in breach_items)
+        peer_items = await coord._sessions[peer_breach.agent_id].get_items()
+        assert any("BREACH finding detail" in str(it) for it in peer_items)
+        assert not any("b_orch" in str(it) for it in peer_items)
         mend_items = await coord._sessions[mend_node.agent_id].get_items()
         assert not any("Root history message" in str(it) for it in mend_items)
         gate_items = await coord._sessions[gate_node.agent_id].get_items()
@@ -627,3 +667,201 @@ async def test_recursive_stop_agent_cancels_parent_and_descendant(tmp_path: Path
     assert CoverageStore(run_dir).path.name == "coverage.json"
     assert NotesStore(run_dir).path.name == "notes.json"
     assert TodosStore(run_dir).path.name == "todos.json"
+
+
+@pytest.mark.asyncio
+async def test_wait_for_agents_releases_semaphore_preventing_deadlock(tmp_path: Path) -> None:
+    run_dir = tmp_path / "run-wait-release"
+    ws_dir = tmp_path / "ws"
+    ws_dir.mkdir()
+
+    def _script(agent_name: str, turn: int, _inp: Any) -> list[Any]:
+        script_map: dict[tuple[str, int], tuple[str, list[tuple[str, dict[str, Any]]]]] = {
+            ("SYNAPSE Core", 1): (
+                "c1",
+                [("create_agent", {"name": "BREACH Leader", "role": "BREACH", "task": "Lead"})],
+            ),
+            ("SYNAPSE Core", 2): ("c2", [("wait_for_agents", {"reason": "Await tree"})]),
+            ("BREACH Leader", 1): (
+                "l1",
+                [
+                    (
+                        "create_agent",
+                        {"name": "BREACH Leaf", "role": "BREACH", "task": "Run check"},
+                    )
+                ],
+            ),
+            ("BREACH Leader", 2): ("l2", [("wait_for_agents", {"reason": "Await leaf"})]),
+        }
+        if (agent_name, turn) in script_map:
+            tid, calls = script_map[(agent_name, turn)]
+            return _tool_response_events(tid, calls)
+        if agent_name == "SYNAPSE Core":
+            return _tool_response_events(
+                f"c{turn}",
+                [("finish_scan", {"executive_summary": "Completed without semaphore deadlock."})],
+            )
+        summary = "Leader done after leaf." if agent_name == "BREACH Leader" else "Leaf done."
+        tag = "l" if agent_name == "BREACH Leader" else "leaf"
+        return _tool_response_events(f"{tag}{turn}", [("agent_finish", {"summary": summary})])
+
+    # max_concurrency=1 would deadlock forever unless wait_for_agents releases the parent's slot.
+    res = await asyncio.wait_for(
+        run_synapse_scan(
+            targets=[{"type": "local_code", "original": str(ws_dir), "workspace_subdir": "ws"}],
+            run_dir=run_dir,
+            run_id="wait-slot-release",
+            max_concurrency=1,
+            disable_dedupe=True,
+            settings=Settings(),
+            session_bundle={"session": _InMemorySandboxSession(ws_dir)},
+            provider=_FakeProvider(_ScriptedRouterModel(_script)),
+            run_as=None,
+        ),
+        timeout=5.0,
+    )
+    assert res.status == "completed"
+    assert res.agents_count == 3
+
+
+@pytest.mark.asyncio
+async def test_operator_steer_preempts_hung_llm_stream_immediately(tmp_path: Path) -> None:
+    run_dir = tmp_path / "run-hung-steer"
+    ws_dir = tmp_path / "ws"
+    ws_dir.mkdir()
+    hung_started = asyncio.Event()
+    seen_steered: list[str] = []
+
+    def _script(agent_name: str, turn: int, user_input: Any) -> AsyncIterator[Any] | list[Any]:
+        if agent_name == "SYNAPSE Core" and turn == 1:
+
+            async def _hung_stream() -> AsyncIterator[Any]:
+                hung_started.set()
+                await asyncio.sleep(30.0)
+                for ev in _text_response_events("late", "Should not reach"):
+                    yield ev
+
+            return _hung_stream()
+
+        seen_steered.append(str(user_input))
+        return _tool_response_events(
+            f"steer_{turn}",
+            [("finish_scan", {"executive_summary": "Aborted hung stream and finished cleanly."})],
+        )
+
+    bus = MissionEventBus(run_dir, run_id="hung-steer")
+    handle = LiveMissionHandle(
+        run_id="hung-steer",
+        run_dir=run_dir,
+        event_bus=bus,
+        ledger=TokenCostLedger(),
+    )
+
+    async def _send_steer() -> None:
+        await hung_started.wait()
+        await asyncio.sleep(0.05)
+        handle.steer("core-root", "Stop waiting on hung model and wrap up.")
+
+    steer_task = asyncio.create_task(_send_steer())
+    try:
+        res = await asyncio.wait_for(
+            run_synapse_scan(
+                targets=[{"type": "local_code", "original": str(ws_dir), "workspace_subdir": "ws"}],
+                run_dir=run_dir,
+                run_id="hung-steer",
+                disable_dedupe=True,
+                settings=Settings(),
+                event_bus=bus,
+                session_bundle={"session": _InMemorySandboxSession(ws_dir)},
+                provider=_FakeProvider(_ScriptedRouterModel(_script)),
+                run_as=None,
+                mission_handle=handle,
+            ),
+            timeout=4.0,
+        )
+    finally:
+        await steer_task
+        bus.close()
+
+    assert res.status == "completed"
+    assert seen_steered and "Stop waiting on hung model" in seen_steered[0]
+
+
+@pytest.mark.asyncio
+async def test_operator_steer_defers_during_active_tool_call(tmp_path: Path) -> None:
+    run_dir = tmp_path / "run-active-tool-steer"
+    ws_dir = tmp_path / "ws"
+    ws_dir.mkdir()
+    tool_started = asyncio.Event()
+    allow_tool_finish = asyncio.Event()
+    tool_completed = False
+    seen_turn2: list[tuple[str, str]] = []
+
+    class _BlockingToolSandbox(_InMemorySandboxSession):
+        async def _exec_internal(self, *command: str | Path, timeout: float | None = None) -> Any:
+            nonlocal tool_completed
+            joined = " ".join(str(part) for part in command)
+            if "DEFER_HOLD" in joined:
+                tool_started.set()
+                await allow_tool_finish.wait()
+                tool_completed = True
+                return await super()._exec_internal("echo sandbox-pty-ok", timeout=timeout)
+            return await super()._exec_internal(*command, timeout=timeout)
+
+    def _on_request(_agent_name: str, turn: int, instructions: str | None, user_input: Any) -> None:
+        if turn >= 2:
+            seen_turn2.append((instructions or "", json.dumps(user_input, default=str)))
+
+    def _script(agent_name: str, turn: int, _user_input: Any) -> list[Any]:
+        if agent_name == "SYNAPSE Core" and turn == 1:
+            return _tool_response_events("t1", [("exec_command", {"cmd": "echo DEFER_HOLD"})])
+        return _tool_response_events(
+            f"t{turn}",
+            [("finish_scan", {"executive_summary": "Finished after active tool and steer."})],
+        )
+
+    bus = MissionEventBus(run_dir, run_id="active-tool-steer")
+    handle = LiveMissionHandle(
+        run_id="active-tool-steer",
+        run_dir=run_dir,
+        event_bus=bus,
+        ledger=TokenCostLedger(),
+    )
+
+    async def _steer_while_tool_running() -> None:
+        await tool_started.wait()
+        await asyncio.sleep(0.05)
+        handle.steer("core-root", "Focus on report summary after tool.")
+        await asyncio.sleep(0.05)
+        assert tool_completed is False
+        assert not seen_turn2
+        allow_tool_finish.set()
+
+    steer_task = asyncio.create_task(_steer_while_tool_running())
+    try:
+        res = await asyncio.wait_for(
+            run_synapse_scan(
+                targets=[{"type": "local_code", "original": str(ws_dir), "workspace_subdir": "ws"}],
+                run_dir=run_dir,
+                run_id="active-tool-steer",
+                disable_dedupe=True,
+                settings=Settings(),
+                event_bus=bus,
+                session_bundle={"session": _BlockingToolSandbox(ws_dir)},
+                provider=_FakeProvider(_ScriptedRouterModel(_script, on_request=_on_request)),
+                run_as=None,
+                mission_handle=handle,
+            ),
+            timeout=5.0,
+        )
+    finally:
+        await steer_task
+        bus.close()
+
+    assert res.status == "completed"
+    assert tool_completed is True
+    assert seen_turn2
+    turn2_inst, turn2_inp = seen_turn2[0]
+    assert "sandbox-pty-ok" in turn2_inp
+    assert "[LIVE OPERATOR / COORDINATION MESSAGES]" in turn2_inst
+    assert "Focus on report summary after tool." in turn2_inst

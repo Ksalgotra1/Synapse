@@ -1,0 +1,44 @@
+rules:
+  - id: python-handrolled-json-concat
+    patterns:
+      - pattern-either:
+          - patterns:
+              - pattern: $PREFIX + $VAL
+              - pattern-not: '"..." + "..."'
+              - pattern-not: $PREFIX + json.dumps(...)
+              - metavariable-regex:
+                  metavariable: $PREFIX
+                  regex: '^(?:r|R)?["\x27]{1,3}\s*\{[^\n}]*:\s*\\?["\x27]["\x27]{1,3}$'
+          - patterns:
+              - pattern: $FSTR
+              - metavariable-regex:
+                  metavariable: $FSTR
+                  regex: '^(?:f|F|rf|fr|RF|FR)["\x27]{1,3}\s*\{\{[^\n}]*:\s*\\?["\x27]?\{[^\n}]+\}'
+          - patterns:
+              - pattern-either:
+                  - pattern: $FMT % $ARG
+                  - pattern: $FMT.format(...)
+              - metavariable-regex:
+                  metavariable: $FMT
+                  regex: '^(?:r|R)?["\x27]{1,3}\s*\{[^\n}]*:\s*\\?["\x27](?:%s|\{[^\n}]*\})'
+    message: >-
+      JSON response or payload is assembled via raw string concatenation or
+      formatting instead of `json.dumps(...)`, allowing quote or delimiter
+      characters in interpolated data to inject arbitrary JSON keys/values or
+      corrupt structured responses. Serialize values with `json.dumps(...)`.
+    languages:
+      - python
+    severity: WARNING
+    metadata:
+      cwe:
+        - "CWE-116: Improper Encoding or Escaping of Output"
+      owasp:
+        - "A03:2021 - Injection"
+      category: security
+      technology:
+        - python
+      subcategory:
+        - audit
+      likelihood: MEDIUM
+      impact: LOW
+      confidence: MEDIUM

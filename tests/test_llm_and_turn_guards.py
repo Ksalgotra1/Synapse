@@ -165,12 +165,52 @@ def test_synapse_provider_and_cache_point_routing() -> None:
     claude = provider.get_model("anthropic/claude-sonnet-4-5")
     assert isinstance(claude, _TurnGuardModel)
     assert isinstance(claude.inner, LitellmModel)
+    assert claude._owns_client is True
 
     openai_m = provider.get_model("gpt-5")
     assert isinstance(openai_m, _TurnGuardModel)
+    assert openai_m._owns_client is False
 
     prefix, suffix = split_cached_prefix(f"STATIC\n{CACHE_POINT_MARKER}\nDYNAMIC")
     assert prefix == "STATIC" and suffix == "DYNAMIC"
+
+
+async def test_synapse_provider_pools_openai_clients_and_preserves_key_rotation() -> None:
+    pool = KeyPoolManager(["sk-rot-a", "sk-rot-b"])
+    settings = Settings(
+        llm=LlmSettings(
+            model="gpt-5",
+            api_keys=["sk-rot-a", "sk-rot-b"],
+            api_base="https://llm-gateway.invalid/v1",
+        )
+    )
+    provider = SynapseProvider(settings, key_provider=lambda _m: pool.lease_key())
+
+    m1 = provider.get_model("gpt-5")
+    assert provider.last_leased_key == "sk-rot-a"
+    m2 = provider.get_model("gpt-5")
+    assert provider.last_leased_key == "sk-rot-b"
+
+    # Rate-limit sk-rot-b so all subsequent leases pin to sk-rot-a -> pooled client reused.
+    pool.mark_rate_limited("sk-rot-b", retry_after=60.0)
+    m3 = provider.get_model("gpt-5")
+    m4 = provider.get_model("gpt-5")
+    assert provider.last_leased_key == "sk-rot-a"
+    assert isinstance(m1, _TurnGuardModel)
+    assert isinstance(m2, _TurnGuardModel)
+    assert isinstance(m3, _TurnGuardModel)
+    assert isinstance(m4, _TurnGuardModel)
+    assert m1.inner._client is m3.inner._client
+    assert m3.inner._client is m4.inner._client
+    assert m1.inner._client is not m2.inner._client
+
+    pooled_client = m3.inner._client
+    # Subagent model close() must NOT close the shared pooled AsyncOpenAI client.
+    await m3.close()
+    assert not pooled_client.is_closed()
+
+    await provider.aclose()
+    assert pooled_client.is_closed()
 
 
 def test_extract_stream_deltas_across_providers() -> None:
@@ -749,3 +789,120 @@ async def test_bedrock_converse_cache_points_and_sqlite_overflow(
         assert "SECRET_CIPHER_OV" not in after[1]["content"]
     finally:
         session.close()
+
+
+async def test_retry_policy_fast_fails_quota_exhaustion_and_clamps_retry_after(
+    tmp_path: Any,
+) -> None:
+    from agents.retry import ModelRetryAdvice, ModelRetryNormalizedError, RetryPolicyContext
+    from openai import APIStatusError
+
+    from synapse.config.models import DEFAULT_MODEL_RETRY
+    from synapse.core.execution import AgentRunContext, _attempt_recovery
+    from synapse.llm.reasoning_stream import is_quota_or_auth_exhausted, is_transient_model_error
+
+    req = httpx.Request("POST", "http://127.0.0.1:8317/v1/responses")
+    resp_quota = httpx.Response(503, headers={"Retry-After": "1014749"}, request=req)
+    quota_err = APIStatusError(
+        "auth_unavailable: usage_limit_reached",
+        response=resp_quota,
+        body={"error": {"message": "usage_limit_reached"}},
+    )
+    assert is_quota_or_auth_exhausted(quota_err) is True
+    assert is_transient_model_error(quota_err) is False
+
+    resp_huge = httpx.Response(429, headers={"Retry-After": "1014749"}, request=req)
+    huge_ra_err = APIStatusError("rate limited", response=resp_huge, body=None)
+    assert is_transient_model_error(huge_ra_err) is False
+
+    resp_mid = httpx.Response(429, headers={"Retry-After": "200"}, request=req)
+    mid_ra_err = APIStatusError("rate limited", response=resp_mid, body=None)
+    assert is_transient_model_error(mid_ra_err) is True
+    assert extract_retry_after(mid_ra_err) == 60.0
+
+    policy_fn = DEFAULT_MODEL_RETRY.policy
+    assert callable(policy_fn)
+    quota_dec = await policy_fn(  # type: ignore[misc]
+        RetryPolicyContext(
+            error=quota_err,
+            attempt=1,
+            max_retries=4,
+            stream=True,
+            normalized=ModelRetryNormalizedError(status_code=503, retry_after=1014749.0),
+            provider_advice=ModelRetryAdvice(suggested=True, retry_after=1014749.0),
+        )
+    )
+    assert quota_dec.retry is False
+
+    # Even bare http_status fallback (provider_advice=None) must clamp Retry-After <= 60.0.
+    mid_dec = await policy_fn(  # type: ignore[misc]
+        RetryPolicyContext(
+            error=mid_ra_err,
+            attempt=1,
+            max_retries=4,
+            stream=True,
+            normalized=ModelRetryNormalizedError(status_code=429, retry_after=200.0),
+            provider_advice=None,
+        )
+    )
+    assert mid_dec.retry is True
+    assert mid_dec.delay == 60.0
+
+    class _AdviceModel:
+        def get_retry_advice(self, req_arg: Any) -> ModelRetryAdvice:
+            if req_arg.error is mid_ra_err:
+                return ModelRetryAdvice(suggested=True, retry_after=200.0)
+            return ModelRetryAdvice(suggested=True, retry_after=1014749.0)
+
+    guarded = _TurnGuardModel(_AdviceModel(), llm_settings=LlmSettings())  # type: ignore[arg-type]
+    adv_quota = guarded.get_retry_advice(SimpleNamespace(error=quota_err, attempt=1))  # type: ignore[arg-type]
+    assert adv_quota is not None and adv_quota.suggested is False
+    adv_mid = guarded.get_retry_advice(SimpleNamespace(error=mid_ra_err, attempt=1))  # type: ignore[arg-type]
+    assert adv_mid is not None and adv_mid.retry_after == 60.0
+    adv_huge = guarded.get_retry_advice(SimpleNamespace(error=huge_ra_err, attempt=1))  # type: ignore[arg-type]
+    assert adv_huge is not None and adv_huge.suggested is False
+
+    prov = SynapseProvider(Settings(llm=LlmSettings(api_base="http://127.0.0.1:8317/v1")))
+    try:
+        client = prov._get_or_create_openai_client(
+            api_key="k1",
+            api_base=prov.settings.llm.api_base,
+            headers={},
+        )
+        assert client.max_retries == 0
+    finally:
+        await prov.aclose()
+
+    run_ctx = AgentRunContext(
+        run_id="r",
+        run_dir=tmp_path,
+        agent_id="a1",
+        agent_name="A1",
+        role="BREACH",
+    )
+    single_retry, _, _ = await _attempt_recovery(
+        quota_err,
+        attempt=1,
+        cfg=Settings(),
+        run_ctx=run_ctx,
+        sqlite_session=None,
+        policy_retried=False,
+        pool=KeyPoolManager(["k1"]),
+        last_leased_key="k1",
+    )
+    assert single_retry is False
+
+    multi_pool = KeyPoolManager(["k1", "k2"])
+    multi_retry, _, _ = await _attempt_recovery(
+        quota_err,
+        attempt=1,
+        cfg=Settings(),
+        run_ctx=run_ctx,
+        sqlite_session=None,
+        policy_retried=False,
+        pool=multi_pool,
+        last_leased_key="k1",
+    )
+    assert multi_retry is True
+    assert multi_pool.available_count() == 1
+    assert multi_pool.lease_key() == "k2"

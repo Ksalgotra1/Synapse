@@ -57,6 +57,42 @@ class OperatorInbox:
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self._messages: list[dict[str, Any]] = []
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._interrupt_event: asyncio.Event | None = None
+
+    def _signal_interrupt_locked(self) -> None:
+        evt = self._interrupt_event
+        loop = self._loop
+        if evt is None:
+            return
+        if loop is not None and loop.is_running():
+            try:
+                running = asyncio.get_running_loop()
+            except RuntimeError:
+                running = None
+            if running is loop:
+                evt.set()
+            else:
+                loop.call_soon_threadsafe(evt.set)
+        else:
+            evt.set()
+
+    def interrupt_event(self) -> asyncio.Event:
+        """Return an asyncio event signalled whenever an operator steering message arrives."""
+        loop = asyncio.get_running_loop()
+        with self._lock:
+            if self._interrupt_event is None or self._loop is not loop:
+                self._loop = loop
+                self._interrupt_event = asyncio.Event()
+                if self._messages:
+                    self._interrupt_event.set()
+            return self._interrupt_event
+
+    def clear_interrupt(self) -> None:
+        """Clear any pending operator interrupt signal cleanly."""
+        with self._lock:
+            if self._interrupt_event is not None:
+                self._interrupt_event.clear()
 
     def push(
         self,
@@ -79,6 +115,7 @@ class OperatorInbox:
         }
         with self._lock:
             self._messages.append(entry)
+            self._signal_interrupt_locked()
         return dict(entry)
 
     def has_unread(self) -> bool:
@@ -91,6 +128,8 @@ class OperatorInbox:
         with self._lock:
             items = list(self._messages)
             self._messages.clear()
+            if self._interrupt_event is not None:
+                self._interrupt_event.clear()
             return items
 
 

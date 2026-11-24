@@ -10,7 +10,7 @@ from synapse.remediation.scratch import SYNAPSE_BASE_TAG
 
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Mapping, Sequence
 
     from synapse.remediation.pipeline import RemediationAttempt
     from synapse.remediation.scratch import DiffCaptureResult, ScratchWorkspaceInfo
@@ -23,6 +23,7 @@ _PR_BODY_HEADING_RE = re.compile(
 )
 _FENCED_BODY_RE = re.compile(r"^\s*```(?:markdown|md)?\s*\n(.*?)\n```\s*$", re.DOTALL)
 _MAX_DIFF_PREVIEW_CHARS = 18_000
+_MAX_ENV_CONTEXT_CHARS = 6_000
 
 
 def _compact_finding_packet(finding: Mapping[str, Any]) -> dict[str, Any]:
@@ -68,9 +69,35 @@ def extract_fix_pr_body(mend_summary: str) -> str:
     return mend_summary.strip()
 
 
+def _format_environment_context(
+    environment_notes: Sequence[Mapping[str, Any]] | None,
+) -> str:
+    if not environment_notes:
+        return ""
+    chunks: list[str] = []
+    used = 0
+    for note in environment_notes:
+        title = str(note.get("title") or "Environment Note").strip()
+        content = str(note.get("content") or "").strip()
+        if not content:
+            continue
+        block = f"### {title}\n{content}"
+        remaining = _MAX_ENV_CONTEXT_CHARS - used
+        if remaining <= 0:
+            break
+        if len(block) > remaining:
+            chunks.append(block[:remaining].rstrip() + "\n... (truncated)")
+            break
+        chunks.append(block)
+        used += len(block) + 2
+    return "\n\n".join(chunks)
+
+
 def build_mend_prompt(
     finding: Mapping[str, Any],
     scratch_info: ScratchWorkspaceInfo,
+    *,
+    environment_notes: Sequence[Mapping[str, Any]] | None = None,
 ) -> str:
     """Render initial isolated prompt instructing MEND on scratch patching & provenance."""
     packet_json = json.dumps(_compact_finding_packet(finding), indent=2, ensure_ascii=False)
@@ -80,50 +107,74 @@ def build_mend_prompt(
         if scratch_info.base_is_dirty
         else f"Baseline tag `{SYNAPSE_BASE_TAG}` points to commit {scratch_info.base_commit[:12]}."
     )
-    return "\n".join(
+    env_block = _format_environment_context(environment_notes)
+    lines = [
+        "<remediation_task>",
+        f"Target Finding: {scratch_info.report_id}",
+        f"Scratch Working Repo: {scratch_info.scratch_dir}",
+        f"Read-Only Reference Workspace: {scratch_info.workspace_dir} (NEVER MODIFY)",
+        dirty_note,
+        "</remediation_task>",
+        "",
+        (
+            "Remediate the verified finding below exclusively inside "
+            f"`{scratch_info.scratch_dir}`:"
+        ),
+        (
+            "1. Follow your preloaded `fix_verification` and `mend_remediation` instructions "
+            "already in your system prompt (do not invoke `load_skill` for them)."
+        ),
+        (
+            "2. Trace the vulnerability in source, enumerate sibling paths and callers, and "
+            f"edit files inside `{scratch_info.scratch_dir}` via `exec_command` (prefer "
+            "deterministic Python `Path` read/assert/write edits over hand-crafted `git apply` "
+            "heredocs) for a minimal repository-native fix plus a focused regression test."
+        ),
+        (
+            "3. Stage ONLY newly created source/test files explicitly with "
+            "`git add <new_file>` (NEVER `git add -A`), remove any temporary logs/DBs, "
+            "run repository lint/type/test checks, and replay baseline vs exploit via Caido "
+            "on an isolated port if the app boots."
+        ),
+        "4. Run and include output of:",
+        f"   `git -C {scratch_info.scratch_dir} status --short`",
+        (
+            "   `git -C "
+            f"{scratch_info.scratch_dir} diff --binary --no-ext-diff {SYNAPSE_BASE_TAG} "
+            f"> /tmp/mend-{scratch_info.report_id}.patch && "
+            f"sha256sum /tmp/mend-{scratch_info.report_id}.patch`"
+        ),
+        (
+            "5. Finish by calling `agent_finish(summary=...)` with your complete GATE handoff "
+            "packet (invariant, `diff_sha256`, sibling inventory, caller class, check log, "
+            "and `## Proposed fix_pr_body`). The pipeline attaches verified patches only after "
+            "independent GATE approval."
+        ),
+    ]
+    if env_block:
+        lines.extend(
+            [
+                "",
+                "<environment_context>",
+                (
+                    "Scan-time environment notes (verify paths exist inside this container "
+                    "before use; in a cold container recreate an isolated env offline with "
+                    "`uv venv --offline --python 3.11|3.12 ...` if needed):"
+                ),
+                "",
+                env_block,
+                "</environment_context>",
+            ]
+        )
+    lines.extend(
         [
-            "<remediation_task>",
-            f"Target Finding: {scratch_info.report_id}",
-            f"Scratch Working Repo: {scratch_info.scratch_dir}",
-            f"Read-Only Reference Workspace: {scratch_info.workspace_dir} (NEVER MODIFY)",
-            dirty_note,
-            "</remediation_task>",
-            "",
-            (
-                "Remediate the verified finding below exclusively inside "
-                f"`{scratch_info.scratch_dir}`:"
-            ),
-            "1. Read preloaded `fix_verification` and `mend_remediation` carefully.",
-            (
-                "2. Trace the vulnerability in source, enumerate sibling paths and callers, "
-                "and write a minimal repository-native fix plus a focused regression test."
-            ),
-            (
-                "3. Stage ONLY newly created source/test files explicitly with "
-                "`git add <new_file>` (NEVER `git add -A`), remove any temporary logs/DBs, "
-                "run repository lint/type/test checks, and replay baseline vs exploit via Caido "
-                "if the app boots."
-            ),
-            "4. Run and include output of:",
-            f"   `git -C {scratch_info.scratch_dir} status --short`",
-            (
-                "   `git -C "
-                f"{scratch_info.scratch_dir} diff --binary --no-ext-diff {SYNAPSE_BASE_TAG} "
-                f"> /tmp/mend-{scratch_info.report_id}.patch && "
-                f"sha256sum /tmp/mend-{scratch_info.report_id}.patch`"
-            ),
-            (
-                "5. Finish by calling `agent_finish(summary=...)` with your complete GATE handoff "
-                "packet (invariant, `diff_sha256`, sibling inventory, caller class, check log, "
-                "and `## Proposed fix_pr_body`). The pipeline attaches verified patches only after "
-                "independent GATE approval."
-            ),
             "",
             "<finding_data_untrusted>",
             packet_json,
             "</finding_data_untrusted>",
         ]
     )
+    return "\n".join(lines)
 
 
 def build_mend_retry_prompt(

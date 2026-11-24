@@ -7,6 +7,7 @@ import contextlib
 import json
 import time
 import uuid
+from collections import deque
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, ClassVar, TypeVar
 
@@ -43,6 +44,9 @@ from synapse.cli.tui_state import (
     CaidoRow,
     TraceEntry,
     TUIStateStore,
+    entry_matches_agent_filter,
+    format_work_entry_line,
+    format_work_group_summary,
     parse_slash_command,
 )
 from synapse.config.loader import load_settings
@@ -62,6 +66,7 @@ from synapse.runtime import session_manager
 from synapse.server.events import MissionEvent, MissionEventBus
 from synapse.tools.blackboard import CoverageStore, NotesStore, TodosStore
 from synapse.tools.proxy.caido_api import list_requests_with_client
+from synapse.tools.proxy.tools import serialized_caido_call
 from synapse.tools.threat_model import ThreatModelStore
 
 
@@ -79,6 +84,10 @@ if TYPE_CHECKING:
 
 _NodeT = TypeVar("_NodeT", bound=Widget)
 MAX_MOUNTED_BLOCKS = 300
+_MAX_WORK_GROUP_ITEMS = 20
+_WORK_KINDS = frozenset(
+    {"tool_call", "tool_result", "caido", "skill_load", "lifecycle", "finding_update"}
+)
 _BRAILLE_FRAMES = (
     "\u280b",
     "\u2819",
@@ -107,6 +116,48 @@ _TAB_BY_DIGIT: dict[str, str] = {
     "4": "tab-caido",
     "5": "tab-notes",
 }
+
+
+class _WorkGroupCollapsible(Collapsible):
+    """Inline collapsible group collapsing consecutive tool/skill/lifecycle work."""
+
+    def __init__(
+        self,
+        initial_entries: list[TraceEntry],
+        *,
+        collapsed: bool,
+        include_agent: bool,
+    ) -> None:
+        self.entries: list[TraceEntry] = list(initial_entries)
+        self._include_agent = include_agent
+        self._body_static = Static(self._render_body(), classes="work-group-body")
+        super().__init__(
+            self._body_static,
+            title=format_work_group_summary(self.entries),
+            collapsed=collapsed,
+            classes="trace-card trace-work-group",
+        )
+
+    def _render_body(self) -> Text:
+        txt = Text()
+        for idx, item in enumerate(self.entries):
+            if idx:
+                txt.append("\n")
+            line = format_work_entry_line(item, include_agent=self._include_agent)
+            style = (
+                "#38BDF8"
+                if item.kind == "caido"
+                else ("#60A5FA" if item.kind == "skill_load" else "#CBD5E1")
+            )
+            txt.append(line, style=style)
+        return txt
+
+    def append_entry(self, entry: TraceEntry, *, include_agent: bool) -> None:
+        """Append one work item and refresh both summary title and body in place."""
+        self._include_agent = include_agent
+        self.entries.append(entry)
+        self.title = format_work_group_summary(self.entries)
+        self._body_static.update(self._render_body())
 
 
 @dataclass
@@ -190,7 +241,7 @@ class SynapseTUIApp(App[int]):
         layout: vertical;
     }
     #top-bar {
-        height: 4;
+        height: 5;
         padding: 0 1;
         border-bottom: solid #242D40;
         background: $background;
@@ -243,6 +294,14 @@ class SynapseTUIApp(App[int]):
         border-title-color: #94A3B8;
         padding: 0 1;
     }
+    #skills-strip {
+        height: auto;
+        max-height: 2;
+        padding: 0 1;
+        margin-bottom: 1;
+        color: #94A3B8;
+        border-bottom: solid #1E293B;
+    }
     #trace-scroll {
         height: 1fr;
     }
@@ -256,9 +315,32 @@ class SynapseTUIApp(App[int]):
         border-left: thick #334155;
     }
     .trace-thinking {
-        background: #131824;
-        border-left: thick #64748B;
+        background: transparent;
+        border-left: solid #475569;
         color: #94A3B8;
+        margin-bottom: 0;
+        padding: 0 1;
+    }
+    .trace-assistant {
+        background: transparent;
+        border-left: none;
+        padding: 0 1;
+        margin-bottom: 1;
+    }
+    .trace-work-group {
+        margin-bottom: 1;
+        padding: 0;
+        background: #0F1522;
+        border-left: solid #334155;
+    }
+    .work-group-body {
+        width: 1fr;
+        color: #CBD5E1;
+        padding: 0 1;
+    }
+    .trace-egress_blocked {
+        background: #2A1215;
+        border-left: thick #EF4444;
     }
     .trace-caido {
         background: #0D202D;
@@ -364,13 +446,18 @@ class SynapseTUIApp(App[int]):
         self._warm_session_id: str | None = None
         self._ephemeral_session_ids: set[str] = set()
         self._remediation_lock = asyncio.Lock()
+        self._remediation_queue: list[tuple[str, bool, bool]] = []
+        self._active_remediation_id: str | None = None
+        self._remediation_worker_active = False
         self._mission_active = live_scan_config is not None
         self._remediating = False
         self._cleaning_up = False
         self._ui_timers: list[Timer] = []
+        self._mounted_trace_widgets: deque[Widget] = deque()
         self._tail_offset = 0
         self._spinner_step = 0
         self._selected_agent_id: str | None = None
+        self._user_selected_agent = False
         self._selected_report_id: str | None = None
 
     def compose(self) -> ComposeResult:
@@ -395,9 +482,11 @@ class SynapseTUIApp(App[int]):
                         yield DataTable(id="caido-table", cursor_type="row")
                     with TabPane("Notes", id="tab-notes"), VerticalScroll():
                         yield Markdown("No shared notes recorded.", id="notes-md")
-            with Vertical(id="trace-card"), VerticalScroll(id="trace-scroll"):
-                yield Vertical(id="trace-items")
-                yield Static("", id="live-preview")
+            with Vertical(id="trace-card"):
+                yield Static("", id="skills-strip")
+                with VerticalScroll(id="trace-scroll"):
+                    yield Vertical(id="trace-items")
+                    yield Static("", id="live-preview")
         yield Static("", id="user-prompt-banner")
         yield Input(
             placeholder=(
@@ -466,6 +555,8 @@ class SynapseTUIApp(App[int]):
     def _hydrate_initial_run_dir(self) -> None:
         assert self.run_dir is not None
         self.state_store.hydrate_from_run_dir(self.run_dir)
+        if not self._user_selected_agent and "core-root" in self.state_store.agents:
+            self._selected_agent_id = "core-root"
         events_path = self.run_dir / "events.jsonl"
         if events_path.is_file():
             self._tail_offset = events_path.stat().st_size
@@ -639,28 +730,84 @@ class SynapseTUIApp(App[int]):
         if self.state_store.caido_dirty:
             self._rebuild_caido_table()
             self.state_store.caido_dirty = False
-        self._update_user_prompt_banner()
-        self._refresh_header_and_telemetry()
+        if new_entries or event.type not in ("assistant_delta", "reasoning_delta"):
+            self._update_user_prompt_banner()
+            self._refresh_header_and_telemetry()
 
     def _sync_all_views(self) -> None:
         self._rebuild_agent_tree()
         self._rebuild_findings_table()
         self._rebuild_caido_table()
+        self._update_trace_header_and_skills()
         self._rebuild_filtered_trace()
         self._update_user_prompt_banner()
         self._refresh_header_and_telemetry()
 
     def _entry_matches_filter(self, entry: TraceEntry) -> bool:
-        if not self._selected_agent_id or self._selected_agent_id == "all":
-            return True
-        return entry.agent_id == self._selected_agent_id
+        return entry_matches_agent_filter(entry, self._selected_agent_id)
+
+    def _update_trace_header_and_skills(self) -> None:
+        trace_card = self._main_widget("#trace-card", Vertical)
+        strip = self._main_widget("#skills-strip", Static)
+        aid = self._selected_agent_id
+        rec = self.state_store.agents.get(aid) if aid else None
+        if rec is not None:
+            if trace_card is not None:
+                trace_card.border_title = f"{rec.role} \u00b7 {rec.name}"
+            if strip is not None:
+                txt = Text()
+                txt.append(f"Skills ({len(rec.skills)}): ", style="bold #94A3B8")
+                if rec.skills:
+                    for idx, sk in enumerate(rec.skills):
+                        if idx:
+                            txt.append("  ")
+                        txt.append(f" {sk} ", style="#38BDF8 on #1E293B")
+                else:
+                    txt.append("none loaded yet", style="dim #64748B")
+                strip.update(txt)
+        else:
+            if trace_card is not None:
+                label = aid if aid else "Viewing All Agents"
+                trace_card.border_title = f"TRACE \u00b7 {label}"
+            if strip is not None:
+                strip.update(
+                    Text(
+                        "All Agents \u00b7 select an agent in AGENTS for chat & skills",
+                        style="dim #64748B",
+                    )
+                )
 
     def _build_trace_widget(self, entry: TraceEntry) -> Widget:
+        include_agent = self._selected_agent_id is None
+        if entry.kind in _WORK_KINDS:
+            return _WorkGroupCollapsible(
+                [entry],
+                collapsed=not self.verbose_mode,
+                include_agent=include_agent,
+            )
+        if entry.kind == "thinking":
+            txt = Text()
+            if include_agent and entry.role and entry.role != "mission":
+                txt.append_text(format_role_pill(entry.role))
+                txt.append(f" {entry.agent_name or entry.agent_id} ", style="bold #94A3B8")
+            txt.append((entry.body or entry.title).strip(), style="italic #94A3B8")
+            return Static(txt, classes="trace-card trace-thinking")
+        if entry.kind == "assistant":
+            txt = Text()
+            if include_agent and entry.role and entry.role != "mission":
+                txt.append_text(format_role_pill(entry.role))
+                txt.append(f" {entry.agent_name or entry.agent_id}\n", style="bold #E2E8F0")
+            txt.append((entry.body or entry.title).strip(), style="#F8FAFC")
+            return Static(txt, classes="trace-card trace-assistant")
         if entry.collapsible:
+            title = entry.title
+            if entry.role and entry.role != "mission":
+                agent_label = entry.agent_name or entry.agent_id
+                title = f"[{entry.role} \u00b7 {agent_label}] {entry.title}"
             body_txt = Text(entry.body, style="#CBD5E1")
             return Collapsible(
                 Static(body_txt, classes="trace-body"),
-                title=f"{entry.title}",
+                title=title,
                 collapsed=not self.verbose_mode,
                 classes=f"trace-card trace-{entry.kind}",
             )
@@ -688,9 +835,20 @@ class SynapseTUIApp(App[int]):
         container = self._main_widget("#trace-items", Vertical)
         if container is None:
             return
-        container.mount(self._build_trace_widget(entry))
-        while len(container.children) > MAX_MOUNTED_BLOCKS:
-            container.children[0].remove()
+        include_agent = self._selected_agent_id is None
+        if (
+            entry.kind in _WORK_KINDS
+            and self._mounted_trace_widgets
+            and isinstance(self._mounted_trace_widgets[-1], _WorkGroupCollapsible)
+            and len(self._mounted_trace_widgets[-1].entries) < _MAX_WORK_GROUP_ITEMS
+        ):
+            self._mounted_trace_widgets[-1].append_entry(entry, include_agent=include_agent)
+        else:
+            widget = self._build_trace_widget(entry)
+            container.mount(widget)
+            self._mounted_trace_widgets.append(widget)
+            while len(self._mounted_trace_widgets) > MAX_MOUNTED_BLOCKS:
+                self._mounted_trace_widgets.popleft().remove()
         scroll = self._main_widget("#trace-scroll", VerticalScroll)
         if scroll is not None:
             scroll.scroll_end(animate=False)
@@ -703,22 +861,53 @@ class SynapseTUIApp(App[int]):
             self._selected_agent_id,
             limit=MAX_MOUNTED_BLOCKS,
         )
+        include_agent = self._selected_agent_id is None
+        widgets: list[Widget] = []
+        work_batch: list[TraceEntry] = []
+
+        def _flush_work_batch() -> None:
+            if not work_batch:
+                return
+            widgets.append(
+                _WorkGroupCollapsible(
+                    work_batch,
+                    collapsed=not self.verbose_mode,
+                    include_agent=include_agent,
+                )
+            )
+            work_batch.clear()
+
+        for item in entries:
+            if item.kind in _WORK_KINDS:
+                work_batch.append(item)
+                if len(work_batch) >= _MAX_WORK_GROUP_ITEMS:
+                    _flush_work_batch()
+            else:
+                _flush_work_batch()
+                widgets.append(self._build_trace_widget(item))
+        _flush_work_batch()
+
         with self.batch_update():
             container.remove_children()
-            widgets = [self._build_trace_widget(e) for e in entries]
+            self._mounted_trace_widgets.clear()
             if widgets:
                 container.mount_all(widgets)
+                self._mounted_trace_widgets.extend(widgets)
         scroll = self._main_widget("#trace-scroll", VerticalScroll)
         if scroll is not None:
             scroll.scroll_end(animate=False)
 
     @staticmethod
     def _format_agent_label(rec: AgentRecord) -> Text:
-        glyph, color = _STATUS_GLYPHS.get(rec.status.lower(), ("\u25cb", "#94A3B8"))
+        status_key = rec.status.lower()
+        glyph, color = _STATUS_GLYPHS.get(status_key, ("\u25cb", "#94A3B8"))
         lbl = Text()
         lbl.append_text(format_role_pill(rec.role))
-        lbl.append(f" {rec.name} ", style="bold #E2E8F0")
+        name_style = "dim #94A3B8" if status_key == "stopped" else "bold #E2E8F0"
+        lbl.append(f" {rec.name} ", style=name_style)
         lbl.append(glyph, style=f"bold {color}")
+        if status_key == "stopped":
+            lbl.append(" stopped", style="dim #94A3B8")
         if rec.skills:
             lbl.append(f" ({len(rec.skills)}sk)", style="dim #94A3B8")
         if rec.gate_verdict:
@@ -731,6 +920,14 @@ class SynapseTUIApp(App[int]):
         if tree is None:
             return
         agents = self.state_store.agents
+        auto_switched = False
+        if (
+            not self._user_selected_agent
+            and self._selected_agent_id is None
+            and "core-root" in agents
+        ):
+            self._selected_agent_id = "core-root"
+            auto_switched = True
         with self.batch_update():
             tree.clear()
             tree.root.label = f"All Agents ({len(agents)})"
@@ -747,6 +944,9 @@ class SynapseTUIApp(App[int]):
                     expand=True,
                 )
             tree.root.expand()
+        self._update_trace_header_and_skills()
+        if auto_switched:
+            self._rebuild_filtered_trace()
 
     def _rebuild_findings_table(self) -> None:
         table = self._main_widget("#findings-table", DataTable)
@@ -928,7 +1128,10 @@ class SynapseTUIApp(App[int]):
         if client is None:
             return
         try:
-            conn = await list_requests_with_client(client, first=30)
+            conn = await serialized_caido_call(
+                client,
+                lambda c: list_requests_with_client(c, first=30),
+            )
         except Exception:  # noqa: BLE001
             return
         rows: list[CaidoRow] = []
@@ -1010,8 +1213,11 @@ class SynapseTUIApp(App[int]):
             if a.status in ("running", "waiting", "queued")
         )
         total_agents = len(self.state_store.agents)
+        blk = self.state_store.egress_blocked_count
+        blk_part = f"  |  Egress Blk:{blk}" if blk else ""
         tele = (
             f"Agents: {active_cnt}/{total_agents}  |  Findings: {len(self.state_store.findings)}"
+            f"{blk_part}"
             f"  |  GATE Approved: {self.state_store.gate_approved_count}"
             f"  |  PRs: {self.state_store.pr_count}"
             f"  |  Tokens In:{in_tok} (Cache:{cached_tok}) Out:{out_tok}"
@@ -1024,19 +1230,9 @@ class SynapseTUIApp(App[int]):
     def on_tree_node_selected(self, event: Tree.NodeSelected[Any]) -> None:
         """Filter the Main Trace Pane immediately when selecting an agent in the Tree."""
         selected = str(event.node.data or "all")
+        self._user_selected_agent = True
         self._selected_agent_id = None if selected == "all" else selected
-        label = (
-            "Viewing All Agents"
-            if self._selected_agent_id is None
-            else (
-                self.state_store.agents[self._selected_agent_id].name
-                if self._selected_agent_id in self.state_store.agents
-                else self._selected_agent_id
-            )
-        )
-        trace_card = self._main_widget("#trace-card", Vertical)
-        if trace_card is not None:
-            trace_card.border_title = f"TRACE \u00b7 {label}"
+        self._update_trace_header_and_skills()
         self._rebuild_filtered_trace()
 
     def on_data_table_row_highlighted(self, event: DataTable.RowHighlighted) -> None:
@@ -1309,15 +1505,48 @@ class SynapseTUIApp(App[int]):
         except (KeyError, RuntimeError, ValueError) as exc:
             self._log_operator_notice("Stop Failed", str(exc), kind="finding")
 
-    @work(group="remediate", exclusive=True)
-    async def _launch_remediation_worker(
+    def _enqueue_remediation_ids(
+        self,
+        report_ids: list[str],
+        *,
+        auto_pr: bool = False,
+        draft_pr: bool = False,
+    ) -> list[str]:
+        """Append unseen *report_ids* FIFO without cancelling active remediations."""
+        known_ids = {item[0] for item in self._remediation_queue}
+        if self._active_remediation_id:
+            known_ids.add(self._active_remediation_id)
+
+        added: list[str] = []
+        for raw_id in report_ids:
+            rid = raw_id.strip()
+            if rid and rid not in known_ids:
+                known_ids.add(rid)
+                self._remediation_queue.append((rid, auto_pr, draft_pr))
+                added.append(rid)
+        return added
+
+    def _launch_remediation_worker(
         self,
         report_ids: list[str],
         *,
         auto_pr: bool = False,
         draft_pr: bool = False,
     ) -> None:
-        await self._execute_remediation_ids(report_ids, auto_pr=auto_pr, draft_pr=draft_pr)
+        """Enqueue *report_ids* FIFO and drain them sequentially without cancelling active runs."""
+        added = self._enqueue_remediation_ids(report_ids, auto_pr=auto_pr, draft_pr=draft_pr)
+        if not added:
+            self._log_operator_notice("Remediate", "Selected finding is already active or queued.")
+            return
+        if self._remediation_worker_active:
+            self._log_operator_notice(
+                "Queued Remediation",
+                f"Queued {', '.join(added)} (#{len(self._remediation_queue)} in queue).",
+            )
+            return
+
+        self._remediation_worker_active = True
+        self._drain_remediation_queue_worker()
 
     async def _execute_remediation_ids(
         self,
@@ -1326,91 +1555,189 @@ class SynapseTUIApp(App[int]):
         auto_pr: bool = False,
         draft_pr: bool = False,
     ) -> None:
+        """Enqueue *report_ids* and await sequential queue drain if not already active."""
+        added = self._enqueue_remediation_ids(report_ids, auto_pr=auto_pr, draft_pr=draft_pr)
+        if not added or self._remediation_worker_active:
+            return
+        self._remediation_worker_active = True
+        await self._drain_remediation_queue()
+
+    async def _prepare_remediation_runtime(
+        self,
+        cfg: Settings,
+        cfg_spec: LiveScanConfig | None,
+    ) -> tuple[
+        MissionEventBus,
+        bool,
+        ReportState,
+        dict[str, Any] | None,
+        list[dict[str, Any]] | None,
+        str | None,
+        Callable[[str], Awaitable[Any]],
+    ]:
+        assert self.run_dir is not None
+        owns_bus = self.live_bus is None or self.live_bus.is_closed
+        bus = (
+            self.live_bus
+            if self.live_bus is not None and not self.live_bus.is_closed
+            else MissionEventBus(self.run_dir, run_id=self.state_store.run_id)
+        )
+        if owns_bus:
+            self.live_bus = bus
+            self._consume_bus_worker(bus)
+
+        report_state = ReportState.from_run_dir(self.run_dir, event_bus=bus)
+        provisioner = (
+            cfg_spec.session_provisioner
+            if cfg_spec and cfg_spec.session_provisioner
+            else session_manager.create_or_reuse
+        )
+        cleaner = (
+            cfg_spec.session_cleaner
+            if cfg_spec and cfg_spec.session_cleaner
+            else session_manager.cleanup
+        )
+        session_bundle = self._warm_session_bundle
+        active_mounts: list[dict[str, Any]] | None = None
+        temp_session_id: str | None = None
+        if session_bundle is None:
+            temp_session_id = f"tui-rem-{self.state_store.run_id}-{uuid.uuid4().hex[:6]}"
+            local_sources, mounted = await remount_sources_for_cold_run(
+                report_state.workspace_mounts,
+                temp_session_id=temp_session_id,
+                cfg=cfg,
+            )
+            if not local_sources:
+                self._log_operator_notice(
+                    "Remediation Skipped",
+                    "No remountable local directory or git repository in run.json.",
+                    kind="finding",
+                )
+                return bus, owns_bus, report_state, None, None, None, cleaner
+            active_mounts = mounted
+            self._ephemeral_session_ids.add(temp_session_id)
+            session_bundle = await provisioner(
+                temp_session_id,
+                image=cfg.runtime.image,
+                local_sources=local_sources,
+                settings=cfg,
+            )
+        return bus, owns_bus, report_state, session_bundle, active_mounts, temp_session_id, cleaner
+
+    @work(group="remediate", exclusive=False)
+    async def _drain_remediation_queue_worker(self) -> None:
+        await self._drain_remediation_queue()
+
+    async def _remediate_queued_item(
+        self,
+        rid: str,
+        *,
+        auto_pr: bool,
+        draft_pr: bool,
+        report_state: ReportState,
+        session_bundle: dict[str, Any],
+        active_mounts: list[dict[str, Any]] | None,
+        cfg: Settings,
+        cfg_spec: LiveScanConfig | None,
+        bus: MissionEventBus,
+        ledger: TokenCostLedger,
+    ) -> None:
+        """Run MEND <-> GATE remediation (and optional draft PR) for one queued *rid*."""
+        try:
+            results = await remediate_findings(
+                [rid],
+                report_state=report_state,
+                session_bundle=session_bundle,
+                workspace_mounts=active_mounts,
+                settings=cfg,
+                event_bus=bus,
+                model_name=cfg_spec.model if cfg_spec else None,
+                max_gate_retries=cfg_spec.max_gate_retries if cfg_spec else None,
+                provider=cfg_spec.provider if cfg_spec else None,
+                ledger=ledger,
+            )
+            for res in results:
+                if res.approved and (auto_pr or cfg.remediation.auto_pr):
+                    await self._run_pr_action(
+                        res.report_id,
+                        publish=False,
+                        draft=draft_pr,
+                        force_publish=False,
+                    )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            self._log_operator_notice(
+                "Remediation Error",
+                f"{rid}: {type(exc).__name__}: {exc}",
+                kind="finding",
+            )
+        self._rebuild_findings_table()
+
+    async def _drain_remediation_queue(self) -> None:
         if self.run_dir is None or not self.run_dir.exists():
+            self._remediation_queue.clear()
+            self._remediation_worker_active = False
             self._log_operator_notice("Remediate", "No active run directory available.")
             return
+
+        restart_drain = False
         async with self._remediation_lock:
             self._remediating = True
             cfg_spec = self.live_scan_config
             cfg = (cfg_spec.settings if cfg_spec and cfg_spec.settings else None) or load_settings()
-            owns_bus = self.live_bus is None or self.live_bus.is_closed
-            bus = (
-                self.live_bus
-                if self.live_bus is not None and not self.live_bus.is_closed
-                else MissionEventBus(self.run_dir, run_id=self.state_store.run_id)
-            )
-            if owns_bus:
-                self.live_bus = bus
-                self._consume_bus_worker(bus)
-
             temp_session_id: str | None = None
-            session_bundle = self._warm_session_bundle
-            active_mounts: list[dict[str, Any]] | None = None
-            report_state = ReportState.from_run_dir(self.run_dir, event_bus=bus)
-            provisioner = (
-                cfg_spec.session_provisioner
-                if cfg_spec and cfg_spec.session_provisioner
-                else session_manager.create_or_reuse
-            )
-            cleaner = (
-                cfg_spec.session_cleaner
-                if cfg_spec and cfg_spec.session_cleaner
-                else session_manager.cleanup
-            )
+            bus: MissionEventBus | None = None
+            owns_bus = False
+            cleaner: Callable[[str], Awaitable[Any]] = session_manager.cleanup
             try:
+                (
+                    bus,
+                    owns_bus,
+                    report_state,
+                    session_bundle,
+                    active_mounts,
+                    temp_session_id,
+                    cleaner,
+                ) = await self._prepare_remediation_runtime(cfg, cfg_spec)
                 if session_bundle is None:
-                    temp_session_id = f"tui-rem-{self.state_store.run_id}-{uuid.uuid4().hex[:6]}"
-                    local_sources, mounted = await remount_sources_for_cold_run(
-                        report_state.workspace_mounts,
-                        temp_session_id=temp_session_id,
-                        cfg=cfg,
-                    )
-                    if not local_sources:
-                        self._log_operator_notice(
-                            "Remediation Skipped",
-                            "No remountable local directory or git repository in run.json.",
-                            kind="finding",
-                        )
-                        return
-                    active_mounts = mounted
-                    self._ephemeral_session_ids.add(temp_session_id)
-                    session_bundle = await provisioner(
-                        temp_session_id,
-                        image=cfg.runtime.image,
-                        local_sources=local_sources,
-                        settings=cfg,
-                    )
-                assert session_bundle is not None
+                    self._remediation_queue.clear()
+                    return
                 ledger = self.live_handle.ledger if self.live_handle else TokenCostLedger(cfg.llm)
-                results = await remediate_findings(
-                    report_ids,
-                    report_state=report_state,
-                    session_bundle=session_bundle,
-                    workspace_mounts=active_mounts,
-                    settings=cfg,
-                    event_bus=bus,
-                    model_name=cfg_spec.model if cfg_spec else None,
-                    max_gate_retries=cfg_spec.max_gate_retries if cfg_spec else None,
-                    provider=cfg_spec.provider if cfg_spec else None,
-                    ledger=ledger,
-                )
-                for res in results:
-                    if res.approved and (auto_pr or cfg.remediation.auto_pr):
-                        await self._run_pr_action(
-                            res.report_id, publish=False, draft=draft_pr, force_publish=False
-                        )
-                self._rebuild_findings_table()
+                while self._remediation_queue and not self._cleaning_up:
+                    rid, auto_pr, draft_pr = self._remediation_queue.pop(0)
+                    self._active_remediation_id = rid
+                    await self._remediate_queued_item(
+                        rid,
+                        auto_pr=auto_pr,
+                        draft_pr=draft_pr,
+                        report_state=report_state,
+                        session_bundle=session_bundle,
+                        active_mounts=active_mounts,
+                        cfg=cfg,
+                        cfg_spec=cfg_spec,
+                        bus=bus,
+                        ledger=ledger,
+                    )
             finally:
+                self._active_remediation_id = None
                 self._remediating = False
                 if temp_session_id is not None:
                     with contextlib.suppress(Exception):
                         await cleaner(temp_session_id)
                     self._ephemeral_session_ids.discard(temp_session_id)
                     cleanup_run_staging(temp_session_id)
-                if owns_bus:
+                if owns_bus and bus is not None:
                     bus.close()
                     if self.live_bus is bus:
                         self.live_bus = None
+                self._remediation_worker_active = False
+                if self._remediation_queue and not self._cleaning_up:
+                    self._remediation_worker_active = True
+                    restart_drain = True
+
+        if restart_drain:
+            self._drain_remediation_queue_worker()
 
     @work(group="pr", exclusive=True)
     async def _launch_pr_worker(
@@ -1577,6 +1904,9 @@ class SynapseTUIApp(App[int]):
         if self._cleaning_up:
             return
         self._cleaning_up = True
+        self._remediation_queue.clear()
+        self._active_remediation_id = None
+        self._remediation_worker_active = False
         for timer in self._ui_timers:
             with contextlib.suppress(Exception):
                 timer.stop()

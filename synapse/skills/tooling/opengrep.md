@@ -14,7 +14,7 @@ Canonical syntax:
 `opengrep scan [flags] [targets]`
 
 Bundled rules:
-- `/opt/opengrep-rules` holds the full ruleset, one directory per language (`python`, `javascript`, `typescript`, `go`, `java`, `php`, `ruby`, …) plus `generic/secrets`, `dockerfile`, `terraform`, `yaml`, and `synapse` (SYNAPSE-authored rules, e.g. GitHub-owned actions not pinned to a commit SHA)
+- `/opt/opengrep-rules` holds the full ruleset, one directory per language (`python`, `javascript`, `typescript`, `go`, `java`, `php`, `ruby`, …) plus `generic/secrets`, `dockerfile`, `terraform`, `yaml`, and `synapse` (SYNAPSE-authored rules covering unpinned GitHub Actions, raw SQLAlchemy `text(...)` SQLi, nested-quantifier Python ReDoS, and hand-rolled JSON concatenation)
 - Framework rules sit under the language (`python/django`, `python/flask`, `javascript/express`, …)
 
 High-signal flags:

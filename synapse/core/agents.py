@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from synapse.agent.factory import build_synapse_agent
 from synapse.core.execution import AgentLoopResult, AgentRunContext, run_agent_loop
+from synapse.core.hooks import SUBAGENT_BUDGET_RESERVE
 from synapse.core.inputs import build_child_task_input
 from synapse.core.sessions import clone_session_history, create_agent_session
 from synapse.report.writer import atomic_write_json
@@ -206,11 +207,16 @@ class AgentCoordinator:
 
         self._lock = threading.RLock()
         self._semaphore = asyncio.Semaphore(self.max_concurrency)
+        self._slot_holders: set[str] = set()
         self._nodes: dict[str, AgentNode] = {}
         self._sessions: dict[str, SQLiteSession] = {}
         self._tasks: dict[str, asyncio.Task[AgentLoopResult]] = {}
         self._inboxes: dict[str, list[InboxMessage]] = {}
         self._wake_events: dict[str, asyncio.Event] = {}
+        self._wake_loops: dict[str, asyncio.AbstractEventLoop | None] = {}
+        self._operator_interrupts: dict[
+            str, tuple[asyncio.AbstractEventLoop | None, asyncio.Event]
+        ] = {}
         self._wait_specs: dict[str, _WaitSpec] = {}
         self._root_id: str | None = None
         self._next_child_seq = 1
@@ -230,6 +236,69 @@ class AgentCoordinator:
             self._wake_events[agent_id] = evt
         return evt
 
+    @staticmethod
+    def _signal_event(
+        evt: asyncio.Event | None,
+        loop: asyncio.AbstractEventLoop | None,
+    ) -> None:
+        if evt is None:
+            return
+        if loop is not None and loop.is_running():
+            try:
+                running = asyncio.get_running_loop()
+            except RuntimeError:
+                running = None
+            if running is loop:
+                evt.set()
+            else:
+                loop.call_soon_threadsafe(evt.set)
+        else:
+            evt.set()
+
+    async def acquire_slot(self, agent_id: str) -> None:
+        """Acquire a concurrency slot if *agent_id* does not currently hold one."""
+        with self._lock:
+            if agent_id in self._slot_holders:
+                return
+        await self._semaphore.acquire()
+        with self._lock:
+            self._slot_holders.add(agent_id)
+
+    def release_slot(self, agent_id: str) -> bool:
+        """Release *agent_id*'s concurrency slot idempotently; return True if released."""
+        with self._lock:
+            if agent_id not in self._slot_holders:
+                return False
+            self._slot_holders.remove(agent_id)
+        self._semaphore.release()
+        return True
+
+    def operator_interrupt_event(self, agent_id: str) -> asyncio.Event:
+        """Return the asyncio interrupt event signalled when operator steering arrives."""
+        loop = asyncio.get_running_loop()
+        with self._lock:
+            pair = self._operator_interrupts.get(agent_id)
+            if pair is None or pair[0] is not loop:
+                evt = asyncio.Event()
+                self._operator_interrupts[agent_id] = (loop, evt)
+            else:
+                evt = pair[1]
+            if any(m.sender_role == "OPERATOR" for m in self._inboxes.get(agent_id, ())):
+                evt.set()
+            return evt
+
+    def clear_operator_interrupt(self, agent_id: str) -> None:
+        """Clear any pending operator interrupt flag for *agent_id*."""
+        with self._lock:
+            pair = self._operator_interrupts.get(agent_id)
+            if pair is not None:
+                pair[1].clear()
+
+    def has_unread_operator_messages(self, agent_id: str) -> bool:
+        """Return True when *agent_id* has unread operator steering messages."""
+        with self._lock:
+            return any(m.sender_role == "OPERATOR" for m in self._inboxes.get(agent_id, ()))
+
     def _notify_waiters_locked(self, changed_agent_id: str) -> None:
         node = self._nodes.get(changed_agent_id)
         parent_id = node.parent_id if node is not None else None
@@ -238,7 +307,10 @@ class AgentCoordinator:
             if (watched is None and parent_id == waiter_id) or (
                 watched is not None and changed_agent_id in watched
             ):
-                self._ensure_wake_event_locked(waiter_id).set()
+                self._signal_event(
+                    self._ensure_wake_event_locked(waiter_id),
+                    self._wake_loops.get(waiter_id),
+                )
 
     def register_root(
         self,
@@ -248,6 +320,7 @@ class AgentCoordinator:
         role: RoleType,
         task: str,
         session: SQLiteSession,
+        skills: Sequence[str] = (),
     ) -> AgentNode:
         """Register the root mission agent node before executing its loop."""
         with self._lock:
@@ -258,6 +331,7 @@ class AgentCoordinator:
                 parent_id=None,
                 depth=0,
                 task=task,
+                skills=[str(s) for s in skills if str(s).strip()],
                 status="running",
             )
             self._root_id = agent_id
@@ -267,6 +341,52 @@ class AgentCoordinator:
             self._ensure_wake_event_locked(agent_id)
             self._persist_locked()
             return node
+
+    def record_loaded_skills(
+        self,
+        agent_id: str,
+        skills: Sequence[str],
+        *,
+        emit_event: bool = True,
+    ) -> list[str]:
+        """Merge newly loaded skill names onto *agent_id*, persist, and emit update."""
+        clean = [str(s).strip() for s in skills if isinstance(s, str) and str(s).strip()]
+        if not clean:
+            return []
+        status_val = "running"
+        agent_name = agent_id
+        role_val: str = "BREACH"
+        changed = False
+        merged: list[str] = []
+        with self._lock:
+            node = self._nodes.get(agent_id)
+            if node is None:
+                return []
+            merged = list(node.skills)
+            for item in clean:
+                if item not in merged:
+                    merged.append(item)
+                    changed = True
+            if changed:
+                node.skills = merged
+                node.updated_at = datetime.now(UTC).isoformat()
+                self._persist_locked()
+            status_val = node.status
+            agent_name = node.name
+            role_val = node.role
+        if changed and emit_event and self.event_bus is not None and not self.event_bus.is_closed:
+            self.event_bus.emit(
+                "agent_lifecycle",
+                agent_id=agent_id,
+                agent_name=agent_name,
+                role=role_val,
+                data={
+                    "status": status_val,
+                    "skills": list(merged),
+                    "skills_updated": True,
+                },
+            )
+        return merged
 
     def get_node(self, agent_id: str) -> AgentNode | None:
         """Return node metadata for *agent_id* if registered."""
@@ -346,11 +466,40 @@ class AgentCoordinator:
         if role not in ("BREACH", "MEND", "GATE"):
             raise ValueError(f"Unsupported child role {role!r}; CORE cannot be spawned.")
 
-        effective_inherit = False if role in ("MEND", "GATE") else bool(inherit_context)
+        if (
+            self.budget_controller is not None
+            and self.budget_controller.budget_policy == "stop"
+            and self.budget_controller.max_budget_usd is not None
+            and self.ledger is not None
+        ):
+            spent = float(self.ledger.snapshot().total_cost_usd)
+            limit = float(self.budget_controller.max_budget_usd)
+            if spent >= limit * SUBAGENT_BUDGET_RESERVE:
+                f_count = (
+                    len(self.report_state.list_findings())
+                    if self.report_state is not None
+                    else 0
+                )
+                c_count = (
+                    len(self.coverage_store.list_entries())
+                    if self.coverage_store is not None
+                    else 0
+                )
+                raise RuntimeError(
+                    f"Subagent budget reserve ({round(SUBAGENT_BUDGET_RESERVE * 100)}%) "
+                    f"reached (${spent:.4f} / ${limit:.2f}); cannot spawn {name!r}. "
+                    f"Reconcile current state (findings={f_count}, coverage={c_count}) "
+                    "via list_reports() / list_coverage() and conclude with finish_scan."
+                )
+
         with self._lock:
             parent_node = self._nodes.get(parent_id)
             if parent_node is None:
                 raise KeyError(f"Unknown parent agent {parent_id!r}.")
+            cross_role = parent_node.role != role
+            effective_inherit = (
+                False if (role in ("MEND", "GATE") or cross_role) else bool(inherit_context)
+            )
             if len(self._nodes) >= self.max_agents:
                 raise RuntimeError(
                     f"Maximum agent limit ({self.max_agents}) reached; cannot spawn more children."
@@ -456,59 +605,55 @@ class AgentCoordinator:
         summary_txt = ""
 
         try:
-            async with self._semaphore:
-                with self._lock:
-                    if node.status == "stopped":
-                        return AgentLoopResult(
-                            agent_id=node.agent_id,
-                            agent_name=node.name,
-                            role=node.role,
-                            status="stopped",
-                            error="Stopped before execution started.",
-                        )
-                    node.status = "running"
-                    node.updated_at = datetime.now(UTC).isoformat()
-                    self._persist_locked()
+            await self.acquire_slot(node.agent_id)
+            with self._lock:
+                if node.status == "stopped":
+                    return AgentLoopResult(
+                        agent_id=node.agent_id,
+                        agent_name=node.name,
+                        role=node.role,
+                        status="stopped",
+                        error="Stopped before execution started.",
+                    )
+                node.status = "running"
+                node.updated_at = datetime.now(UTC).isoformat()
+                self._persist_locked()
 
-                child_ctx = AgentRunContext(
-                    run_id=self.run_id,
-                    run_dir=self.run_dir,
-                    agent_id=node.agent_id,
-                    agent_name=node.name,
-                    role=node.role,
-                    caido_client=self.caido_client,
-                    event_bus=self.event_bus,
-                    ledger=self.ledger,
-                    request_logger=self.request_logger,
-                    settings=self.settings,
-                    model_name=self.model_override,
-                    coordinator=self,
-                    report_state=self.report_state,
-                    threat_model_store=self.threat_model_store,
-                    notes_store=self.notes_store,
-                    todos_store=self.todos_store,
-                    coverage_store=self.coverage_store,
-                    interactive=self.interactive,
-                    user_input_callback=self.user_input_callback,
-                    budget_controller=self.budget_controller,
-                    is_root=False,
-                    report_id=node.report_id,
-                    disable_dedupe=self.disable_dedupe,
-                )
-                loop_res = await run_agent_loop(
-                    agent=agent,
-                    run_ctx=child_ctx,
-                    initial_input=child_input,
-                    session_bundle=self.session_bundle,
-                    sqlite_session=session,
-                    max_turns=self.max_turns,
-                    provider=self.provider,
-                    key_pool=self.key_pool,
-                )
-                final_status = loop_res.status
-                err_note = loop_res.error
-                summary_txt = _extract_summary_from_output(loop_res.final_output)
-                return loop_res
+            child_ctx = AgentRunContext(
+                run_id=self.run_id,
+                run_dir=self.run_dir,
+                agent_id=node.agent_id,
+                agent_name=node.name,
+                role=node.role,
+                caido_client=self.caido_client,
+                event_bus=self.event_bus,
+                ledger=self.ledger,
+                request_logger=self.request_logger,
+                settings=self.settings,
+                model_name=self.model_override,
+                coordinator=self,
+                report_state=self.report_state,
+                threat_model_store=self.threat_model_store,
+                notes_store=self.notes_store,
+                todos_store=self.todos_store,
+                coverage_store=self.coverage_store,
+                interactive=self.interactive,
+                user_input_callback=self.user_input_callback,
+                budget_controller=self.budget_controller,
+                is_root=False,
+                report_id=node.report_id,
+                disable_dedupe=self.disable_dedupe,
+            )
+            loop_res = await run_agent_loop(
+                agent=agent,
+                run_ctx=child_ctx,
+                initial_input=child_input,
+                session_bundle=self.session_bundle,
+                sqlite_session=session,
+                max_turns=self.max_turns,
+                provider=self.provider,
+                key_pool=self.key_pool,
+            )
         except asyncio.CancelledError:
             final_status = "stopped"
             err_note = "Cancelled by parent or mission shutdown."
@@ -524,7 +669,13 @@ class AgentCoordinator:
                 status="failed",
                 error=err_note,
             )
+        else:
+            final_status = loop_res.status
+            err_note = loop_res.error
+            summary_txt = _extract_summary_from_output(loop_res.final_output)
+            return loop_res
         finally:
+            self.release_slot(node.agent_id)
             self._finalize_child_locked(
                 node=node,
                 final_status=final_status,
@@ -613,7 +764,14 @@ class AgentCoordinator:
             )
             self._inboxes.setdefault(target_agent_id, []).append(msg)
             was_waiting = target.status == "waiting"
-            self._ensure_wake_event_locked(target_agent_id).set()
+            self._signal_event(
+                self._ensure_wake_event_locked(target_agent_id),
+                self._wake_loops.get(target_agent_id),
+            )
+            if resolved_role == "OPERATOR":
+                op_pair = self._operator_interrupts.get(target_agent_id)
+                if op_pair is not None:
+                    self._signal_event(op_pair[1], op_pair[0])
             target_name = target.name
             target_role = target.role
 
@@ -650,12 +808,27 @@ class AgentCoordinator:
         with self._lock:
             queued = self._inboxes.get(agent_id, [])
             self._inboxes[agent_id] = []
+            pair = self._operator_interrupts.get(agent_id)
+            if pair is not None:
+                pair[1].clear()
             return [m.to_dict() for m in queued]
 
     def is_waiting(self, agent_id: str) -> bool:
         """Return True when *agent_id* entered ``wait_for_agents`` and awaits wakeup."""
         with self._lock:
             return agent_id in self._wait_specs
+
+    def _findings_summary(self) -> list[dict[str, Any]]:
+        if self.report_state is None:
+            return []
+        return [
+            {
+                "report_id": item.get("report_id"),
+                "severity": item.get("severity"),
+                "title": item.get("title"),
+            }
+            for item in self.report_state.list_findings()
+        ]
 
     def prepare_wait(
         self,
@@ -697,6 +870,7 @@ class AgentCoordinator:
                     "status": "ready",
                     "messages": self.drain_inbox(agent_id),
                     "agents": [n.to_dict() for n in self._nodes.values()],
+                    "findings": self._findings_summary(),
                 }
 
             evt = self._ensure_wake_event_locked(agent_id)
@@ -718,18 +892,23 @@ class AgentCoordinator:
 
     async def await_wakeup(self, agent_id: str) -> dict[str, Any]:
         """Block zero-token until child completion, message arrival, or wait timeout."""
+        loop = asyncio.get_running_loop()
         with self._lock:
             spec = self._wait_specs.get(agent_id)
             evt = self._ensure_wake_event_locked(agent_id)
+            self._wake_loops[agent_id] = loop
             timeout_s = spec.timeout_seconds if spec is not None else 120
             ready_now = bool(self._inboxes.get(agent_id)) or evt.is_set()
 
         timed_out = False
         if not ready_now:
+            released = self.release_slot(agent_id)
             try:
                 await asyncio.wait_for(evt.wait(), timeout=float(timeout_s))
             except TimeoutError:
                 timed_out = True
+            if released:
+                await self.acquire_slot(agent_id)
 
         with self._lock:
             self._wait_specs.pop(agent_id, None)
@@ -740,7 +919,12 @@ class AgentCoordinator:
                 self._persist_locked()
             messages = self.drain_inbox(agent_id)
             agents = [n.to_dict() for n in self._nodes.values()]
-        return {"timed_out": timed_out, "messages": messages, "agents": agents}
+        return {
+            "timed_out": timed_out,
+            "messages": messages,
+            "agents": agents,
+            "findings": self._findings_summary(),
+        }
 
     def _collect_descendants_locked(self, root_agent_id: str) -> list[str]:
         children_by_parent: dict[str, list[str]] = {}
@@ -832,6 +1016,13 @@ class AgentCoordinator:
         if agents:
             status_bits = [f"{a['agent_id']}({a['role']}): {a['status']}" for a in agents]
             lines.append("Agent Graph: " + ", ".join(status_bits))
+        findings = wake_payload.get("findings") or []
+        if findings:
+            f_bits = [
+                f"{f.get('report_id')} [{str(f.get('severity') or '').upper()}] {f.get('title')}"
+                for f in findings
+            ]
+            lines.append(f"Filed Findings ({len(findings)}): " + "; ".join(f_bits))
         lines.append(
             "Decide next action: reconcile threat model/coverage, spawn follow-up specialists, "
             "wait again via `wait_for_agents`, or conclude with `finish_scan` / `agent_finish`."

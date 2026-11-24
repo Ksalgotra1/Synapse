@@ -8,6 +8,7 @@ import logging
 import os
 import time
 import urllib.request
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 
@@ -15,6 +16,7 @@ from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
+    import httpx
     from caido_sdk_client import Client
     from caido_sdk_client import Client as CaidoClient
     from caido_sdk_client.types import ConnectionInfoInput
@@ -73,9 +75,34 @@ def _login_as_guest() -> str:
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=10) as resp:  # nosec B310  # noqa: S310
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(req, timeout=10) as resp:  # nosec B310
         payload = json.loads(resp.read())
     return str(payload["data"]["loginAsGuest"]["token"]["accessToken"])
+
+
+def make_http_client(
+    *,
+    timeout: float = 15.0,
+    verify: str | bool | None = None,
+    follow_redirects: bool = False,
+    **kwargs: Any,
+) -> httpx.Client:
+    """Return a synchronous ``httpx.Client`` pinned to Caido (ignores ``NO_PROXY``)."""
+    import httpx as httpx_mod
+
+    ca_path = "/app/certs/ca.crt"
+    resolved_verify: str | bool = (
+        verify if verify is not None else (ca_path if Path(ca_path).exists() else True)
+    )
+    return httpx_mod.Client(
+        proxy=caido_url(),
+        trust_env=False,
+        verify=resolved_verify,
+        timeout=timeout,
+        follow_redirects=follow_redirects,
+        **kwargs,
+    )
 
 
 async def _new_client() -> Client:
@@ -784,6 +811,7 @@ __all__ = [
     "get_client",
     "list_requests",
     "list_sitemap",
+    "make_http_client",
     "parse_raw_request",
     "parse_raw_response",
     "repeat_request",

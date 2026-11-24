@@ -92,7 +92,9 @@ class ToolCapabilityFlags:
             "report_read_tools": self.has_report_read,
             "report_update_tools": self.has_report_update,
             "dependency_reporting_tools": self.has_dependency_reporting,
+            "notes_tools": self.has_notes,
             "web_search_tools": self.has_web_search,
+            "filesystem_tools": self.has_filesystem,
         }
 
     def to_prompt_context(self) -> dict[str, bool]:
@@ -109,10 +111,11 @@ def resolve_tool_flags(
 ) -> ToolCapabilityFlags:
     """Derive ``ToolCapabilityFlags`` from registered tool names or default core capabilities."""
     if available_tools is None:
+        has_fs = role in ("CORE", "BREACH")
         return ToolCapabilityFlags(
             has_shell=True,
-            has_filesystem=(role != "GATE"),
-            has_view_image=(role != "GATE"),
+            has_filesystem=has_fs,
+            has_view_image=has_fs,
             has_proxy=True,
             has_coverage=bool(coverage_tools) if coverage_tools is not None else False,
         )

@@ -603,7 +603,7 @@ async def test_web_search_and_wait_for_user_and_agent_graph_guardrails(
     )
     assert "Invalid JSON input" in nested_core_raw or "CORE" in nested_core_raw
 
-    # Forces inherit_context=False on MEND/GATE even when caller requests True.
+    # Forces inherit_context=False on MEND/GATE and cross-role CORE -> BREACH spawns.
     mend_spawn = json.loads(
         await create_agent.on_invoke_tool(
             gctx,
@@ -621,6 +621,24 @@ async def test_web_search_and_wait_for_user_and_agent_graph_guardrails(
     assert mend_spawn["success"] is True
     assert mend_spawn["inherit_context"] is False
     assert mend_spawn["forced_isolated"] is True
+    assert coord.spawned[-1]["inherit_context"] is False
+
+    cross_breach_spawn = json.loads(
+        await create_agent.on_invoke_tool(
+            gctx,
+            json.dumps(
+                {
+                    "name": "BREACH Hunter",
+                    "task": "Audit routes",
+                    "role": "BREACH",
+                    "inherit_context": True,
+                }
+            ),
+        )
+    )
+    assert cross_breach_spawn["success"] is True
+    assert cross_breach_spawn["inherit_context"] is False
+    assert cross_breach_spawn["forced_isolated"] is True
     assert coord.spawned[-1]["inherit_context"] is False
 
     # Cannot finish_scan while running children exist.
@@ -703,3 +721,15 @@ def test_build_mission_tools_role_and_flag_composition() -> None:
 
     gate_names = {t.name for t in build_mission_tools(role="GATE")}
     assert gate_names == {"get_report", "list_reports", "submit_gate_verdict"}
+
+
+def test_create_vulnerability_report_schema_excludes_fix_fields() -> None:
+    create_defs = create_vulnerability_report.params_json_schema.get("$defs") or {}
+    loc_props = create_defs["FindingCodeLocationInput"]["properties"]
+    assert "fix_after" not in loc_props
+    assert "fix_before" not in loc_props
+
+    update_defs = update_vulnerability_report.params_json_schema.get("$defs") or {}
+    update_props = update_defs["CodeLocationInput"]["properties"]
+    assert "fix_after" in update_props
+    assert "fix_before" in update_props

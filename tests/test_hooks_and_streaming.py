@@ -11,6 +11,7 @@ import httpx
 import litellm
 from agents import RunContextWrapper
 from agents.models.interface import Model, ModelProvider
+from agents.tool_context import ToolContext
 from openai.types.responses import (
     Response,
     ResponseCompletedEvent,
@@ -22,9 +23,10 @@ from openai.types.responses import (
 )
 from openai.types.responses.response_usage import InputTokensDetails, OutputTokensDetails
 
-from synapse.agent.factory import build_synapse_agent
+from synapse.agent.factory import _configure_shell_tools, build_synapse_agent
 from synapse.config.models import DEFAULT_MODEL_RETRY, is_responses_api_model
 from synapse.config.settings import LlmSettings, Settings
+from synapse.core.agents import AgentCoordinator
 from synapse.core.execution import AgentRunContext, _salvage_stream_to_session, run_agent_loop
 from synapse.core.hooks import (
     BudgetExceededError,
@@ -36,9 +38,13 @@ from synapse.core.hooks import (
 from synapse.core.inputs import make_model_settings
 from synapse.core.sessions import create_agent_session
 from synapse.llm.request_log import TokenCostLedger
+from synapse.report.state import ReportState
 from synapse.server.app import create_app
 from synapse.server.events import MissionEventBus
 from synapse.server.manager import MissionManager
+from synapse.tools.agents_graph import finish_scan, stop_agent
+from synapse.tools.blackboard import CoverageStore
+from synapse.tools.reporting import create_vulnerability_report, list_reports
 from tests.test_remediation_pipeline import _LocalFsSandboxSession
 
 
@@ -563,3 +569,247 @@ async def test_fastapi_pause_resume_and_budget_endpoints(tmp_path: Path) -> None
                 break
             await asyncio.sleep(0.02)
         assert detail["status"] == "completed"
+
+
+async def test_coordinator_reserve_guard_stop_snapshot_and_finish_scan_reconcile(
+    tmp_path: Path,
+) -> None:
+    run_dir = tmp_path / "run_reconcile"
+    report_state = ReportState(run_dir, run_id="run-reconcile")
+    coverage_store = CoverageStore(run_dir)
+    ledger = TokenCostLedger()
+    ctrl = MissionBudgetController(max_budget_usd=5.0, budget_policy="stop")
+
+    coord = AgentCoordinator(
+        run_id="run-reconcile",
+        run_dir=run_dir,
+        settings=Settings(),
+        report_state=report_state,
+        coverage_store=coverage_store,
+        ledger=ledger,
+        budget_controller=ctrl,
+        session_bundle={"session": _LocalFsSandboxSession(tmp_path / "ws", tmp_path / "sc")},
+    )
+    root_sess = create_agent_session(run_dir, "core-root")
+    coord.register_root(
+        agent_id="core-root",
+        name="SYNAPSE Core",
+        role="CORE",
+        task="Orchestrate",
+        session=root_sess,
+    )
+
+    core_ctx_map = {
+        "agent_id": "core-root",
+        "agent_name": "SYNAPSE Core",
+        "role": "CORE",
+        "coordinator": coord,
+        "report_state": report_state,
+        "coverage_store": coverage_store,
+    }
+
+    # Simulate CORE checking reports while none are filed yet.
+    initial_reports = json.loads(
+        await list_reports.on_invoke_tool(
+            ToolContext(
+                context=core_ctx_map,
+                tool_name="list_reports",
+                tool_call_id="c_lr_1",
+                tool_arguments="{}",
+            ),
+            "{}",
+        )
+    )
+    assert initial_reports["count"] == 0
+
+    # Spawn one child while under reserve, then push spend past 90% ($4.50).
+    child = await coord.spawn_child(parent_id="core-root", name="worker-1", task="Check")
+    ledger.record(model="gpt-5", input_tokens=2_300_000, cached_input_tokens=0, output_tokens=0)
+
+    try:
+        await coord.spawn_child(parent_id="core-root", name="worker-2", task="Too late")
+        raise AssertionError("Expected spawn_child to reject past 90% budget reserve")
+    except RuntimeError as exc:
+        assert "90%" in str(exc)
+        assert "worker-2" in str(exc)
+
+    # File a finding on behalf of a child after CORE's earlier list_reports() call.
+    finding_payload = json.dumps(
+        {
+            "title": "Public debug passwords",
+            "description": "Plaintext creds exposed",
+            "impact": "Account takeover",
+            "target": "http://127.0.0.1:5000",
+            "technical_analysis": "No auth check on debug route.",
+            "poc_description": "GET /_debug",
+            "poc_script_code": "curl http://127.0.0.1:5000/_debug",
+            "remediation_steps": "Remove route",
+            "cvss_breakdown": {
+                "attack_vector": "N",
+                "attack_complexity": "L",
+                "privileges_required": "N",
+                "user_interaction": "N",
+                "scope": "U",
+                "confidentiality": "H",
+                "integrity": "N",
+                "availability": "N",
+            },
+            "counterevidence": "Tested authenticated vs unauthenticated.",
+            "confidence": "high",
+            "confidence_rationale": "Direct credential disclosure.",
+            "severity_change_conditions": "N/A",
+        }
+    )
+    filed = json.loads(
+        await create_vulnerability_report.on_invoke_tool(
+            ToolContext(
+                context={
+                    "agent_id": child.agent_id,
+                    "agent_name": child.name,
+                    "role": "BREACH",
+                    "report_state": report_state,
+                },
+                tool_name="create_vulnerability_report",
+                tool_call_id="c_rep_1",
+                tool_arguments=finding_payload,
+            ),
+            finding_payload,
+        )
+    )
+    assert filed["report_id"] == "vuln-0001"
+
+    # stop_agent returns current ledger snapshot so parent immediately sees filed findings.
+    stop_args = json.dumps({"agent_id": child.agent_id, "reason": "Budget closeout"})
+    stop_res = json.loads(
+        await stop_agent.on_invoke_tool(
+            ToolContext(
+                context=core_ctx_map,
+                tool_name="stop_agent",
+                tool_call_id="c_stop_1",
+                tool_arguments=stop_args,
+            ),
+            stop_args,
+        )
+    )
+    assert stop_res["success"] is True
+    assert stop_res["findings_count"] == 1
+    assert stop_res["report_ids"] == ["vuln-0001"]
+
+    # Calling finish_scan before refreshing list_reports() catches stale snapshot once.
+    stale_args = json.dumps({"executive_summary": "No findings."})
+    stale_fin = json.loads(
+        await finish_scan.on_invoke_tool(
+            ToolContext(
+                context=core_ctx_map,
+                tool_name="finish_scan",
+                tool_call_id="c_fin_1",
+                tool_arguments=stale_args,
+            ),
+            stale_args,
+        )
+    )
+    assert stale_fin["success"] is False
+    assert "vuln-0001" in stale_fin["error"]
+
+    refreshed = json.loads(
+        await list_reports.on_invoke_tool(
+            ToolContext(
+                context=core_ctx_map,
+                tool_name="list_reports",
+                tool_call_id="c_lr_2",
+                tool_arguments="{}",
+            ),
+            "{}",
+        )
+    )
+    assert refreshed["count"] == 1
+
+    ok_args = json.dumps({"executive_summary": "Verified 1 HIGH finding."})
+    ok_fin = json.loads(
+        await finish_scan.on_invoke_tool(
+            ToolContext(
+                context=core_ctx_map,
+                tool_name="finish_scan",
+                tool_call_id="c_fin_2",
+                tool_arguments=ok_args,
+            ),
+            ok_args,
+        )
+    )
+    assert ok_fin["success"] is True
+    assert ok_fin["findings_count"] == 1
+    assert ok_fin["report_ids"] == ["vuln-0001"]
+
+    wakeup_txt = AgentCoordinator.format_wakeup_prompt(
+        {
+            "timed_out": False,
+            "messages": [],
+            "agents": [],
+            "findings": [{"report_id": "vuln-0001", "severity": "high", "title": "Debug leak"}],
+        }
+    )
+    assert "Filed Findings (1): vuln-0001 [HIGH] Debug leak" in wakeup_txt
+    root_sess.close()
+
+
+def test_make_model_settings_reasoning_summary_config() -> None:
+    default_ms = make_model_settings(Settings(), model_name="gpt-5")
+    assert default_ms.reasoning is not None
+    assert default_ms.reasoning.summary == "detailed"
+
+    concise_cfg = Settings(llm=LlmSettings(model="gpt-5", reasoning_summary="concise"))
+    concise_ms = make_model_settings(concise_cfg, model_name="gpt-5")
+    assert concise_ms.reasoning is not None
+    assert concise_ms.reasoning.summary == "concise"
+
+
+async def test_configure_shell_tools_rewrites_abs_workdir_and_catches_value_error(
+    tmp_path: Path,
+) -> None:
+    from types import SimpleNamespace
+
+    from agents import FunctionTool
+
+    seen_payloads: list[dict[str, Any]] = []
+    raise_value_error = False
+
+    async def _fake_exec(_ctx: Any, raw: str) -> str:
+        seen_payloads.append(json.loads(raw))
+        if raise_value_error:
+            raise ValueError("manifest path must be relative: rel-bad")
+        return "Process exited with code 0\nOutput:\nok"
+
+    exec_tool = FunctionTool(
+        name="exec_command",
+        description="exec",
+        params_json_schema={"type": "object", "properties": {}},
+        on_invoke_tool=_fake_exec,
+        strict_json_schema=False,
+    )
+    toolset = SimpleNamespace(exec_command=exec_tool, write_stdin=None)
+    _configure_shell_tools(toolset, context_settings=Settings().context)  # type: ignore[arg-type]
+
+    res1 = await exec_tool.on_invoke_tool(
+        ToolContext(
+            context={},
+            tool_name="exec_command",
+            tool_call_id="c-abs-wd",
+            tool_arguments="{}",
+        ),
+        json.dumps({"cmd": "pytest -q", "workdir": "/tmp/vampi-reset test"}),
+    )
+    assert "ok" in res1
+    assert "workdir" not in seen_payloads[0]
+    assert seen_payloads[0]["cmd"] == "cd '/tmp/vampi-reset test' && pytest -q"
+
+    raise_value_error = True
+    res2 = await exec_tool.on_invoke_tool(
+        ToolContext(
+            context={},
+            tool_name="exec_command",
+            tool_call_id="c-val-err",
+            tool_arguments="{}",
+        ),
+        json.dumps({"cmd": "pwd", "workdir": "bad/rel"}),
+    )
+    assert res2 == "exec_command error: manifest path must be relative: rel-bad"

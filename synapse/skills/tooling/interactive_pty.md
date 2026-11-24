@@ -12,6 +12,7 @@ In SYNAPSE, **BREACH agents inspect mounted repositories directly and boot targe
 
 `exec_command` runs each command inside a **fresh non-interactive pipe shell** by default. Calling `write_stdin` on a default (non-TTY) call or on an already-exited command immediately fails (`"stdin is not available"`).
 - **One-shot commands (grep, SAST, pytest, curl, short Python scripts):** `exec_command(cmd="...")` (default `tty=False`).
+- **Working in `/tmp/` scratch dirs:** Omit `workdir` (or prefix `cd /tmp/... &&` inside `cmd`) — `workdir` only resolves workspace-relative paths inside `/workspace`.
 - **Servers, interactive CLIs, REPLs, `sqlmap` prompts, `pdb`/`gdb`, netcat listeners:** ALWAYS pass `tty=True`:
   ```python
   # 1. Start long-running server inside PTY -> returns session_id
@@ -26,6 +27,10 @@ In SYNAPSE, **BREACH agents inspect mounted repositories directly and boot targe
   ```
 
 ## Systematic White-Box Application Bring-Up
+
+### Pre-Boot Step: Check Shared Notes Before Installing or Booting
+- {% if notes_tools %}Call `list_notes()` first.{% else %}Check shared team notes first.{% endif %} If a sibling agent already booted a healthy local instance and recorded its base URL, port, virtualenv/runtime path, and seeded test accounts, **reuse that live instance** rather than spinning up a second virtualenv or colliding on default ports (only launch a separate isolated port if a destructive probe requires dedicated DB state).
+- If you are the first specialist booting the target (or creating a separate destructive test instance), immediately publish its URL, port, venv path, PTY `session_id`, and seeded non-admin credentials {% if notes_tools %}via `create_note(category="environment")`{% else %}in shared notes{% endif %}.
 
 ### Phase 1: Inspect Project Manifests & Compose Files Before Installing Anything
 Inspect root configs in one read batch rather than guessing entrypoints:
@@ -46,7 +51,7 @@ Read `docker-compose.yml` carefully even though Docker-in-Docker is disabled ins
 Remember `/workspace/<repo>/.git` is mounted read-only to protect repository history, and shared `/app/.venv` belongs to SYNAPSE runtime tools:
 
 1. **Create a temporary runtime `.env` or export vars directly in the PTY command:** Never commit secrets or scratch config files inside `/workspace`. Set clean test defaults in PTY shell commands (e.g., `SECRET_KEY=local-test-secret DATABASE_URL=sqlite:////tmp/target.db`).
-2. **Isolate Python dependencies when needed:** If `/workspace/<repo>` needs packages absent from `/app/.venv`, create `/tmp/target-venv` instead of overwriting `/app/.venv` packages:
+2. **Isolate Python dependencies when needed:** If `/workspace/<repo>` needs packages absent from `/app/.venv`, create `/tmp/target-venv` instead of overwriting `/app/.venv` packages. System `python3` remains Kali's latest interpreter (ideal for modern repos), while pre-cached side-by-side LTS interpreters (`3.11`, `3.12`) are installed offline under `UV_PYTHON_INSTALL_DIR=/opt/uv-python` (`uv python list --only-installed`); when a repo pins legacy wheels incompatible with system Python, immediately run `uv venv --python 3.12 /tmp/target-venv` (or `3.11`) with zero network downloads:
    ```bash
    uv venv /tmp/target-venv && uv pip install --python /tmp/target-venv/bin/python -r /workspace/<repo>/requirements.txt
    ```
@@ -69,10 +74,11 @@ Wait for socket readiness cleanly before spraying requests:
 
 ```bash
 ss -lntp | grep 8000
-env NO_PROXY= no_proxy= curl -fsS -i --proxy http://127.0.0.1:48080 http://127.0.0.1:8000/
+caido-curl -fsS -i http://127.0.0.1:8000/
+# Equivalent explicit form: env NO_PROXY= no_proxy= curl -fsS -i --proxy http://127.0.0.1:48080 http://127.0.0.1:8000/
 ```
 
-**CRITICAL CAIDO CHECK:** Look for `NO_PROXY=`: without clearing `NO_PROXY`, loopback requests to `127.0.0.1:8000` skip Caido completely and receive no `request_id`s! Confirm your health check appears via `list_requests` before starting exploitation.
+**CRITICAL CAIDO CHECK:** Use `caido-curl` (or clear `NO_PROXY`): without bypassing `NO_PROXY=localhost,127.0.0.1`, loopback requests to `127.0.0.1:8000` skip Caido completely and receive no `request_id`s! Confirm your health check appears via `list_requests` before starting exploitation.
 
 Next, **seed two distinct non-admin test principals (Principal A & Principal B)** via the app's real signup/login HTTP APIs through Caido so tokens, cookies, CSRF tokens, and created object IDs exist in Caido's ledger! If registration emails verification tokens to an unconfigured SMTP host, inspect the app's PTY stdout logs, debug mailer output, or local SQLite DB (`sqlite3 /tmp/target.db "SELECT * FROM users;"`) to complete activation cleanly.
 
@@ -113,13 +119,13 @@ Do **not** waste 25 turns fighting proprietary cloud KMS/SaaS dependencies or mi
 After booting cleanly in PTY #1, open an isolated non-TTY script or second check to verify persistence & seed at least two isolated principals (`user_a`, `user_b`):
 
 ```bash
-# Always probe loopback through Caido cleanly (`env NO_PROXY=`) so baseline auth tokens record!
-env NO_PROXY= curl -fsS -X POST http://127.0.0.1:8000/api/auth/register \
-  --proxy http://127.0.0.1:48080 -H "Content-Type: application/json" \
+# Always probe loopback through Caido cleanly (`caido-curl` or `env NO_PROXY=`) so baseline auth tokens record!
+caido-curl -fsS -X POST http://127.0.0.1:8000/api/auth/register \
+  -H "Content-Type: application/json" \
   -d '{"email":"alice@test.local","password":"Password123!"}'
 
-env NO_PROXY= curl -fsS -X POST http://127.0.0.1:8000/api/auth/register \
-  --proxy http://127.0.0.1:48080 -H "Content-Type: application/json" \
+caido-curl -fsS -X POST http://127.0.0.1:8000/api/auth/register \
+  -H "Content-Type: application/json" \
   -d '{"email":"bob@test.local","password":"Password123!"}'
 ```
 

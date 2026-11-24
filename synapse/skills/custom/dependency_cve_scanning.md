@@ -35,15 +35,14 @@ mkdir -p "$ART"
 trivy version --format json 2>/dev/null | tee "$ART/trivy-version.json"
 # inspect .VulnerabilityDB.UpdatedAt / NextUpdate
 
-# Lockfile/manifest -> known-CVE matching. Try a best-effort DB refresh first so a
-# sandbox with egress gets the freshest CVEs; if the update fails, fall back to the
-# cached DB instead of failing the scan. --offline-scan keeps per-package advisory
-# lookups offline.
+# Lockfile/manifest -> known-CVE matching. Use the pre-seeded offline vulnerability
+# DB (TRIVY_CACHE_DIR=/home/pentester/.cache/trivy) first so scoped/air-gapped sandboxes
+# generate zero blocked registry egress; fall back to refreshing the DB only if missing.
 # --list-all-pkgs includes the package graph (Relationship + DependsOn) needed
 # to attribute transitive CVEs to the direct dependency that introduces them.
-trivy fs --scanners vuln --timeout 30m --offline-scan --list-all-pkgs \
+trivy fs --scanners vuln --timeout 30m --offline-scan --skip-db-update --skip-check-update --skip-version-check --disable-telemetry --list-all-pkgs \
   --format json --output "$ART/trivy-sca.json" . \
-  || trivy fs --scanners vuln --timeout 30m --offline-scan --skip-db-update --list-all-pkgs \
+  || trivy fs --scanners vuln --timeout 30m --offline-scan --skip-version-check --disable-telemetry --list-all-pkgs \
        --format json --output "$ART/trivy-sca.json" . \
   || true
 ```

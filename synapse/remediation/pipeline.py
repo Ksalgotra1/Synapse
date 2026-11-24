@@ -36,7 +36,7 @@ from synapse.remediation.scratch import (
 from synapse.report.writer import atomic_write_json
 from synapse.runtime.egress_policy import offline_policy
 from synapse.tools.agents_graph import extract_gate_verdict_json
-from synapse.tools.blackboard import CoverageStore
+from synapse.tools.blackboard import CoverageStore, NotesStore
 from synapse.tools.registry import build_mission_tools
 from synapse.tools.threat_model import ThreatModelStore
 
@@ -360,6 +360,7 @@ async def _run_single_attempt(
     finding: Mapping[str, Any],
     scratch_info: ScratchWorkspaceInfo,
     last_attempt: RemediationAttempt | None,
+    environment_notes: Sequence[Mapping[str, Any]] | None = None,
     mend_id: str,
     mend_agent: Any,
     mend_session: SQLiteSession,
@@ -378,7 +379,7 @@ async def _run_single_attempt(
     run_as: str | None,
 ) -> tuple[RemediationAttempt | None, DiffCaptureResult | None, str, str | None]:
     mend_input = (
-        build_mend_prompt(finding, scratch_info)
+        build_mend_prompt(finding, scratch_info, environment_notes=environment_notes)
         if attempt_num == 1 or last_attempt is None
         else build_mend_retry_prompt(last_attempt, scratch_info)
     )
@@ -503,6 +504,11 @@ async def _run_single_attempt(
     return attempt_rec, pre_capture, mend_summary, None
 
 
+def _load_environment_notes(run_dir: Any) -> list[dict[str, Any]]:
+    notes = NotesStore(run_dir).list_notes(category="environment")
+    return sorted(notes, key=lambda item: str(item.get("created_at") or ""))
+
+
 async def remediate_finding(
     report_id: str,
     *,
@@ -537,6 +543,7 @@ async def remediate_finding(
     active_req_logger = request_logger or RequestLogger(report_state.run_dir)
     effective_model = (model_name or cfg.llm.model_for_role("MEND") or DEFAULT_MODEL).strip()
     active_pool = key_pool or KeyPoolManager(cfg.llm.resolved_api_keys(effective_model))
+    env_notes = _load_environment_notes(report_state.run_dir)
 
     mounts = workspace_mounts if workspace_mounts is not None else report_state.workspace_mounts
     workspace_subdir = resolve_workspace_subdir_for_finding(finding, mounts)
@@ -587,6 +594,7 @@ async def remediate_finding(
                 finding=finding,
                 scratch_info=scratch_info,
                 last_attempt=last_attempt,
+                environment_notes=env_notes,
                 mend_id=mend_id,
                 mend_agent=mend_agent,
                 mend_session=mend_session,

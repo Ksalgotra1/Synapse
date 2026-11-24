@@ -155,6 +155,16 @@ def load_skill(
         results.append(entry)
 
     payload: dict[str, Any] = {"success": True, "role": role, "results": results}
+    coordinator = inner.get("coordinator")
+    agent_id = inner.get("agent_id")
+    loaded_skill_names = sorted(s for s in loaded if "::" not in s)
+    if (
+        loaded_skill_names
+        and coordinator is not None
+        and agent_id
+        and hasattr(coordinator, "record_loaded_skills")
+    ):
+        coordinator.record_loaded_skills(str(agent_id), loaded_skill_names)
     if len(results) == 1:
         single = results[0]
         payload["skill"] = single["skill"]
