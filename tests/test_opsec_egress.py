@@ -369,6 +369,101 @@ async def test_egress_gateway_http_connect_host_mismatch_rebinding_and_control(
         await asyncio.gather(*echo_tasks, return_exceptions=True)
 
 
+async def test_run_synapse_scan_drains_egress_blocked_events(tmp_path: Path) -> None:
+    from agents.models.interface import Model, ModelProvider
+    from openai.types.responses import (
+        Response,
+        ResponseCompletedEvent,
+        ResponseFunctionToolCall,
+        ResponseOutputItemDoneEvent,
+    )
+
+    from synapse.core.runner import run_synapse_scan
+    from tests.test_remediation_pipeline import _LocalFsSandboxSession
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "app.py").write_text("print('hi')\n", encoding="utf-8")
+
+    class _FakeEgressClient:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def drain_blocked(self) -> list[dict[str, Any]]:
+            self.calls += 1
+            if self.calls == 1:
+                return [
+                    {
+                        "seq": 1,
+                        "host": "releases.astral.sh",
+                        "port": 443,
+                        "reason": "domain_not_allowlisted",
+                    }
+                ]
+            return []
+
+    class _FinishModel(Model):
+        async def get_response(self, *args: Any, **kwargs: Any) -> Any:
+            raise NotImplementedError
+
+        async def stream_response(self, *args: Any, **kwargs: Any) -> Any:
+            call = ResponseFunctionToolCall(
+                id="fc_fin",
+                call_id="call_fin_eg",
+                name="agent_finish",
+                arguments=json.dumps({"summary": "Done", "findings_count": 0}),
+                type="function_call",
+            )
+            resp = Response.model_construct(
+                id="r1",
+                created_at=1.0,
+                model="gpt-5",
+                object="response",
+                output=[call],
+                parallel_tool_calls=False,
+                tool_choice="auto",
+                tools=[],
+                usage={"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+            )
+            yield ResponseOutputItemDoneEvent(
+                type="response.output_item.done", item=call, output_index=0, sequence_number=0
+            )
+            yield ResponseCompletedEvent(
+                type="response.completed", response=resp, sequence_number=1
+            )
+
+    class _Provider(ModelProvider):
+        def get_model(self, model_name: str | None) -> Model:
+            return _FinishModel()
+
+    run_dir = tmp_path / "run_egress_drain"
+    fake_egress = _FakeEgressClient()
+    res = await run_synapse_scan(
+        targets=[{"type": "local_code", "original": str(repo), "workspace_subdir": "repo"}],
+        run_dir=run_dir,
+        run_id="run-egress-drain",
+        role="BREACH",
+        single_agent=True,
+        settings=Settings(),
+        provider=_Provider(),
+        session_bundle={
+            "session": _LocalFsSandboxSession(tmp_path / "ws", tmp_path / "sc"),
+            "egress_client": fake_egress,
+            "caido_client": None,
+        },
+    )
+    assert res.status == "completed"
+    events = [
+        json.loads(ln)
+        for ln in (run_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()
+        if ln.strip()
+    ]
+    blocked_events = [e for e in events if e.get("type") == "egress_blocked"]
+    assert len(blocked_events) == 1
+    assert blocked_events[0]["role"] == "EGRESS"
+    assert blocked_events[0]["data"]["host"] == "releases.astral.sh"
+
+
 @pytest.mark.docker
 async def test_docker_scoped_egress_zero_caps_and_zero_leaks(
     tmp_path: Path,
@@ -471,3 +566,53 @@ async def test_docker_scoped_egress_zero_caps_and_zero_leaks(
 
     assert _docker_containers_for_image() == before_containers
     assert _synapse_internal_networks() == before_nets
+
+
+async def test_host_gateway_allows_ipv6_ula_prefers_ipv4_and_blocks_imds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    loop = asyncio.get_running_loop()
+    dns_records: dict[str, list[Any]] = {
+        "host.docker.internal": [
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("fdc4:f303:9324::254", 3000, 0, 0)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.168.65.254", 3000)),
+        ],
+        "evil.example": [
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("fdc4:f303:9324::254", 443, 0, 0)),
+        ],
+    }
+
+    async def _fake_getaddrinfo(host: Any, port: Any, **_kwargs: Any) -> list[Any]:
+        return dns_records[str(host)]
+
+    monkeypatch.setattr(loop, "getaddrinfo", _fake_getaddrinfo)
+    policy = EgressPolicy(
+        mode="scoped",
+        allowed_domains=["evil.example"],
+        allowed_host_ports=["host.docker.internal:3000"],
+    )
+
+    fam, ip = await egress_gateway.resolve_and_validate_ip("host.docker.internal", 3000, policy)
+    assert (fam, ip) == (socket.AF_INET, "192.168.65.254")
+
+    dns_records["host.docker.internal"] = [
+        (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("fdc4:f303:9324::254", 3000, 0, 0)),
+    ]
+    fam_v6, ip_v6 = await egress_gateway.resolve_and_validate_ip(
+        "host.docker.internal", 3000, policy
+    )
+    assert (fam_v6, ip_v6) == (socket.AF_INET6, "fdc4:f303:9324::254")
+
+    for bad_addr in (
+        (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("fe80::1", 3000, 0, 0)),
+        (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", 3000)),
+    ):
+        dns_records["host.docker.internal"] = [bad_addr]
+        with pytest.raises(
+            egress_gateway.EgressBlockedError,
+            match="forbidden_metadata_or_link_local",
+        ):
+            await egress_gateway.resolve_and_validate_ip("host.docker.internal", 3000, policy)
+
+    with pytest.raises(egress_gateway.EgressBlockedError, match="private_network_blocked"):
+        await egress_gateway.resolve_and_validate_ip("evil.example", 443, policy)

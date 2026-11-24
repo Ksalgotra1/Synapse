@@ -18,38 +18,46 @@ By design, `/etc/environment` and `/etc/profile.d/proxy.sh` export:
 - `HTTP_PROXY=http://127.0.0.1:48080`
 - `HTTPS_PROXY=http://127.0.0.1:48080`
 - `ALL_PROXY=http://127.0.0.1:48080`
-- `NO_PROXY=localhost,127.0.0.1` (prevents Caido's own GraphQL SDK calls from looping through Caido infinitely!)
+- `NO_PROXY=localhost,127.0.0.1` (prevents headless Chromium's local CDP WebSocket and Python `requests` calls to `:48080` from proxying through Caido — never unset it globally!)
 - `REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt`
 - `SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt`
 - `NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt`
 
 **CRITICAL LOOPBACK RULE FOR WHITE-BOX TESTING:**
 Whenever you test a target booted **inside the same container** on `127.0.0.1:<port>` or `localhost:<port>`, `NO_PROXY=localhost,127.0.0.1` skips the proxy by default — meaning **requests will NOT appear in Caido unless you explicitly override `NO_PROXY`!**
+**This applies to ALL loopback probes — including negative controls (`ruled_out` / `no_issue_found`) — never use `curl --noproxy '*'` or bare `urllib.request.urlopen` on target ports.**
 
-Always clear `NO_PROXY` on loopback verification commands:
+Use the pre-installed `caido-curl` wrapper or `caido_api.make_http_client()`:
 
 ```bash
-# Shell / curl / hurl: route loopback app traffic cleanly through Caido so HTTP History records request_ids
+# Fastest shell 1-liner (pre-installed /usr/local/bin/caido-curl forces --proxy http://127.0.0.1:48080 --noproxy ""):
+caido-curl -fsS -i http://127.0.0.1:8000/api/health
+
+# Explicit shell / hurl forms:
 env NO_PROXY= no_proxy= curl -fsS -i --proxy http://127.0.0.1:48080 http://127.0.0.1:8000/api/health
 env NO_PROXY= no_proxy= hurl --proxy http://127.0.0.1:48080 /tmp/probe.hurl
-
-# Explicit empty --noproxy flag also works for curl:
-curl -sS -i --noproxy "" --proxy http://127.0.0.1:48080 http://127.0.0.1:8000/api/users/1
 ```
 
-In Python (`httpx` / `requests`), disable `trust_env` and bind an explicit proxy URL so local targets go through Caido while Caido GraphQL calls keep working:
+In Python (`httpx` / `urllib`), use `caido_api.make_http_client()` or build an explicit proxy opener so local targets go through Caido while Caido GraphQL calls keep working:
 
 ```python
-import httpx
+from caido_api import make_http_client
 
-with httpx.Client(
-    proxy="http://127.0.0.1:48080",
-    trust_env=False,
-    verify="/app/certs/ca.crt",
-    timeout=15.0,
-) as client:
+with make_http_client() as client:
     r = client.get("http://127.0.0.1:8000/api/users/1", headers={"Authorization": "Bearer TOKEN_B"})
     print("Status:", r.status_code)
+```
+
+For stdlib `urllib` scripts:
+
+```python
+import urllib.request
+
+opener = urllib.request.build_opener(
+    urllib.request.ProxyHandler({"http": "http://127.0.0.1:48080", "https": "http://127.0.0.1:48080"})
+)
+with opener.open("http://127.0.0.1:8000/api/health", timeout=10) as resp:
+    print(resp.status)
 ```
 
 For external HTTPS domains, `HTTP_PROXY` / `HTTPS_PROXY` works out-of-the-box with zero extra flags.

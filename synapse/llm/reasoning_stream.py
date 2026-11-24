@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import re
 import threading
 import time
@@ -29,6 +30,15 @@ _TRANSIENT_TEXT_PATTERNS = (
     "gateway timeout",
 )
 _TRANSIENT_HTTP_CODE_RE = re.compile(r"\b(?:408|429|500|502|503|504|520|522|524|529)\b")
+MAX_RETRY_AFTER_SECONDS = 60.0
+FAIL_FAST_RETRY_AFTER_SECONDS = 300.0
+_QUOTA_EXHAUSTED_PATTERNS = (
+    "usage_limit_reached",
+    "insufficient_quota",
+    "auth_unavailable",
+    "billing_hard_limit_reached",
+    "exceeded your current quota",
+)
 _POLICY_TEXT_PATTERNS = (
     "content_policy",
     "content policy",
@@ -214,39 +224,8 @@ def _status_code_from_exc(exc: BaseException) -> int | None:
     return resp_status if isinstance(resp_status, int) else None
 
 
-def is_transient_model_error(exc: BaseException) -> bool:
-    """Return True for retryable HTTP transport, timeout, 429, or 5xx LLM failures."""
-    for item in _iter_exc_chain(exc):
-        if isinstance(
-            item,
-            httpx.RequestError | httpx.TimeoutException | TimeoutError | ConnectionError,
-        ):
-            return True
-        status = _status_code_from_exc(item)
-        if status in _TRANSIENT_STATUS_CODES:
-            return True
-        type_name = type(item).__name__.lower()
-        if any(
-            token in type_name
-            for token in (
-                "ratelimit",
-                "apiconnection",
-                "apitimeout",
-                "internalserver",
-                "serviceunavailable",
-            )
-        ):
-            return True
-        msg = str(item).lower()
-        if _TRANSIENT_HTTP_CODE_RE.search(msg) or any(
-            pattern in msg for pattern in _TRANSIENT_TEXT_PATTERNS
-        ):
-            return True
-    return False
-
-
-def extract_retry_after(exc: BaseException, *, default: float = 5.0) -> float:
-    """Parse ``Retry-After`` seconds from an HTTP 429 error, clamped to ``[0.5, 120.0]``."""
+def raw_retry_after_seconds(exc: BaseException) -> float | None:
+    """Extract an unclamped ``Retry-After`` delay in seconds from exception headers or text."""
     for item in _iter_exc_chain(exc):
         response = getattr(item, "response", None)
         headers = getattr(response, "headers", None) if response is not None else None
@@ -254,20 +233,70 @@ def extract_retry_after(exc: BaseException, *, default: float = 5.0) -> float:
             for key in ("retry-after", "Retry-After"):
                 val = headers.get(key)
                 if val is not None:
-                    try:
-                        return min(120.0, max(0.5, float(str(val).strip())))
-                    except ValueError:
-                        pass
+                    with contextlib.suppress(ValueError):
+                        return float(str(val).strip())
             val_ms = headers.get("retry-after-ms") or headers.get("Retry-After-Ms")
             if val_ms is not None:
-                try:
-                    return min(120.0, max(0.5, float(str(val_ms).strip()) / 1000.0))
-                except ValueError:
-                    pass
+                with contextlib.suppress(ValueError):
+                    return float(str(val_ms).strip()) / 1000.0
         match = _RETRY_AFTER_NUM_RE.search(str(item))
         if match:
-            return min(120.0, max(0.5, float(match.group(1))))
-    return min(120.0, max(0.5, default))
+            return float(match.group(1))
+    return None
+
+
+def is_quota_or_auth_exhausted(exc: BaseException) -> bool:
+    """Return True when upstream quota, billing, or auth availability is exhausted."""
+    for item in _iter_exc_chain(exc):
+        parts = (
+            str(item),
+            str(getattr(item, "code", "") or ""),
+            str(getattr(item, "body", "") or ""),
+        )
+        combined = " ".join(parts).lower()
+        if any(pattern in combined for pattern in _QUOTA_EXHAUSTED_PATTERNS):
+            return True
+    return False
+
+
+_TRANSIENT_TYPE_TOKENS = (
+    "ratelimit",
+    "apiconnection",
+    "apitimeout",
+    "internalserver",
+    "serviceunavailable",
+)
+
+
+def is_transient_model_error(exc: BaseException) -> bool:
+    """Return True for retryable HTTP transport, timeout, 429, or 5xx LLM failures."""
+    raw_ra = raw_retry_after_seconds(exc)
+    if is_quota_or_auth_exhausted(exc) or (
+        raw_ra is not None and raw_ra > FAIL_FAST_RETRY_AFTER_SECONDS
+    ):
+        return False
+    for item in _iter_exc_chain(exc):
+        type_name = type(item).__name__.lower()
+        msg = str(item).lower()
+        if (
+            isinstance(
+                item,
+                httpx.RequestError | httpx.TimeoutException | TimeoutError | ConnectionError,
+            )
+            or _status_code_from_exc(item) in _TRANSIENT_STATUS_CODES
+            or any(token in type_name for token in _TRANSIENT_TYPE_TOKENS)
+            or _TRANSIENT_HTTP_CODE_RE.search(msg) is not None
+            or any(pattern in msg for pattern in _TRANSIENT_TEXT_PATTERNS)
+        ):
+            return True
+    return False
+
+
+def extract_retry_after(exc: BaseException, *, default: float = 5.0) -> float:
+    """Parse ``Retry-After`` seconds, clamped cleanly to ``[0.5, MAX_RETRY_AFTER_SECONDS]``."""
+    raw = raw_retry_after_seconds(exc)
+    val = default if raw is None else raw
+    return min(MAX_RETRY_AFTER_SECONDS, max(0.5, val))
 
 
 def is_content_policy_error(exc: BaseException) -> bool:

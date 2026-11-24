@@ -102,6 +102,12 @@ What ships and what is reachable is what matters.
 reduces severity — it does not make the finding unreal. Downgrade it;
 do not delete it.
 
+**Benign-query output scope.** Showing that the normal, uninjected query
+only returns public fields (or duplicates another unauthenticated
+listing) does not rule out SQL, NoSQL, LDAP, template, or command
+injection — injection alters the executed query or expression itself to
+read or mutate data outside the benign projection.
+
 {% if coverage_tools %}
 ## Recording Closure
 

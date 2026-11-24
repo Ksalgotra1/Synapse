@@ -130,7 +130,13 @@ Frontend widget constraints are not controls at all.
 because the endpoint is already user-facing, because it's an insert
 rather than a read, or because a later business check appears to limit
 the effect. If attacker input reaches query syntax or selector operators,
-carry it forward and record the later check as counterevidence.
+carry it forward and record the later check as counterevidence. Never
+dismiss or mark raw query interpolation `ruled_out` because the normal,
+uninjected query only returns low-sensitivity or already-public columns:
+`UNION SELECT`, subqueries, error-based extraction, and blind inference
+project arbitrary tables and secret columns through those same output
+slots. When runtime is not yet up, record `needs_follow_up` rather than
+`ruled_out`.
 
 **Structured patch / edit APIs.** For JSON Patch, document edits, and
 config mutations, enumerate the request-selected operations — add,
@@ -180,6 +186,33 @@ and nobody looks.
 **Public webhook / status / callback endpoints.** Enumerate these
 independently from nearby credential bugs whenever they read protected
 objects, trigger jobs, or mutate protected state.
+
+**Lifecycle, setup, reset, and diagnostic endpoints.** Enumerate every
+route mounted on the live router that initializes, seeds, resets, drops
+or truncates databases, dumps config/env diagnostics, or triggers schema
+migrations. Never skip a route because it looks like a convenience or
+test helper — verify authentication, authorization, environment gating,
+and HTTP method safety (`GET` handlers that reset or wipe state expose
+unauthenticated DoS and cross-site triggering).
+
+**Debug-mode error amplification, non-HTML serializer injection, and regex
+backtracking.** Three quiet sinks that generic scanners routinely miss or
+misclassify:
+1. *Verbose debug middleware:* When debug mode is active, do not stop at
+   verifying whether an interactive debugger console enforces a PIN or
+   password. Also probe unhandled exception paths (e.g., valid or forged
+   credentials referencing a missing user record, null/type mismatches,
+   malformed inputs) to prove whether `500` responses expose full stack
+   traces, source lines, locals, or debugger tokens.
+2. *Hand-rolled non-HTML serializers:* When code constructs JSON, XML,
+   YAML, CSV, or HTTP headers via string concatenation, interpolation, or
+   `%`/`.format()`, never dismiss it because `Content-Type` is not
+   `text/html`. Test quote/delimiter breakout to inject arbitrary fields,
+   properties, or values.
+3. *Nested-quantifier regular expressions:* Whenever attacker input
+   reaches a regex containing nested quantifiers or overlapping
+   alternations, safely measure linear-vs-exponential latency scaling
+   (ReDoS) with bounded test strings.
 
 ## Cross-Boundary Inputs
 

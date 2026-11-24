@@ -40,6 +40,7 @@ ROLE_HEX_COLORS: dict[str, tuple[str, str]] = {
     "MEND": ("#818CF8", "#1B1E3B"),
     "GATE": ("#34D399", "#0E2920"),
     "OPERATOR": ("#F59E0B", "#2B200B"),
+    "EGRESS": ("#FB7185", "#3B1219"),
 }
 
 SEVERITY_HEX_COLORS: dict[str, tuple[str, str]] = {

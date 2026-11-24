@@ -26,7 +26,9 @@ DEFAULT_SKILL_TOOL_FLAGS: dict[str, bool] = {
     "report_read_tools": True,
     "report_update_tools": True,
     "dependency_reporting_tools": True,
+    "notes_tools": True,
     "web_search_tools": True,
+    "filesystem_tools": True,
 }
 
 # Cached entries store (mtime_ns, size, inode, frontmatter_dict, body_str).

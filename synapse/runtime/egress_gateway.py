@@ -46,6 +46,7 @@ _HOST_GATEWAY_ALLOWED_CIDRS: tuple[str, ...] = (
     "172.16.0.0/12",
     "192.168.0.0/16",
     "127.0.0.0/8",
+    "fc00::/7",
     "::1/128",
 )
 
@@ -256,7 +257,11 @@ async def _resolve_hostname_checked(
                 f"dns_rebinding_blocked:{block_reason}",
                 resolved_ip=ip_str,
             )
-        if chosen is None:
+        if chosen is None or (
+            norm_host == "host.docker.internal"
+            and chosen[0] == socket.AF_INET6
+            and family == socket.AF_INET
+        ):
             chosen = (family, ip_str)
     if chosen is None:
         raise EgressBlockedError(norm_host, port, "dns_no_records")

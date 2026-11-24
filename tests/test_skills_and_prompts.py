@@ -20,6 +20,10 @@ from synapse.agent.factory import (
 )
 from synapse.agent.prompt import PROMPTS_DIR, render_scope_prompt, render_system_prompt
 from synapse.config.models import CACHE_POINT_MARKER
+from synapse.config.settings import Settings
+from synapse.core.agents import AgentCoordinator
+from synapse.core.sessions import create_agent_session
+from synapse.server.events import MissionEventBus
 from synapse.skills import (
     ALLOWED_SKILL_CATEGORIES_BY_ROLE,
     DEFAULT_SKILL_TOOL_FLAGS,
@@ -959,7 +963,7 @@ def test_prompt_listed_tools_match_real_registered_tools() -> None:
         real_tools = (
             {t.name for t in agent.tools}
             | {"exec_command", "write_stdin"}
-            | ({"apply_patch", "view_image"} if role != "GATE" else set())
+            | ({"apply_patch", "view_image"} if role in ("CORE", "BREACH") else set())
         )
         section = re.search(r"\nTOOLS:\n(.*?)\n</execution_guidelines>", agent.instructions, re.S)
         if role in ("CORE", "BREACH"):
@@ -1053,7 +1057,7 @@ def test_full_mission_tools_match_prompt_listed_tools_across_all_roles() -> None
         real_tools = (
             {t.name for t in agent.tools}
             | {"exec_command", "write_stdin"}
-            | ({"apply_patch", "view_image"} if role != "GATE" else set())
+            | ({"apply_patch", "view_image"} if role in ("CORE", "BREACH") else set())
         )
         section = re.search(
             r"\nTOOLS:\n(.*?)\n</execution_guidelines>",
@@ -1069,3 +1073,226 @@ def test_full_mission_tools_match_prompt_listed_tools_across_all_roles() -> None
         assert len(agent.instructions) < max_chars_by_role[role], (
             f"{role} full-mission prompt too large: {len(agent.instructions)}"
         )
+
+
+async def test_load_skill_syncs_coordinator_and_registers_root_skills(
+    tmp_path: Path,
+) -> None:
+    run_dir = tmp_path / "run_skill_sync"
+    bus = MissionEventBus(run_dir, run_id="run-skill-sync")
+    coord = AgentCoordinator(
+        run_id="run-skill-sync",
+        run_dir=run_dir,
+        settings=Settings(),
+        event_bus=bus,
+    )
+    core_agent = build_synapse_agent(name="SYNAPSE Core", role="CORE", run_as=None)
+    preloaded_core = get_agent_preloaded_skills(core_agent)
+    assert "analysis/severity_calibration" in preloaded_core
+    assert "coordination/root_agent" in preloaded_core
+
+    root_sess = create_agent_session(run_dir, "core-root")
+    coord.register_root(
+        agent_id="core-root",
+        name="SYNAPSE Core",
+        role="CORE",
+        task="Orchestrate",
+        session=root_sess,
+        skills=preloaded_core,
+    )
+    child = await coord.spawn_child(
+        parent_id="core-root",
+        name="breach-sql",
+        task="Check SQLi",
+        skills=["analysis/source_aware_discovery"],
+    )
+
+    res = json.loads(
+        await load_skill.on_invoke_tool(
+            ToolContext(
+                context={
+                    "role": "BREACH",
+                    "agent_id": child.agent_id,
+                    "coordinator": coord,
+                    "loaded_skills": set(),
+                },
+                tool_name="load_skill",
+                tool_call_id="call_sync_1",
+                tool_arguments='{"skills": ["vulnerabilities/sql_injection"]}',
+            ),
+            '{"skills": ["vulnerabilities/sql_injection"]}',
+        )
+    )
+    assert res["success"] is True
+    updated_node = coord.get_node(child.agent_id)
+    assert updated_node is not None
+    assert "vulnerabilities/sql_injection" in updated_node.skills
+
+    agents_payload = json.loads((run_dir / "state" / "agents.json").read_text(encoding="utf-8"))
+    by_id = {item["agent_id"]: item for item in agents_payload["agents"]}
+    assert "analysis/severity_calibration" in by_id["core-root"]["skills"]
+    assert "vulnerabilities/sql_injection" in by_id[child.agent_id]["skills"]
+
+    bus.close()
+    await coord.shutdown_all()
+    root_sess.close()
+    events = [
+        json.loads(ln) for ln in bus.events_path.read_text(encoding="utf-8").splitlines() if ln
+    ]
+    assert any(
+        e["type"] == "agent_lifecycle"
+        and e["agent_id"] == child.agent_id
+        and e["data"].get("skills_updated") is True
+        and "vulnerabilities/sql_injection" in e["data"].get("skills", [])
+        for e in events
+    )
+
+
+def test_render_system_prompt_includes_shared_notes_directive_only_with_notes_tools() -> None:
+    with_notes = render_system_prompt(
+        agent_name="BREACH-Notes",
+        role="BREACH",
+        available_tools=("exec_command", "create_note", "list_notes"),
+    )
+    assert "SHARED NOTES:" in with_notes
+    assert "create_note" in with_notes
+
+    without_notes = render_system_prompt(
+        agent_name="BREACH-NoNotes",
+        role="BREACH",
+        available_tools=("exec_command",),
+    )
+    assert "SHARED NOTES:" not in without_notes
+
+
+def test_notes_tools_skill_flag_gates_note_tool_names() -> None:
+    checks: tuple[tuple[str, RoleType], ...] = (
+        ("coordination/root_agent", "CORE"),
+        ("tooling/interactive_pty", "BREACH"),
+    )
+    for skill_name, role in checks:
+        _, without_notes = load_skill_content(
+            skill_name,
+            role,
+            tool_flags={
+                "threat_model_tools": True,
+                "agent_graph_tools": True,
+                "notes_tools": False,
+            },
+        )
+        assert "create_note" not in without_notes
+        assert "list_notes" not in without_notes
+
+        _, with_notes = load_skill_content(
+            skill_name,
+            role,
+            tool_flags={
+                "threat_model_tools": True,
+                "agent_graph_tools": True,
+                "notes_tools": True,
+            },
+        )
+        assert "create_note" in with_notes
+        assert "list_notes" in with_notes
+
+
+def test_custom_opengrep_rules_valid_yaml_and_required_coverage() -> None:
+    import yaml
+
+    rules_dir = SKILLS_ROOT.parents[1] / "containers" / "opengrep-rules"
+    yaml_files = sorted(rules_dir.glob("*.yaml")) + sorted(rules_dir.glob("*.yml"))
+    assert len(yaml_files) >= 4
+
+    rule_ids: set[str] = set()
+    for yaml_path in yaml_files:
+        doc = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
+        assert isinstance(doc, dict), f"Invalid YAML root in {yaml_path}"
+        rules = doc.get("rules")
+        assert isinstance(rules, list) and rules, f"Empty rules list in {yaml_path}"
+        for rule in rules:
+            assert isinstance(rule, dict)
+            for req in ("id", "languages", "severity", "message", "metadata"):
+                assert rule.get(req), f"Missing {req!r} in {yaml_path}"
+            rule_ids.add(str(rule["id"]))
+
+    assert {
+        "github-owned-action-not-pinned-to-commit-sha",
+        "python-sqlalchemy-raw-text-sqli",
+        "python-nested-quantifier-redos",
+        "python-handrolled-json-concat",
+    } <= rule_ids
+
+
+def test_stage1_mece_and_loopback_caido_directives_are_target_agnostic() -> None:
+    core_agent = build_synapse_agent(
+        name="CORE-RCA",
+        role="CORE",
+        extra_tools=build_mission_tools(role="CORE", has_web_search=True),
+        run_as=None,
+    )
+    assert "Stage 1" in core_agent.instructions
+    assert "MECE" in core_agent.instructions
+    assert "list_coverage()" in core_agent.instructions
+    assert "positive route" in core_agent.instructions.lower()
+
+    breach_agent = build_synapse_agent(
+        name="BREACH-RCA",
+        role="BREACH",
+        extra_tools=build_mission_tools(role="BREACH", has_web_search=True),
+        include_proxy_tools=True,
+        run_as=None,
+    )
+    assert "caido-curl" in breach_agent.instructions
+    assert "make_http_client" in breach_agent.instructions
+    assert "negative controls" in breach_agent.instructions
+    assert "list_notes()" in breach_agent.instructions
+    assert "re-delegate your own task" in breach_agent.instructions
+
+    _, discovery_body = load_skill_content("analysis/source_aware_discovery", "BREACH")
+    assert "UNION SELECT" in discovery_body
+    _, counter_body = load_skill_content("analysis/counterevidence", "BREACH")
+    assert "Benign-query output scope" in counter_body
+    _, pty_body = load_skill_content("tooling/interactive_pty", "BREACH")
+    assert "UV_PYTHON_INSTALL_DIR" in pty_body
+    assert "3.11" in pty_body and "3.12" in pty_body
+
+    repo_root = SKILLS_ROOT.parents[1]
+    forbidden_demo_tokens = ("vampi", "/createdb", "book_title", "error_message_helper")
+    for folder in (repo_root / "synapse", repo_root / "containers"):
+        for path in sorted(folder.rglob("*")):
+            if not path.is_file() or "__pycache__" in path.parts:
+                continue
+            if path.suffix not in {".py", ".md", ".jinja", ".yaml", ".yml", ".sh"}:
+                continue
+            lowered = path.read_text(encoding="utf-8", errors="replace").lower()
+            for token in forbidden_demo_tokens:
+                assert token not in lowered, f"Target-specific token {token!r} leaked in {path}"
+
+
+def test_mend_gate_isolation_and_secret_redaction_rules() -> None:
+    mend_agent = build_synapse_agent(
+        name="MEND-RCA",
+        role="MEND",
+        include_proxy_tools=True,
+        run_as=None,
+    )
+    assert "apply_patch" not in mend_agent.instructions
+    assert len(mend_agent.capabilities) == 1
+
+    _, fix_ver_body = load_skill_content("analysis/fix_verification", "MEND")
+    assert "plaintext passwords" in fix_ver_body
+    assert "Do not discover or" not in fix_ver_body
+    assert "Do not inspect other files" not in fix_ver_body
+
+    _, mend_body = load_skill_content("analysis/mend_remediation", "MEND")
+    assert "already in context" in mend_body
+
+    _, gate_body = load_skill_content("analysis/gate_review", "GATE")
+    assert "plaintext credentials" in gate_body
+    assert "submit_gate_verdict" in gate_body
+
+    _, sast_body = load_skill_content("custom/source_aware_sast", "BREACH")
+    assert "--skip-version-check --disable-telemetry" in sast_body
+
+    _, sca_body = load_skill_content("custom/dependency_cve_scanning", "BREACH")
+    assert "--skip-version-check --disable-telemetry" in sca_body

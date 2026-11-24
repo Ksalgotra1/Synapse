@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from synapse.agent.factory import build_synapse_agent
+from synapse.agent.factory import build_synapse_agent, get_agent_preloaded_skills
 from synapse.config.loader import load_settings
-from synapse.config.models import DEFAULT_MODEL
+from synapse.config.models import DEFAULT_MODEL, SynapseProvider
 from synapse.core.agents import AgentCoordinator
 from synapse.core.execution import AgentLoopResult, AgentRunContext, run_agent_loop
 from synapse.core.hooks import MissionBudgetController
@@ -183,6 +185,106 @@ def _finalize_mission_reports(
     )
 
 
+async def _drain_egress_blocked(
+    egress_client: Any,
+    bus: MissionEventBus,
+) -> None:
+    if egress_client is None or not hasattr(egress_client, "drain_blocked"):
+        return
+    with contextlib.suppress(Exception):
+        for blk in await egress_client.drain_blocked():
+            if not bus.is_closed:
+                bus.emit(
+                    "egress_blocked",
+                    agent_id="egress-gateway",
+                    agent_name="Egress Gateway",
+                    role="EGRESS",
+                    data=dict(blk),
+                )
+
+
+def _start_egress_poller(
+    egress_client: Any,
+    bus: MissionEventBus,
+) -> asyncio.Task[None] | None:
+    if egress_client is None or not hasattr(egress_client, "drain_blocked"):
+        return None
+
+    async def _loop() -> None:
+        while True:
+            await asyncio.sleep(2.0)
+            await _drain_egress_blocked(egress_client, bus)
+
+    return asyncio.create_task(_loop(), name="synapse-egress-poll")
+
+
+async def _stop_egress_poller(
+    task: asyncio.Task[None] | None,
+    egress_client: Any,
+    bus: MissionEventBus,
+) -> None:
+    if task is not None:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+    await _drain_egress_blocked(egress_client, bus)
+
+
+def _resolve_budget_controller(
+    mission_handle: LiveMissionHandle | None,
+    cfg: Settings,
+) -> MissionBudgetController:
+    ctrl = (
+        mission_handle.budget_controller
+        if mission_handle is not None and mission_handle.budget_controller is not None
+        else MissionBudgetController(
+            max_budget_usd=cfg.llm.max_budget_usd,
+            budget_policy=cfg.llm.budget_policy,
+        )
+    )
+    if mission_handle is not None:
+        mission_handle.budget_controller = ctrl
+    return ctrl
+
+
+def _init_mission_provider(
+    cfg: Settings,
+    *,
+    role: RoleType,
+    model_name: str | None,
+    provider: ModelProvider | None,
+) -> tuple[str, KeyPoolManager, SynapseProvider | None, ModelProvider]:
+    effective_model = (model_name or cfg.llm.model_for_role(role) or DEFAULT_MODEL).strip()
+    key_pool = KeyPoolManager(cfg.llm.resolved_api_keys(effective_model))
+    if provider is not None:
+        return effective_model, key_pool, None, provider
+    owned_provider = SynapseProvider(cfg, key_provider=lambda _m: key_pool.lease_key())
+    return effective_model, key_pool, owned_provider, owned_provider
+
+
+async def _cleanup_mission_runtime(
+    *,
+    egress_poll_task: asyncio.Task[None] | None,
+    egress_client: Any,
+    bus: MissionEventBus,
+    budget_controller: MissionBudgetController,
+    mission_handle: LiveMissionHandle | None,
+    coordinator: AgentCoordinator | None,
+    owned_provider: SynapseProvider | None,
+) -> int:
+    await _stop_egress_poller(egress_poll_task, egress_client, bus)
+    budget_controller.close()
+    if mission_handle is not None:
+        mission_handle.cancel_pending_prompt()
+    agents_count = 1
+    if coordinator is not None:
+        await coordinator.shutdown_all("Mission concluded")
+        agents_count = coordinator.graph_snapshot()["total"]
+    if owned_provider is not None:
+        await owned_provider.aclose()
+    return agents_count
+
+
 async def run_synapse_scan(
     *,
     targets: Sequence[Mapping[str, Any]],
@@ -263,8 +365,12 @@ async def run_synapse_scan(
         else None
     )
 
-    effective_model = (model_name or cfg.llm.model_for_role(role) or DEFAULT_MODEL).strip()
-    key_pool = KeyPoolManager(cfg.llm.resolved_api_keys(effective_model))
+    effective_model, key_pool, owned_provider, active_provider = _init_mission_provider(
+        cfg,
+        role=role,
+        model_name=model_name,
+        provider=provider,
+    )
     root_id, root_name = f"{role.lower()}-root", (
         "SYNAPSE Core" if role == "CORE" else f"SYNAPSE {role}"
     )
@@ -278,16 +384,7 @@ async def run_synapse_scan(
         role=role,
     )
 
-    budget_controller = (
-        mission_handle.budget_controller
-        if mission_handle is not None and mission_handle.budget_controller is not None
-        else MissionBudgetController(
-            max_budget_usd=cfg.llm.max_budget_usd,
-            budget_policy=cfg.llm.budget_policy,
-        )
-    )
-    if mission_handle is not None:
-        mission_handle.budget_controller = budget_controller
+    budget_controller = _resolve_budget_controller(mission_handle, cfg)
 
     async with ManagedMCPPool.from_settings(cfg) as mcp_pool:
         coordinator: AgentCoordinator | None = None
@@ -314,7 +411,7 @@ async def run_synapse_scan(
                 is_diff_scoped=is_diff_scoped,
                 interactive=interactive,
                 user_input_callback=effective_user_input_callback,
-                provider=provider,
+                provider=active_provider,
                 key_pool=key_pool,
                 model_override=model_name,
                 disable_dedupe=disable_dedupe,
@@ -374,6 +471,10 @@ async def run_synapse_scan(
             interactive=interactive,
             include_proxy_tools=(role in ("BREACH", "MEND")),
         )
+        if coordinator is not None:
+            preloaded = get_agent_preloaded_skills(root_agent)
+            if preloaded:
+                coordinator.record_loaded_skills(root_id, preloaded, emit_event=False)
         root_ctx = AgentRunContext(
             run_id=resolved_run_id,
             run_dir=resolved_run_dir,
@@ -400,6 +501,9 @@ async def run_synapse_scan(
             disable_dedupe=disable_dedupe,
         )
 
+        egress_client = session_bundle.get("egress_client") if session_bundle else None
+        egress_poll_task = _start_egress_poller(egress_client, bus)
+
         try:
             root_result = await run_agent_loop(
                 agent=root_agent,
@@ -408,16 +512,19 @@ async def run_synapse_scan(
                 session_bundle=session_bundle,
                 sqlite_session=root_session,
                 max_turns=max_turns,
-                provider=provider,
+                provider=active_provider,
                 key_pool=key_pool,
             )
         finally:
-            budget_controller.close()
-            if mission_handle is not None:
-                mission_handle.cancel_pending_prompt()
-            if coordinator is not None:
-                await coordinator.shutdown_all("Mission concluded")
-                agents_count = coordinator.graph_snapshot()["total"]
+            agents_count = await _cleanup_mission_runtime(
+                egress_poll_task=egress_poll_task,
+                egress_client=egress_client,
+                bus=bus,
+                budget_controller=budget_controller,
+                mission_handle=mission_handle,
+                coordinator=coordinator,
+                owned_provider=owned_provider,
+            )
 
     return _finalize_mission_reports(
         resolved_run_id=resolved_run_id,

@@ -15,6 +15,7 @@ if TYPE_CHECKING:
     from agents import RunContextWrapper
     from agents.agent import Agent
     from agents.items import TResponseInputItem
+    from agents.tool import Tool
 
     from synapse.config.settings import BudgetPolicy
 
@@ -29,6 +30,7 @@ _BAND_LABELS: tuple[str, ...] = ("NOTICE", "URGENT", "CRITICAL")
 _WARN_BANDS: tuple[float, ...] = (0.70, 0.85, 0.95)
 _SUBAGENT_BUDGET_WARN_BANDS: tuple[float, ...] = (0.75, 0.80, 0.85)
 _SUBAGENT_BUDGET_RESERVE = 0.90
+SUBAGENT_BUDGET_RESERVE = _SUBAGENT_BUDGET_RESERVE
 
 
 class BudgetExceededError(RuntimeError):
@@ -291,6 +293,35 @@ class UsageBudgetHooks(RunHooks[dict[str, Any]]):
         self.controller = controller
         self.max_turns = max_turns
         self.soft_turn_limit = soft_turn_limit
+        self._tool_lock = threading.RLock()
+        self._active_tool_calls: int = 0
+
+    @property
+    def active_tool_calls(self) -> int:
+        """Return count of local/sandbox tool invocations currently in flight."""
+        with self._tool_lock:
+            return self._active_tool_calls
+
+    async def on_tool_start(
+        self,
+        context: RunContextWrapper[dict[str, Any]],  # noqa: ARG002
+        agent: Agent[dict[str, Any]],  # noqa: ARG002
+        tool: Tool,  # noqa: ARG002
+    ) -> None:
+        """Increment in-flight tool count cleanly before local tool execution."""
+        with self._tool_lock:
+            self._active_tool_calls += 1
+
+    async def on_tool_end(
+        self,
+        context: RunContextWrapper[dict[str, Any]],  # noqa: ARG002
+        agent: Agent[dict[str, Any]],  # noqa: ARG002
+        tool: Tool,  # noqa: ARG002
+        result: object,  # noqa: ARG002
+    ) -> None:
+        """Decrement in-flight tool count cleanly after local tool completion."""
+        with self._tool_lock:
+            self._active_tool_calls = max(0, self._active_tool_calls - 1)
 
     def _check_budget_gates(self, ctx_map: dict[str, Any], *, before_call: bool) -> float:
         ctrl = self.controller or ctx_map.get("budget_controller")
@@ -463,6 +494,7 @@ class UsageBudgetHooks(RunHooks[dict[str, Any]]):
 __all__ = [
     "LLM_TURN_KEY",
     "SOFT_TURN_LIMIT_KEY",
+    "SUBAGENT_BUDGET_RESERVE",
     "BudgetExceededError",
     "BudgetPausedError",
     "MissionBudgetController",

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import shlex
 import weakref
 from typing import TYPE_CHECKING, Any, cast
 
@@ -113,6 +114,20 @@ def _decode_stdin_escapes(chars: str) -> str:
     return decoded
 
 
+def _rewrite_absolute_workdir(payload: dict[str, Any]) -> None:
+    """Convert absolute scratch ``workdir`` paths into ``cd <dir> &&`` inside ``cmd``."""
+    raw_wd = payload.get("workdir")
+    if not isinstance(raw_wd, str):
+        return
+    stripped = raw_wd.strip()
+    if not stripped.startswith("/"):
+        return
+    payload.pop("workdir", None)
+    raw_cmd = payload.get("cmd")
+    if isinstance(raw_cmd, str) and raw_cmd.strip():
+        payload["cmd"] = f"cd {shlex.quote(stripped)} && {raw_cmd}"
+
+
 def _configure_shell_tools(
     toolset: ShellToolSet,
     *,
@@ -135,6 +150,7 @@ def _configure_shell_tools(
 
         if warning:
             logger.debug("Repaired exec_command arguments (%s)", warning)
+        _rewrite_absolute_workdir(payload)
         payload.setdefault("shell", "bash")
         raw_max = payload.get("max_output_tokens")
         payload["max_output_tokens"] = (
@@ -142,7 +158,10 @@ def _configure_shell_tools(
             if isinstance(raw_max, int) and raw_max > 0
             else max_tokens
         )
-        result = await orig_exec(ctx, json.dumps(payload, ensure_ascii=False))
+        try:
+            result = await orig_exec(ctx, json.dumps(payload, ensure_ascii=False))
+        except ValueError as exc:
+            return f"exec_command error: {exc}"
         result_str = str(result)
         if not payload.get("tty") and "Command timed out" in result_str:
             result_str += (
@@ -341,7 +360,8 @@ def build_synapse_agent(
         )
     )
     capabilities: list[Capability] = [shell_cap]
-    if role != "GATE":
+    has_fs = role in ("CORE", "BREACH")
+    if has_fs:
         capabilities.append(
             Filesystem(
                 configure_tools=lambda toolset: _configure_filesystem_tools(
@@ -366,7 +386,7 @@ def build_synapse_agent(
     registered_tool_names: frozenset[str] = frozenset(
         {t.name for t in raw_tools}
         | {"exec_command", "write_stdin"}
-        | ({"apply_patch", "view_image"} if role != "GATE" else set())
+        | ({"apply_patch", "view_image"} if has_fs else set())
     )
     tool_flags = resolve_tool_flags(registered_tool_names, role=role)
     system_prompt = render_system_prompt(

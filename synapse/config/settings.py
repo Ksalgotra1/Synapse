@@ -11,6 +11,7 @@ from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 
 ReasoningEffort = Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+ReasoningSummary = Literal["auto", "concise", "detailed"]
 ApiType = Literal["responses", "chat_completions"]
 NetworkPolicyMode = Literal["scoped", "offline", "open"]
 BudgetPolicy = Literal["stop", "pause"]
@@ -130,6 +131,10 @@ class LlmSettings(BaseSettings):
         default="high",
         validation_alias=AliasChoices("SYNAPSE_REASONING_EFFORT", "LLM_REASONING_EFFORT"),
     )
+    reasoning_summary: ReasoningSummary = Field(
+        default="detailed",
+        validation_alias=AliasChoices("SYNAPSE_REASONING_SUMMARY", "LLM_REASONING_SUMMARY"),
+    )
     input_cost_per_mtok: float | None = Field(
         default=None, ge=0, allow_inf_nan=False, alias="SYNAPSE_LLM_INPUT_COST_PER_MTOK"
     )
@@ -162,11 +167,11 @@ class LlmSettings(BaseSettings):
     )
     timeout: int = Field(default=300, ge=1, alias="LLM_TIMEOUT")
     preflight_timeout: int = Field(default=30, ge=1, alias="LLM_PREFLIGHT_TIMEOUT")
-    stream_idle_timeout: int = Field(default=300, ge=0, alias="LLM_STREAM_IDLE_TIMEOUT")
+    stream_idle_timeout: int = Field(default=120, ge=0, alias="LLM_STREAM_IDLE_TIMEOUT")
     stream_first_event_timeout: int = Field(
-        default=120, ge=0, alias="LLM_STREAM_FIRST_EVENT_TIMEOUT"
+        default=90, ge=0, alias="LLM_STREAM_FIRST_EVENT_TIMEOUT"
     )
-    stream_total_timeout: int = Field(default=600, ge=0, alias="LLM_STREAM_TOTAL_TIMEOUT")
+    stream_total_timeout: int = Field(default=480, ge=0, alias="LLM_STREAM_TOTAL_TIMEOUT")
     max_tool_calls_per_turn: int = Field(
         default=32,
         ge=0,
@@ -180,7 +185,9 @@ class LlmSettings(BaseSettings):
     )
     budget_policy: BudgetPolicy = Field(default="stop", alias="SYNAPSE_BUDGET_POLICY")
 
-    @field_validator("api_type", "reasoning_effort", "budget_policy", mode="before")
+    @field_validator(
+        "api_type", "reasoning_effort", "reasoning_summary", "budget_policy", mode="before"
+    )
     @classmethod
     def _normalize_case(cls, value: object) -> object:
         return _lowercase(value)
@@ -315,7 +322,7 @@ class RuntimeSettings(BaseSettings):
     max_context_images: int = Field(default=3, ge=0, alias="SYNAPSE_MAX_CONTEXT_IMAGES")
     max_agents: int = Field(default=25, ge=1, le=200, alias="SYNAPSE_MAX_AGENTS")
     max_concurrency: int = Field(default=6, ge=1, le=32, alias="SYNAPSE_MAX_CONCURRENCY")
-    max_agent_depth: int = Field(default=4, ge=1, le=10, alias="SYNAPSE_MAX_AGENT_DEPTH")
+    max_agent_depth: int = Field(default=2, ge=1, le=10, alias="SYNAPSE_MAX_AGENT_DEPTH")
 
     @field_validator("network_policy", mode="before")
     @classmethod

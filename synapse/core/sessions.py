@@ -17,6 +17,15 @@ _OMITTED_IMAGE_PLACEHOLDER: dict[str, Any] = {
     "type": "input_text",
     "text": "[image omitted to preserve context budget]",
 }
+_ORCHESTRATION_TOOL_NAMES: frozenset[str] = frozenset(
+    {
+        "create_agent",
+        "wait_for_agents",
+        "stop_agent",
+        "view_agent_graph",
+        "finish_scan",
+    }
+)
 
 
 def configure_sqlite_pragmas(
@@ -54,30 +63,70 @@ def create_agent_session(
     return session
 
 
+def _collect_cloned_call_sets(items: Sequence[Any]) -> tuple[set[str], set[str]]:
+    matched_output_ids: set[str] = set()
+    orchestration_call_ids: set[str] = set()
+    for item in items:
+        if not isinstance(item, Mapping):
+            continue
+        item_type = item.get("type")
+        call_id = item.get("call_id") or item.get("id")
+        if call_id is None:
+            continue
+        if item_type in OUTPUT_ITEM_TYPES:
+            matched_output_ids.add(str(call_id))
+        elif (
+            item_type in CALL_ITEM_TYPES
+            and str(item.get("name") or "") in _ORCHESTRATION_TOOL_NAMES
+        ):
+            orchestration_call_ids.add(str(call_id))
+    return matched_output_ids, orchestration_call_ids
+
+
+def _should_skip_cloned_item(
+    item: Any,
+    *,
+    matched_output_ids: set[str],
+    orchestration_call_ids: set[str],
+) -> bool:
+    if not isinstance(item, Mapping):
+        return False
+    item_type = item.get("type")
+    call_id = item.get("call_id") or item.get("id")
+    call_id_str = str(call_id) if call_id is not None else None
+    if item_type in CALL_ITEM_TYPES:
+        return (
+            str(item.get("name") or "") in _ORCHESTRATION_TOOL_NAMES
+            or (call_id_str is not None and call_id_str in orchestration_call_ids)
+            or (call_id_str is not None and call_id_str not in matched_output_ids)
+        )
+    return (
+        item_type in OUTPUT_ITEM_TYPES
+        and call_id_str is not None
+        and call_id_str in orchestration_call_ids
+    )
+
+
 async def clone_session_history(
     parent_session: SQLiteSession,
     child_session: SQLiteSession,
 ) -> int:
-    """Copy parent session items cleanly, stripping unmatched tool calls & tail reasoning."""
-    items = await parent_session.get_items()
-    if not items:
+    """Copy parent items cleanly, stripping orchestration & unmatched calls + tail reasoning."""
+    raw_items: Sequence[Any] = await parent_session.get_items()
+    if not raw_items:
         return 0
 
-    matched_output_ids: set[str] = set()
-    for item in items:
-        if isinstance(item, Mapping) and item.get("type") in OUTPUT_ITEM_TYPES:
-            call_id = item.get("call_id") or item.get("id")
-            if call_id is not None:
-                matched_output_ids.add(str(call_id))
-
+    matched_output_ids, orchestration_call_ids = _collect_cloned_call_sets(raw_items)
     sanitized: list[Any] = []
     dropped_any_call = False
-    for item in items:
-        if isinstance(item, Mapping) and item.get("type") in CALL_ITEM_TYPES:
-            call_id = item.get("call_id") or item.get("id")
-            if call_id is not None and str(call_id) not in matched_output_ids:
-                dropped_any_call = True
-                continue
+    for item in raw_items:
+        if _should_skip_cloned_item(
+            item,
+            matched_output_ids=matched_output_ids,
+            orchestration_call_ids=orchestration_call_ids,
+        ):
+            dropped_any_call = True
+            continue
         sanitized.append(item)
 
     if dropped_any_call:

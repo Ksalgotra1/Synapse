@@ -1,0 +1,84 @@
+rules:
+  - id: python-sqlalchemy-raw-text-sqli
+    pattern-either:
+      - pattern: text(f"...")
+      - pattern: sqlalchemy.text(f"...")
+      - pattern: $OBJ.text(f"...")
+      - pattern: text($FMT % $ARG)
+      - pattern: sqlalchemy.text($FMT % $ARG)
+      - pattern: $OBJ.text($FMT % $ARG)
+      - pattern: text($FMT.format(...))
+      - pattern: sqlalchemy.text($FMT.format(...))
+      - pattern: $OBJ.text($FMT.format(...))
+      - pattern: |
+          $Q = f"..."
+          ...
+          text($Q)
+      - pattern: |
+          $Q = f"..."
+          ...
+          sqlalchemy.text($Q)
+      - pattern: |
+          $Q = $FMT % $ARG
+          ...
+          text($Q)
+      - pattern: |
+          $Q = $FMT % $ARG
+          ...
+          sqlalchemy.text($Q)
+      - pattern: |
+          $Q = $FMT.format(...)
+          ...
+          text($Q)
+      - pattern: |
+          $Q = $FMT.format(...)
+          ...
+          sqlalchemy.text($Q)
+      - patterns:
+          - pattern-either:
+              - pattern: text($A + $B)
+              - pattern: sqlalchemy.text($A + $B)
+              - pattern: $OBJ.text($A + $B)
+          - pattern-not: text("..." + "...")
+          - pattern-not: sqlalchemy.text("..." + "...")
+          - pattern-not: $OBJ.text("..." + "...")
+      - patterns:
+          - pattern-either:
+              - pattern: |
+                  $Q = $A + $B
+                  ...
+                  text($Q)
+              - pattern: |
+                  $Q = $A + $B
+                  ...
+                  sqlalchemy.text($Q)
+          - pattern-not: |
+              $Q = "..." + "..."
+              ...
+              text($Q)
+          - pattern-not: |
+              $Q = "..." + "..."
+              ...
+              sqlalchemy.text($Q)
+    message: >-
+      Dynamic string formatting or concatenation inside `sqlalchemy.text(...)`
+      constructs raw SQL directly instead of binding parameters, risking SQL
+      injection when `$Q` or formatted operands derive from external input.
+      Pass a constant SQL string with `:param` placeholders and supply runtime
+      values via `.params(...)` / `execute(stmt, {...})`.
+    languages:
+      - python
+    severity: ERROR
+    metadata:
+      cwe:
+        - "CWE-89: Improper Neutralization of Special Elements used in an SQL Command"
+      owasp:
+        - "A03:2021 - Injection"
+      category: security
+      technology:
+        - sqlalchemy
+      subcategory:
+        - audit
+      likelihood: HIGH
+      impact: HIGH
+      confidence: MEDIUM

@@ -6,7 +6,7 @@ import asyncio
 import json
 from enum import Enum
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Self
 
 from agents import RunContextWrapper
 from agents.tool_context import ToolContext
@@ -348,3 +348,95 @@ async def test_replay_send_raw_recovers_on_missed_websocket_event(
     assert type(fast["status"]) is str
     assert fast["status"] == "DONE"
     assert fast["response_raw"] == b"HTTP/1.1 200 OK\r\n\r\nfast"
+
+
+def test_caido_login_as_guest_uses_direct_proxy_handler(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import urllib.request
+
+    monkeypatch.setenv("SYNAPSE_CAIDO_URL", "http://127.0.0.1:48080")
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:1")
+    monkeypatch.setenv("NO_PROXY", "")
+
+    captured_handlers: list[Any] = []
+
+    class _FakeResp:
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def read(self) -> bytes:
+            return b'{"data":{"loginAsGuest":{"token":{"accessToken":"tok-direct"}}}}'
+
+    class _FakeOpener:
+        def open(self, req: urllib.request.Request, timeout: float = 0) -> _FakeResp:
+            assert req.full_url == "http://127.0.0.1:48080/graphql"
+            assert timeout == 10
+            return _FakeResp()
+
+    def _fake_build_opener(*handlers: Any) -> _FakeOpener:
+        captured_handlers.extend(handlers)
+        return _FakeOpener()
+
+    monkeypatch.setattr(urllib.request, "build_opener", _fake_build_opener)
+    token = caido_api._login_as_guest()
+    assert token == "tok-direct"
+    proxy_handlers = [h for h in captured_handlers if isinstance(h, urllib.request.ProxyHandler)]
+    assert len(proxy_handlers) == 1
+    assert proxy_handlers[0].proxies == {}
+
+
+def test_caido_make_http_client_pins_proxy_and_disables_trust_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+
+    monkeypatch.setenv("SYNAPSE_CAIDO_URL", "http://127.0.0.1:49123")
+    real_client = caido_api.make_http_client(verify=False, timeout=7.5)
+    try:
+        assert isinstance(real_client, httpx.Client)
+        assert real_client.trust_env is False
+    finally:
+        real_client.close()
+
+    captured: dict[str, Any] = {}
+    orig_client_cls = httpx.Client
+
+    def _spy_client(**kwargs: Any) -> httpx.Client:
+        captured.update(kwargs)
+        return orig_client_cls(**kwargs)
+
+    monkeypatch.setattr(httpx, "Client", _spy_client)
+    spied = caido_api.make_http_client(verify=False, follow_redirects=True)
+    try:
+        assert captured["proxy"] == "http://127.0.0.1:49123"
+        assert captured["trust_env"] is False
+        assert captured["verify"] is False
+        assert captured["follow_redirects"] is True
+    finally:
+        spied.close()
+
+
+async def test_serialized_caido_call_prevents_concurrent_transport_overlap() -> None:
+    from synapse.tools.proxy.tools import serialized_caido_call
+
+    active = 0
+    max_active = 0
+
+    async def _slow_rpc(_client: Any) -> int:
+        nonlocal active, max_active
+        active += 1
+        max_active = max(max_active, active)
+        await asyncio.sleep(0.02)
+        active -= 1
+        return 1
+
+    res = await asyncio.gather(
+        *(serialized_caido_call(object(), _slow_rpc) for _ in range(4))  # type: ignore[arg-type]
+    )
+    assert res == [1, 1, 1, 1]
+    assert max_active == 1

@@ -1,6 +1,7 @@
 ---
 name: python
 description: "Sandbox Python in /app/.venv and async caido_api helpers. Use for PoC scripts; not HTTPQL/502 triage (caido_proxy)."
+template: jinja
 ---
 
 # Python In The Sandbox
@@ -91,7 +92,7 @@ For iterative exploit work, put code in a file:
 
 ```text
 1. Create or edit a task-unique script (e.g. `poc_<task-id>.py`, so it can't
-   clobber a project file or another agent's script) with `apply_patch`.
+   clobber a project file or another agent's script){% if filesystem_tools %} with `apply_patch`{% else %} via `exec_command` (`Path.write_text(...)`){% endif %}.
 2. Run it with `exec_command`: `python3 poc_<task-id>.py`.
 3. Edit and rerun until the proof-of-concept is reliable.
 ```

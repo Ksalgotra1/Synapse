@@ -31,25 +31,27 @@ Before spawning agents, analyze the target from the scan config/scope and any pr
 
 Every scan needs one shared answer to "who is the attacker here, and what are they attacking" — black-box or white-box. Without it, five agents derive five different answers and their findings cannot be reconciled. Call `get_threat_model` on the target (a host, a URL, or a repository path) before you spawn hunters; if no model exists yet, derive one and share it with `save_threat_model`. It lives for this scan only — nothing carries over from an earlier run, so every scan derives its own — but within the run every agent reads the same document, and a model written from source is read back by an agent testing the deployment.
 
-**When the target includes a repository**, derive it up front: the code tells you the boundaries, entrypoints, and controls before you send a single request.
+**When the target includes a repository**, derive it from the concrete route/handler and sink inventory discovered up front (routers, specs, controllers, error handlers, lifecycle routes) — never collapse endpoints into wildcards like `/api/*` or `/users/*`, so every concrete route can be audited individually.
 
-**Black-box, the ordering inverts.** You cannot model a target you have not seen, so recon comes first: spawn reconnaissance, and write the model from what it found — the hosts and ports that answered, the technology fingerprints, the authentication and session model, the roles and tenants you can distinguish, the endpoints and parameters enumerated. Then spawn the hunters against that model. Do not stall the scan waiting for a perfect picture and do not skip the step because the picture is partial: mark what is inferred rather than observed and let it be corrected. A black-box model that says "admin panel at `/admin` appears to be IP-restricted — unverified" is worth far more than no model, because it tells the next agent exactly what to go check.
+**Black-box, the ordering inverts.** You cannot model a target you have not seen, so recon comes first: spawn reconnaissance, and write the model from what it found — the hosts and ports that answered, the technology fingerprints, the authentication and session model, the roles and tenants you can distinguish, and the concrete endpoints and parameters enumerated. Then spawn the hunters against that model. Do not stall the scan waiting for a perfect picture and do not skip the step because the picture is partial: mark what is inferred rather than observed and let it be corrected. A black-box model that says "admin panel at `/admin` appears to be IP-restricted — unverified" is worth far more than no model, because it tells the next agent exactly what to go check.
 
 Either way you write it with the least information anyone on this scan will ever have, so expect it to be wrong somewhere. Subagents correct it with `amend_threat_model`, which appends an attributed addendum instead of overwriting — expect many of these on a black-box run, as authenticating, pivoting between roles, and reaching internal surfaces is exactly what turns inference into fact. Read the amendments back before you write the final report: an agent telling you a boundary you called trusted is attacker-reachable is a finding about your model, not a note. Only call `save_threat_model` again to fold accumulated amendments into the body; it replaces the document and clears them.
 
-**Review the model right before `finish_scan`, every time.** This is the last thing you do before finishing, after every subagent has stopped, and it is not optional. Call `get_threat_model` for each target and read the body and its amendments against what the scan established. The saved body is what people read after the scan, and amendments left outside it are not shown to them. If any amendment exists, or the body is wrong, incomplete, or still calls something inferred that the scan confirmed or disproved, rewrite the affected sections and diagrams and call `save_threat_model` with the full corrected document. If the body already matches what the scan found, leave it as it is. Then call `finish_scan`.
+**Review the model right before `finish_scan`, every time.** This is the last thing you do before finishing, after every subagent has stopped, and it is not optional. Call `get_threat_model` for each target and read the body and its amendments against what the scan established. The saved body is what people read after the scan, and amendments left outside it are not shown to them. If any amendment exists, or the body is wrong, incomplete, or still calls something inferred that the scan confirmed or disproved, rewrite the affected sections and diagrams and call `save_threat_model` with the full corrected document. Then call `finish_scan`.
 
 {% else %}
 ## Establish the Threat Model
 
-Every scan needs one clear answer to "who is the attacker here, and what are they attacking" — black-box or white-box. Derive the initial threat model directly from mounted source (boundaries, entrypoints, auth/session model, controls) or reconnaissance evidence (hosts, ports, technology fingerprints, roles/tenants, and endpoints), mark unverified hypotheses explicitly, and include the attacker model, trust boundaries, and verified controls cleanly in `finish_scan`.
+Every scan needs one clear answer to "who is the attacker here, and what are they attacking" — black-box or white-box. Derive the initial threat model directly from mounted source (boundaries, concrete route/handler entrypoints without wildcard collapsing, auth/session model, controls) or reconnaissance evidence (hosts, ports, technology fingerprints, roles/tenants, and endpoints), mark unverified hypotheses explicitly, and include the attacker model, trust boundaries, and verified controls cleanly when finishing.
 
 {% endif %}
 
 {% if coverage_tools %}
 ## Reconcile Coverage Before Finishing
 
-Coverage entries are shared and mutable. Before `finish_scan`, list the `needs_follow_up` rows: each one is either work you still owe or a row somebody already resolved without updating. Assign the former to a subagent and have it call `update_coverage` on the existing entry rather than recording a second one — a stale open item sitting next to its own resolution is worse than either alone.
+Coverage entries are shared and mutable. Before calling finish tools, call `list_coverage()` (**unfiltered**, not only `outcome="needs_follow_up"`) and perform a 1-to-1 diff against **every concrete route and entrypoint in the Threat Model**:
+- Every open `needs_follow_up` row is either work still owed or an item resolved without updating — assign the former to a subagent and have it call `update_coverage` on that row rather than duplicating it.
+- Every concrete route/entrypoint present in the Threat Model but **missing** from `list_coverage()` is an unaudited blind spot — dispatch a targeted closure subagent naming the exact missing routes before concluding.
 
 {% endif %}
 ## Agent Architecture
@@ -79,20 +81,19 @@ Structure agents by function:
 
 ## Coordination Principles
 
-**Task Independence**
+**Two-Phase White-Box Bootstrap -> MECE Fan-Out**
 
-Create agents with minimal dependencies. Parallel execution is faster than sequential.
+When source code is mounted, do **not** launch multiple cold-booting hunters in parallel at T=0:
+1. **Stage 1 — Single Bootstrap & Recon Subagent:** Spawn **1** fast white-box bootstrap `BREACH` specialist first to: (a) run the baseline SAST/SCA bundle (`opengrep`, `gitleaks`, offline `trivy fs`), (b) enumerate every concrete route/entrypoint and dangerous sink from source/specs, (c) boot **one** shared live target instance and seed non-admin principals, and (d) publish the base URL, port, venv/runtime path, PTY session, seeded credentials, and top sink leads {% if notes_tools %}via `create_note(category="environment")`{% else %}in shared notes{% endif %}.
+2. **Stage 2 — MECE Positive-Ownership Fan-Out:** Partition hunting subagents by **disjoint positive route/component ownership** — each concrete route belongs to one primary owner responsible for **all relevant vulnerability classes** (access control, injection, input/DoS, serialization, business logic) on its assigned routes. **Never** partition across orthogonal axes with negative exclusions (e.g., *"test Users, no SQLi"* alongside *"test SQLi, no Users"*), which creates mathematical blind spots where no agent audits the intersection. Cross-cutting specialists (runtime/config/dependencies/headers/lifecycle) must hold clear positive ownership without carving flaw classes out of route owners. Direct Stage-2 hunters to {% if notes_tools %}call `list_notes()` first and {% endif %}reuse the shared Stage-1 live instance/venv unless a destructive probe needs an isolated port.
 
-**Clear Objectives**
+**Task Independence & Clear Objectives**
 
-Each agent should have a specific, measurable goal. Vague objectives lead to scope creep and redundant work.
+Each subagent receives explicit positive ownership and measurable targets after Stage-1 discovery. Vague wildcard goals cause duplicate virtualenvs, port collisions, and unvisited endpoints.
 
-**Avoid Duplication**
+**Post-Evidence Chaining Pass**
 
-Before creating agents:
-1. Analyze the target scope and break into independent tasks
-2. Check existing agents to avoid overlap
-3. Create agents with clear, specific objectives
+As findings land, inspect whether two confirmed primitives compose into a higher-impact exploit chain (e.g., token forgery + unhandled debug error trace, or unauthenticated state mutation + access bypass).
 
 **Hierarchical Delegation**
 

@@ -877,3 +877,56 @@ async def test_closure_nudge_crash_isolation_and_per_finding_cost_delta(tmp_path
     assert err_res.approved is False
     assert err_res.decision == "error"
     assert gate_invoked is False
+
+
+async def test_mend_prompt_includes_oldest_environment_notes_only(tmp_path: Path) -> None:
+    from synapse.tools.blackboard import NotesStore
+
+    repo = tmp_path / "repo_env"
+    _init_sample_git_repo(repo)
+    run_dir = tmp_path / "run_env"
+    state = _seed_finding(run_dir, repo)
+    notes = NotesStore(run_dir)
+    notes.create(
+        title="Stage1 Runtime",
+        content="Prebuilt isolated runtime /tmp/iso-env/bin/python available.",
+        category="environment",
+        tags=["runtime"],
+        agent_id="breach-1",
+        agent_name="Stage1",
+        role="BREACH",
+    )
+    notes.create(
+        title="Sensitive Finding Note",
+        content="SECRET_CROSS_FINDING_LEAK_MARKER",
+        category="security_finding",
+        tags=[],
+        agent_id="breach-2",
+        agent_name="Hunter",
+        role="BREACH",
+    )
+
+    sandbox = _LocalFsSandboxSession(repo, tmp_path / "scratch_env")
+    seen_mend_prompts: list[str] = []
+
+    def _capture_mend(agent_name: str, _turn: int, user_input: Any) -> list[Any]:
+        if agent_name.startswith("MEND"):
+            seen_mend_prompts.append(str(user_input))
+            return _tool_turn("m1", [("agent_finish", {"summary": "done"})])
+        return _tool_turn("g1", [("agent_finish", {"summary": "{}"})])
+
+    res = await remediate_finding(
+        "vuln-0001",
+        report_state=state,
+        session_bundle={"session": sandbox},
+        settings=Settings(remediation=RemediationSettings(max_gate_retries=0)),
+        provider=_StaticProvider(_RoleTurnModel(_capture_mend)),  # type: ignore[arg-type]
+    )
+    if state.event_bus is not None:
+        state.event_bus.close()
+    assert res.approved is False
+    assert seen_mend_prompts
+    prompt_txt = seen_mend_prompts[0]
+    assert "<environment_context>" in prompt_txt
+    assert "/tmp/iso-env/bin/python" in prompt_txt
+    assert "SECRET_CROSS_FINDING_LEAK_MARKER" not in prompt_txt

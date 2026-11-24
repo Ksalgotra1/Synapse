@@ -13,12 +13,12 @@ Increase white-box coverage by combining source-aware triage with dynamic valida
 
 ## Recommended Workflow
 
-1. Build a quick source map before deep exploitation, including at least one AST-structural pass (`sg` or `tree-sitter`) scoped to relevant paths.
-   - For `sg` baseline, derive `sg-targets.txt` from `opengrep.json` scope first (`paths.scanned`, fallback to unique `results[].path`) and run `xargs ... sg run` on that list.
-   - Only fall back to path heuristics when opengrep scope is unavailable.
-2. Run first-pass static triage to rank high-risk paths.
-3. Use triage outputs to prioritize dynamic PoC validation.
-4. Keep findings evidence-driven: no report without validation.
+1. Run a single Stage-1 bootstrap pass before deep fan-out:
+   - Execute one baseline SAST/SCA bundle (`opengrep`, `sg`/`tree-sitter`, `gitleaks`/`trufflehog`, `trivy fs --offline-scan`).
+   - Enumerate **every concrete route/handler/entrypoint** (from routers, OpenAPI/GraphQL specs, controllers, error handlers, and lifecycle/setup/reset routes) and dangerous sinks — never summarize routes with wildcards (`/users/*`).
+   - Boot **one** shared live app instance, seed non-admin test principals, and publish URL, port, venv path, and credentials to shared team notes so Stage-2 hunters reuse them.
+2. Partition Stage-2 dynamic PoC validation by disjoint positive route/component ownership (each owner covers all relevant flaw classes on its routes; no negative cross-exclusions).
+3. Perform a post-evidence pass to chain confirmed primitives into higher-impact exploits and keep every finding evidence-driven.
 
 ## Source-Aware Triage Stack
 
@@ -36,9 +36,9 @@ Coverage target per repository:
 
 ## Agent Delegation Guidance
 
-- Keep child agents specialized by vulnerability/component as usual.
-- For source-heavy subtasks, prefer creating child agents with `source_aware_sast` skill.
-- Use source findings to shape payloads and endpoint selection for dynamic testing.
+- Assign positive route/component ownership (test all vulnerability classes per owned route) rather than orthogonal negative exclusions that leave intersections untested.
+- For source-heavy triage or Stage-1 bootstrap, include `source_aware_sast`; use shared notes so siblings reuse the booted runtime instead of creating duplicate virtualenvs.
+- Use source findings to shape payloads and endpoint selection for dynamic testing, and check for multi-bug chains across confirmed reports.
 
 ## Validation Guardrails
 

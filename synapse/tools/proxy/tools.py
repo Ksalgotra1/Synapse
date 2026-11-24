@@ -64,10 +64,14 @@ async def _ctx_client(ctx: RunContextWrapper[Any]) -> Client | None:
     return client
 
 
-async def _call[T](client: Client, fn: Callable[[Client], Awaitable[T]]) -> T:
-    """Serialize every Caido GraphQL call over the running event loop lock."""
+async def serialized_caido_call[T](client: Client, fn: Callable[[Client], Awaitable[T]]) -> T:
+    """Serialize any Caido GraphQL call over the running event loop lock."""
     async with _caido_call_lock():
         return await fn(client)
+
+
+async def _call[T](client: Client, fn: Callable[[Client], Awaitable[T]]) -> T:
+    return await serialized_caido_call(client, fn)
 
 
 _REQUEST_EXISTS_QUERY = "query RequestExists($id: ID!) { request(id: $id) { id } }"

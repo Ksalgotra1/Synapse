@@ -825,3 +825,131 @@ async def test_run_agent_loop_propagates_tool_flags_to_runtime_load_skill(
     content = payload["results"][0]["content"]
     assert "record_coverage" not in content
     assert "create_vulnerability_report" not in content
+
+
+def test_renderer_formats_load_skill_and_think_cleanly(tmp_path: Path) -> None:
+    run_dir = tmp_path / "run_render_clean"
+    bus = MissionEventBus(run_dir, run_id="render-clean")
+    bus.emit(
+        "agent_lifecycle",
+        agent_id="b1",
+        agent_name="input-runtime",
+        role="BREACH",
+        data={"status": "running", "model": "gpt-5"},
+    )
+    bus.emit(
+        "tool_call",
+        agent_id="b1",
+        agent_name="input-runtime",
+        role="BREACH",
+        data={
+            "tool_name": "think",
+            "arguments": {"thought": "Inspecting auth boundary carefully."},
+        },
+    )
+    bus.emit(
+        "tool_result",
+        agent_id="b1",
+        agent_name="input-runtime",
+        role="BREACH",
+        data={"tool_name": "think", "output": '{"recorded": true, "characters": 34}'},
+    )
+    bus.emit(
+        "tool_call",
+        agent_id="b1",
+        agent_name="input-runtime",
+        role="BREACH",
+        data={
+            "tool_name": "load_skill",
+            "arguments": {"skills": ["vulnerabilities/sql_injection"]},
+        },
+    )
+    bus.emit(
+        "tool_result",
+        agent_id="b1",
+        agent_name="input-runtime",
+        role="BREACH",
+        data={
+            "tool_name": "load_skill",
+            "output": json.dumps(
+                {
+                    "success": True,
+                    "role": "BREACH",
+                    "results": [
+                        {
+                            "skill": "vulnerabilities/sql_injection",
+                            "status": "loaded",
+                            "content": "# Huge Skill Markdown\n" + ("x" * 2400),
+                        }
+                    ],
+                }
+            ),
+        },
+    )
+    bus.emit(
+        "agent_lifecycle",
+        agent_id="b1",
+        agent_name="input-runtime",
+        role="BREACH",
+        data={
+            "status": "running",
+            "skills": ["vulnerabilities/sql_injection"],
+            "skills_updated": True,
+        },
+    )
+    bus.close()
+
+    buf = io.StringIO()
+    console = Console(file=buf, force_terminal=False, width=120)
+    replay_events_file(bus.events_path, verbose=True, console=console)
+    rendered = buf.getvalue()
+    assert "Thinking [BREACH | input-runtime]" in rendered
+    assert "Inspecting auth boundary carefully." in rendered
+    assert '{"recorded": true' not in rendered
+    assert "Loaded 1 skill(s): vulnerabilities/sql_injection (2.4 KB)" in rendered
+    assert "# Huge Skill Markdown" not in rendered
+    assert rendered.count("◈ running") == 1
+
+
+def test_renderer_separates_reasoning_headings_and_formats_egress_blocked(tmp_path: Path) -> None:
+    run_dir = tmp_path / "run_render_polish"
+    bus = MissionEventBus(run_dir, run_id="render-polish")
+    bus.emit(
+        "reasoning_delta",
+        agent_id="core-root",
+        agent_name="SYNAPSE Core",
+        role="CORE",
+        data={"delta": "**Preparing runtime check**"},
+    )
+    bus.emit(
+        "reasoning_delta",
+        agent_id="core-root",
+        agent_name="SYNAPSE Core",
+        role="CORE",
+        data={"delta": "**Considering follow-up**"},
+    )
+    bus.emit(
+        "tool_call",
+        agent_id="core-root",
+        agent_name="SYNAPSE Core",
+        role="CORE",
+        data={"tool_name": "think", "arguments": {"thought": "Next step"}},
+    )
+    bus.emit(
+        "egress_blocked",
+        agent_id="egress-gateway",
+        agent_name="Egress Gateway",
+        role="EGRESS",
+        data={"host": "releases.astral.sh", "port": 443, "reason": "domain_not_in_allowlist"},
+    )
+    bus.close()
+
+    buf = io.StringIO()
+    console = Console(file=buf, force_terminal=False, width=120)
+    replay_events_file(bus.events_path, verbose=True, console=console)
+    rendered = buf.getvalue()
+    assert "**Preparing runtime check****Considering follow-up**" not in rendered
+    assert "**Preparing runtime check**" in rendered
+    assert "**Considering follow-up**" in rendered
+    assert "[Egress Blocked] releases.astral.sh:443 (domain_not_in_allowlist)" in rendered
+    assert "[Egress Blocked ·" not in rendered

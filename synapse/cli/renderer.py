@@ -11,6 +11,7 @@ from rich.live import Live
 from rich.panel import Panel
 from rich.text import Text
 
+from synapse.cli.tui_state import append_reasoning_delta
 from synapse.server.events import MissionEvent
 
 
@@ -93,6 +94,7 @@ class RichMissionRenderer:
         self._last_phase = "initializing"
         self._thinking_buffers: dict[str, tuple[str, str, str]] = {}
         self._assistant_buffers: dict[str, tuple[str, str, str]] = {}
+        self._last_flushed_assistant: dict[str, str] = {}
         self._live: Live | None = None
 
     def start(self) -> None:
@@ -174,7 +176,12 @@ class RichMissionRenderer:
         cleaned = text.strip()
         if not cleaned:
             return
-        shown = cleaned if self.verbose else _preview_lines(cleaned, max_lines=6, from_tail=True)
+        max_lines = 12 if role.upper() == "CORE" else 6
+        shown = (
+            cleaned
+            if self.verbose
+            else _preview_lines(cleaned, max_lines=max_lines, from_tail=True)
+        )
         title = f"🧠 Thinking [{role} | {agent_name or agent_id}]"
         panel = Panel(
             Text(shown, style="dim italic"),
@@ -193,6 +200,7 @@ class RichMissionRenderer:
         cleaned = text.strip()
         if not cleaned:
             return
+        self._last_flushed_assistant[agent_id] = cleaned
         badge = _format_role_badge(role, agent_name)
         badge.append("\n" + cleaned)
         self._print(badge)
@@ -203,6 +211,22 @@ class RichMissionRenderer:
             self._flush_thinking(aid)
         for aid in list(self._assistant_buffers):
             self._flush_assistant(aid)
+
+    def _render_think_tool_call(self, event: MissionEvent, args: Any) -> None:
+        raw_thought = args.get("thought", "") if isinstance(args, dict) else str(args or "")
+        cleaned = str(raw_thought).strip()
+        if not cleaned:
+            return
+        max_lines = 12 if event.role.upper() == "CORE" else 6
+        shown = cleaned if self.verbose else _preview_lines(cleaned, max_lines=max_lines)
+        panel = Panel(
+            Text(shown, style="dim italic"),
+            title=f"🧠 Thinking [{event.role} | {event.agent_name or event.agent_id}]",
+            title_align="left",
+            border_style="bright_black",
+            padding=(0, 1),
+        )
+        self._print(panel)
 
     def _render_tool_call(self, event: MissionEvent) -> None:
         self._flush_thinking(event.agent_id)
@@ -243,6 +267,13 @@ class RichMissionRenderer:
             self._print(badge)
             return
 
+        if tool_name == "think":
+            self._render_think_tool_call(event, args)
+            return
+
+        self._render_generic_tool_call(badge, tool_name, args)
+
+    def _render_generic_tool_call(self, badge: Text, tool_name: str, args: Any) -> None:
         if tool_name == "load_skill":
             if isinstance(args, dict):
                 target = args.get("skills") or args.get("skill_name") or ""
@@ -304,6 +335,15 @@ class RichMissionRenderer:
             self._refresh_footer()
             return
 
+        if tool_name == "think":
+            self._refresh_footer()
+            return
+
+        if tool_name == "load_skill":
+            summary = self._summarize_load_skill_output(output)
+            self._print(Text(f"  📚 {summary}", style="blue"))
+            return
+
         if tool_name in {"exec_command", "write_stdin"}:
             shown = output if self.verbose else _preview_lines(output, max_lines=10)
             failed = "Process exited with code " in output and "code 0" not in output
@@ -334,6 +374,48 @@ class RichMissionRenderer:
             self._print(Text(f"  ↳ {output[:217]}...", style="dim"))
 
     @staticmethod
+    def _summarize_skill_results_list(raw_results: list[Any]) -> str:
+        items = [r for r in raw_results if isinstance(r, dict)]
+        loaded_names = [str(r.get("skill") or "") for r in items if r.get("status") == "loaded"]
+        cached_names = [str(r.get("skill") or "") for r in items if r.get("status") != "loaded"]
+        total_chars = sum(
+            len(str(r.get("content") or "")) for r in items if r.get("status") == "loaded"
+        )
+        parts: list[str] = []
+        if loaded_names:
+            parts.append(
+                f"Loaded {len(loaded_names)} skill(s): {', '.join(loaded_names)} "
+                f"({total_chars / 1000.0:.1f} KB)"
+            )
+        if cached_names:
+            parts.append(f"already loaded: {', '.join(cached_names)}")
+        return "; ".join(parts)
+
+    @classmethod
+    def _summarize_load_skill_output(cls, output: str) -> str:
+        try:
+            parsed = json.loads(output)
+        except ValueError:
+            parsed = None
+        if not isinstance(parsed, dict):
+            return _preview_lines(output, max_lines=2)
+        summary = ""
+        if not parsed.get("success", True):
+            summary = f"load_skill error: {parsed.get('error', output[:120])}"
+        elif isinstance(parsed.get("resource"), str) and parsed["resource"]:
+            sk = str(parsed.get("skill") or "")
+            res = parsed["resource"]
+            kb = len(str(parsed.get("content") or "")) / 1000.0
+            summary = (
+                f"Already loaded resource {sk} ({res})"
+                if parsed.get("status") == "already_loaded"
+                else f"Loaded resource {sk} ({res}, {kb:.1f} KB)"
+            )
+        elif isinstance(parsed.get("results"), list):
+            summary = cls._summarize_skill_results_list(parsed["results"])
+        return summary or _preview_lines(output, max_lines=2)
+
+    @staticmethod
     def _summarize_caido_output(tool_name: str, output: str) -> str:
         try:
             parsed = json.loads(output)
@@ -357,6 +439,14 @@ class RichMissionRenderer:
         return _preview_lines(output, max_lines=4)
 
     def _handle_lifecycle_event(self, event: MissionEvent) -> None:
+        if event.data.get("skills_updated"):
+            status = str(event.data.get("status") or "")
+            self.agents_by_id[event.agent_id] = {
+                "name": event.agent_name,
+                "role": event.role,
+                "status": status or "running",
+            }
+            return
         self.flush_all()
         status = str(event.data.get("status") or "")
         self._last_phase = status or self._last_phase
@@ -494,9 +584,11 @@ class RichMissionRenderer:
         self._flush_thinking(event.agent_id)
         if event.agent_id in self._assistant_buffers:
             self._flush_assistant(event.agent_id)
+            self._last_flushed_assistant.pop(event.agent_id, None)
             return
+        last_flushed = self._last_flushed_assistant.pop(event.agent_id, None)
         text = str(event.data.get("content") or "").strip()
-        if text:
+        if text and text != last_flushed:
             badge = _format_role_badge(event.role, event.agent_name)
             badge.append("\n" + text)
             self._print(badge)
@@ -526,7 +618,7 @@ class RichMissionRenderer:
             reason = str(event.data.get("reason") or "blocked")
             self._print(
                 Text(
-                    f"⊘ [Egress Blocked · {event.role} {event.agent_name}] {dest} ({reason})",
+                    f"⊘ [Egress Blocked] {dest} ({reason})",
                     style="bold red",
                 )
             )
@@ -554,8 +646,14 @@ class RichMissionRenderer:
             )
             if etype == "assistant_delta":
                 self._flush_thinking(event.agent_id)
+                self._last_flushed_assistant.pop(event.agent_id, None)
             prev = buffers.get(event.agent_id, (event.agent_name, event.role, ""))
-            buffers[event.agent_id] = (event.agent_name, event.role, prev[2] + delta)
+            next_text = (
+                append_reasoning_delta(prev[2], delta)
+                if etype == "reasoning_delta"
+                else prev[2] + delta
+            )
+            buffers[event.agent_id] = (event.agent_name, event.role, next_text)
             self._refresh_footer()
         elif etype == "assistant_message":
             self._handle_assistant_message(event)

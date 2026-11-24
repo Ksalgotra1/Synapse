@@ -5,10 +5,16 @@ from __future__ import annotations
 import json
 import logging
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from agents import RunContextWrapper, function_tool
 from pydantic import BaseModel
+
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from agents.tool_context import ToolContext
 
 from synapse.report.cvss_utils import CvssBreakdown, compute_cvss31, score_to_severity
 from synapse.report.dedupe import check_duplicate_finding
@@ -27,14 +33,19 @@ ConfidenceLevel = Literal["high", "medium", "low"]
 ReachabilityVerdict = Literal["reachable", "not_reachable", "not_applicable"]
 
 
-class CodeLocationInput(BaseModel):
-    """Repository-relative code location reference for findings and fixes."""
+class FindingCodeLocationInput(BaseModel):
+    """Repository-relative root-cause code location for initial vulnerability filing."""
 
     file: str
     start_line: int
     end_line: int | None = None
     snippet: str | None = None
     label: str | None = None
+
+
+class CodeLocationInput(FindingCodeLocationInput):
+    """Repository-relative code location reference including fix hunks after GATE approval."""
+
     fix_before: str | None = None
     fix_after: str | None = None
 
@@ -69,7 +80,7 @@ def _get_report_state(ctx: RunContextWrapper[Any]) -> ReportState:
     return created
 
 
-def _locations_to_dicts(locations: list[CodeLocationInput] | None) -> list[dict[str, Any]]:
+def _locations_to_dicts(locations: Sequence[BaseModel] | None) -> list[dict[str, Any]]:
     if not locations:
         return []
     return validate_code_locations([loc.model_dump() for loc in locations])
@@ -148,7 +159,7 @@ async def create_vulnerability_report(
     cwe: str | None = None,
     endpoint: str | None = None,
     method: str | None = None,
-    code_locations: list[CodeLocationInput] | None = None,
+    code_locations: list[FindingCodeLocationInput] | None = None,
 ) -> str:
     """File a verified vulnerability finding with deterministic CVSS 3.1, Caido IDs, and dedupe."""
     err = _require_non_empty(
@@ -496,10 +507,14 @@ def list_reports(
     report_type: str | None = None,
 ) -> str:
     """List filed findings with summary metadata (ID, title, severity, CVSS, gate status)."""
+    clean_sev = clean_optional(severity)
+    clean_type = clean_optional(report_type)
     items = _get_report_state(ctx).list_findings(
-        severity=clean_optional(severity),
-        report_type=clean_optional(report_type),
+        severity=clean_sev,
+        report_type=clean_type,
     )
+    if clean_sev is None and clean_type is None and isinstance(ctx.context, dict):
+        ctx.context["_last_reports_seen_ids"] = [str(item.get("report_id") or "") for item in items]
     summaries = [
         {
             "report_id": item.get("report_id"),
@@ -524,6 +539,30 @@ def get_report(ctx: RunContextWrapper[Any], report_id: str) -> str:
     return _json_ok(report=found)
 
 
+def _wrap_create_vulnerability_report() -> None:
+    orig_invoke = create_vulnerability_report.on_invoke_tool
+
+    async def _guarded_invoke(ctx: ToolContext[Any], raw_input: str) -> Any:
+        if "fix_after" in raw_input:
+            try:
+                parsed = json.loads(raw_input)
+            except ValueError:
+                parsed = None
+            locs = parsed.get("code_locations") if isinstance(parsed, dict) else None
+            if isinstance(locs, list) and any(
+                isinstance(loc, dict) and str(loc.get("fix_after") or "").strip() for loc in locs
+            ):
+                return _json_err(
+                    "File the finding first without fix_after; attach verified patches via "
+                    "update_vulnerability_report only after GATE approval."
+                )
+        return await orig_invoke(ctx, raw_input)
+
+    create_vulnerability_report.on_invoke_tool = _guarded_invoke
+
+
+_wrap_create_vulnerability_report()
+
 REPORTING_TOOLS = [
     create_vulnerability_report,
     create_dependency_report,
@@ -537,6 +576,7 @@ __all__ = [
     "REPORTING_TOOLS",
     "CodeLocationInput",
     "ConfidenceLevel",
+    "FindingCodeLocationInput",
     "ReachabilityVerdict",
     "create_dependency_report",
     "create_vulnerability_report",

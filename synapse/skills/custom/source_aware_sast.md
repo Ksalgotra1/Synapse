@@ -59,8 +59,8 @@ xargs -r -n 200 sg run --pattern '$F($$$ARGS)' --json=stream < "$ART/sg-targets.
   > "$ART/ast-grep.json" 2> "$ART/ast-grep.log" || true
 gitleaks detect --source . --report-format json --report-path "$ART/gitleaks.json" || true
 trufflehog filesystem --no-update --json --no-verification . > "$ART/trufflehog.json" || true
-# Keep trivy focused on vuln/misconfig (secrets already covered above) and increase timeout for large repos
-trivy fs --scanners vuln,misconfig --timeout 30m --offline-scan \
+# Keep trivy focused on vuln/misconfig using the pre-seeded offline DB (TRIVY_CACHE_DIR=/home/pentester/.cache/trivy)
+trivy fs --scanners vuln,misconfig --timeout 30m --offline-scan --skip-db-update --skip-check-update --skip-version-check --disable-telemetry \
   --format json --output "$ART/trivy-fs.json" . || true
 ```
 
@@ -149,10 +149,10 @@ gitleaks detect --source . --report-format json --report-path /workspace/.source
 trufflehog filesystem --json . > /workspace/.source-aware/trufflehog.json
 ```
 
-Run repository-wide dependency and config checks:
+Run repository-wide dependency and config checks using the pre-seeded offline DB (`TRIVY_CACHE_DIR=/home/pentester/.cache/trivy`) so zero blocked registry egress occurs under scoped network policies:
 
 ```bash
-trivy fs --scanners vuln,misconfig --timeout 30m --offline-scan \
+trivy fs --scanners vuln,misconfig --timeout 30m --offline-scan --skip-db-update --skip-check-update --skip-version-check --disable-telemetry \
   --format json --output /workspace/.source-aware/trivy-fs.json . || true
 ```
 

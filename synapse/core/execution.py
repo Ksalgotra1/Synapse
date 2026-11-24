@@ -44,6 +44,7 @@ from synapse.llm.reasoning_stream import (
     is_content_policy_error,
     is_executor_shutdown_error,
     is_image_rejection_error,
+    is_quota_or_auth_exhausted,
     is_transient_model_error,
     rewrite_history_neutral_framing,
 )
@@ -77,6 +78,10 @@ logger = logging.getLogger(__name__)
 _MAX_TRANSIENT_ATTEMPTS = 4
 _MAX_RESUME_CYCLES = 40
 _MAX_CLOSURE_NUDGES = 2
+
+
+class OperatorSteerInterruptError(Exception):
+    """Internal control signal raised when operator steering preempts an idle LLM wait."""
 
 
 @dataclass
@@ -417,6 +422,49 @@ def _dispatch_run_item_event(
             _emit_event(run_ctx, "assistant_message", {"content": msg_text})
 
 
+async def _recover_quota_or_transient(
+    exc: Exception,
+    *,
+    attempt: int,
+    sqlite_session: SQLiteSession | None,
+    policy_retried: bool,
+    pool: KeyPoolManager,
+    last_leased_key: str | None,
+) -> tuple[bool, bool, str | None]:
+    """Handle quota rotation and bounded transient LLM retries."""
+    resume_msg = (
+        "Resume from where your previous turn stopped." if sqlite_session is not None else None
+    )
+    if is_quota_or_auth_exhausted(exc):
+        if pool.size > 1:
+            pool.mark_rate_limited(last_leased_key, retry_after=3600.0)
+            if pool.available_count() > 0:
+                logger.warning(
+                    "Quota/auth exhausted on active key (%s); rotating to remaining key (%d ready)",
+                    failure_text(exc),
+                    pool.available_count(),
+                )
+                return True, policy_retried, resume_msg
+        return False, policy_retried, None
+
+    if not is_transient_model_error(exc):
+        return False, policy_retried, None
+
+    err_msg = failure_text(exc)
+    delay = extract_retry_after(exc, default=min(2.0**attempt, 15.0))
+    if "429" in err_msg or "rate" in err_msg.lower():
+        pool.mark_rate_limited(last_leased_key, retry_after=delay)
+    logger.warning(
+        "Transient LLM error on attempt %d/%d (%s); retrying in %.1fs",
+        attempt,
+        _MAX_TRANSIENT_ATTEMPTS,
+        err_msg,
+        delay,
+    )
+    await asyncio.sleep(min(delay, 30.0))
+    return True, policy_retried, resume_msg
+
+
 async def _attempt_recovery(
     exc: Exception,
     *,
@@ -462,25 +510,14 @@ async def _attempt_recovery(
             await _rewrite_session_neutral(sqlite_session)
         return True, True, "Continue the authorized defensive security verification cleanly."
 
-    if is_transient_model_error(exc):
-        err_msg = failure_text(exc)
-        delay = extract_retry_after(exc, default=min(2.0**attempt, 15.0))
-        if "429" in err_msg or "rate" in err_msg.lower():
-            pool.mark_rate_limited(last_leased_key, retry_after=delay)
-        logger.warning(
-            "Transient LLM error on attempt %d/%d (%s); retrying in %.1fs",
-            attempt,
-            _MAX_TRANSIENT_ATTEMPTS,
-            err_msg,
-            delay,
-        )
-        await asyncio.sleep(min(delay, 30.0))
-        resume_msg = (
-            "Resume from where your previous turn stopped." if sqlite_session is not None else None
-        )
-        return True, policy_retried, resume_msg
-
-    return False, policy_retried, None
+    return await _recover_quota_or_transient(
+        exc,
+        attempt=attempt,
+        sqlite_session=sqlite_session,
+        policy_retried=policy_retried,
+        pool=pool,
+        last_leased_key=last_leased_key,
+    )
 
 
 def _finish_tools_for_role(role: str) -> frozenset[str]:
@@ -543,6 +580,94 @@ async def _drain_stream_events(
     return finish_confirmed
 
 
+def _resolve_operator_interrupt(
+    run_ctx: AgentRunContext,
+) -> tuple[asyncio.Event | None, Callable[[], bool], Callable[[], None]]:
+    coord = run_ctx.coordinator
+    if coord is not None:
+        aid = run_ctx.agent_id
+        return (
+            coord.operator_interrupt_event(aid),
+            lambda: coord.has_unread_operator_messages(aid),
+            lambda: coord.clear_operator_interrupt(aid),
+        )
+    inbox = run_ctx.operator_inbox
+    if inbox is not None:
+        return (
+            inbox.interrupt_event(),
+            inbox.has_unread,
+            inbox.clear_interrupt,
+        )
+    return None, lambda: False, lambda: None
+
+
+def _start_steer_watcher(
+    *,
+    stream_res: Any,
+    agent_id: str,
+    hooks: UsageBudgetHooks | None,
+    interrupt_evt: asyncio.Event | None,
+    has_unread_op: Callable[[], bool],
+    clear_interrupt: Callable[[], None],
+) -> tuple[asyncio.Task[None] | None, Callable[[], bool]]:
+    preempted = False
+    if interrupt_evt is None:
+        return None, lambda: preempted
+
+    async def _watch_interrupt() -> None:
+        nonlocal preempted
+        while True:
+            await interrupt_evt.wait()
+            active_tools = hooks.active_tool_calls if hooks is not None else 0
+            if active_tools == 0 and has_unread_op():
+                preempted = True
+                stream_res.cancel(mode="immediate")
+                return
+            clear_interrupt()
+
+    task = asyncio.create_task(_watch_interrupt(), name=f"steer-watch-{agent_id}")
+    return task, lambda: preempted
+
+
+async def _stop_steer_watcher(
+    watch_task: asyncio.Task[None] | None,
+    tool_ctx: Any,
+    run_ctx: AgentRunContext,
+) -> None:
+    if watch_task is not None:
+        watch_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await watch_task
+    for sync_key in ("_gate_verdict", "_finish_summary"):
+        if sync_key in tool_ctx:
+            run_ctx.extra[sync_key] = tool_ctx[sync_key]
+
+
+async def _raise_if_stream_failed(
+    *,
+    preempted: bool,
+    clear_interrupt: Callable[[], None],
+    sqlite_session: SQLiteSession | None,
+    pre_run_items: list[Any],
+    stream_res: Any,
+    agent_id: str,
+    finish_confirmed: bool,
+) -> None:
+    if preempted:
+        await _salvage_stream_to_session(sqlite_session, pre_run_items, stream_res, agent_id)
+        clear_interrupt()
+        raise OperatorSteerInterruptError("Preempted by operator steering.")
+    loop_exc = getattr(stream_res, "run_loop_exception", None)
+    if loop_exc is not None:
+        await _salvage_stream_to_session(sqlite_session, pre_run_items, stream_res, agent_id)
+        raise loop_exc
+    if not finish_confirmed:
+        refusal = extract_structured_refusal(stream_res)
+        if refusal:
+            await _salvage_stream_to_session(sqlite_session, pre_run_items, stream_res, agent_id)
+            raise ProviderRefusalError(refusal)
+
+
 async def _stream_single_attempt(
     *,
     agent: SandboxAgent[Any],
@@ -559,6 +684,7 @@ async def _stream_single_attempt(
     """Run one streamed Runner execution and forward reasoning/tool/usage events."""
     finish_confirmed = False
     pre_run_items = list(await sqlite_session.get_items()) if sqlite_session is not None else []
+    interrupt_evt, has_unread_op, clear_interrupt = _resolve_operator_interrupt(run_ctx)
     tool_ctx = run_ctx.to_tool_context()
     stream_res = Runner.run_streamed(
         agent,
@@ -569,6 +695,14 @@ async def _stream_single_attempt(
         run_config=run_cfg,
         session=sqlite_session,
     )
+    watch_task, is_preempted = _start_steer_watcher(
+        stream_res=stream_res,
+        agent_id=run_ctx.agent_id,
+        hooks=hooks,
+        interrupt_evt=interrupt_evt,
+        has_unread_op=has_unread_op,
+        clear_interrupt=clear_interrupt,
+    )
     try:
         try:
             finish_confirmed = await _drain_stream_events(
@@ -578,15 +712,19 @@ async def _stream_single_attempt(
                 call_id_to_name=call_id_to_name,
                 turn_started=turn_started,
             )
-        except RuntimeError as rt_exc:
-            if not is_executor_shutdown_error(rt_exc):
+        except asyncio.CancelledError:
+            if not is_preempted():
                 raise
-            logger.warning(
-                "Ignoring LiteLLM end-of-stream shutdown race for %s: %s",
-                run_ctx.agent_id,
-                rt_exc,
-            )
-            return getattr(stream_res, "final_output", None), finish_confirmed
+        except RuntimeError as rt_exc:
+            if not is_preempted():
+                if not is_executor_shutdown_error(rt_exc):
+                    raise
+                logger.warning(
+                    "Ignoring LiteLLM end-of-stream shutdown race for %s: %s",
+                    run_ctx.agent_id,
+                    rt_exc,
+                )
+                return getattr(stream_res, "final_output", None), finish_confirmed
     except (BudgetPausedError, SubagentBudgetReservedError, BudgetExceededError):
         await _salvage_stream_to_session(
             sqlite_session, pre_run_items, stream_res, run_ctx.agent_id
@@ -596,25 +734,22 @@ async def _stream_single_attempt(
         await _salvage_stream_to_session(
             sqlite_session, pre_run_items, stream_res, run_ctx.agent_id
         )
+        if is_preempted():
+            clear_interrupt()
+            raise OperatorSteerInterruptError("Preempted by operator steering.") from None
         raise
     finally:
-        for sync_key in ("_gate_verdict", "_finish_summary"):
-            if sync_key in tool_ctx:
-                run_ctx.extra[sync_key] = tool_ctx[sync_key]
+        await _stop_steer_watcher(watch_task, tool_ctx, run_ctx)
 
-    loop_exc = getattr(stream_res, "run_loop_exception", None)
-    if loop_exc is not None:
-        await _salvage_stream_to_session(
-            sqlite_session, pre_run_items, stream_res, run_ctx.agent_id
-        )
-        raise loop_exc
-    if not finish_confirmed:
-        refusal = extract_structured_refusal(stream_res)
-        if refusal:
-            await _salvage_stream_to_session(
-                sqlite_session, pre_run_items, stream_res, run_ctx.agent_id
-            )
-            raise ProviderRefusalError(refusal)
+    await _raise_if_stream_failed(
+        preempted=is_preempted(),
+        clear_interrupt=clear_interrupt,
+        sqlite_session=sqlite_session,
+        pre_run_items=pre_run_items,
+        stream_res=stream_res,
+        agent_id=run_ctx.agent_id,
+        finish_confirmed=finish_confirmed,
+    )
     return stream_res.final_output, finish_confirmed
 
 
@@ -758,6 +893,7 @@ async def _run_with_transient_retries(
             BudgetPausedError,
             SubagentBudgetReservedError,
             BudgetExceededError,
+            OperatorSteerInterruptError,
         ):
             raise
         except Exception as exc:
@@ -780,7 +916,9 @@ async def _run_with_transient_retries(
                 sqlite_session=sqlite_session,
                 policy_retried=policy_retried,
                 pool=pool,
-                last_leased_key=last_leased_key[0],
+                last_leased_key=(
+                    last_leased_key[0] or getattr(model_provider, "last_leased_key", None)
+                ),
             )
             if retry:
                 if next_input is not None:
@@ -883,7 +1021,10 @@ async def _wait_for_budget_unpause(
                 node.status = "waiting"
     if ctrl is None:
         return False, str(paused)
+    released = coord.release_slot(run_ctx.agent_id) if coord is not None else False
     await ctrl.wait_for_resume(paused.resume_epoch)
+    if coord is not None and released:
+        await coord.acquire_slot(run_ctx.agent_id)
     if coord is not None and (node := coord.get_node(run_ctx.agent_id)) is not None:
         with coord._lock:
             if node.status == "stopped":
@@ -976,6 +1117,42 @@ def _finalize_loop_result(
     )
 
 
+def _emit_start_lifecycle(run_ctx: AgentRunContext, model_name: str) -> None:
+    start_data: dict[str, Any] = {"status": "running", "model": model_name}
+    if run_ctx.is_root and run_ctx.loaded_skills:
+        start_data["skills"] = sorted(run_ctx.loaded_skills)
+    _emit_event(run_ctx, "agent_lifecycle", start_data)
+
+
+def _bind_spill_scope(
+    session_bundle: dict[str, Any] | None,
+) -> tuple[BaseSandboxSession | None, Any]:
+    sandbox_session: BaseSandboxSession | None = (
+        session_bundle.get("session") if session_bundle is not None else None
+    )
+    return sandbox_session, configure_spill_writer(_make_spill_writer(sandbox_session))
+
+
+async def _resume_after_budget_pause(
+    run_ctx: AgentRunContext,
+    paused: BudgetPausedError,
+    sqlite_session: SQLiteSession | None,
+    current_input: str,
+) -> tuple[bool, str | None, str]:
+    should_continue, pause_err = await _wait_for_budget_unpause(run_ctx, paused)
+    if not should_continue:
+        return False, pause_err, current_input
+    if sqlite_session is not None and await sqlite_session.get_items():
+        return True, None, "Continue from where your previous turn paused."
+    return True, None, current_input
+
+
+def _emit_stopped_on_cancel(run_ctx: AgentRunContext) -> str:
+    err = "Stopped by parent or mission shutdown."
+    _emit_event(run_ctx, "agent_lifecycle", {"status": "stopped", "error": err})
+    return err
+
+
 async def run_agent_loop(
     *,
     agent: SandboxAgent[Any],
@@ -998,20 +1175,15 @@ async def run_agent_loop(
             key_pool=key_pool,
         )
     )
-    sandbox_session: BaseSandboxSession | None = (
-        session_bundle.get("session") if session_bundle is not None else None
-    )
-    spill_token = configure_spill_writer(_make_spill_writer(sandbox_session))
-    _emit_event(run_ctx, "agent_lifecycle", {"status": "running", "model": model_name})
+    sandbox_session, spill_token = _bind_spill_scope(session_bundle)
+    _emit_start_lifecycle(run_ctx, model_name)
 
     call_id_to_name: dict[str, str] = {}
     current_input = initial_input
     final_output: Any = None
     last_error: str | None = None
     status: Literal["completed", "failed", "stopped"] = "failed"
-    closure_nudges = 0
-    coord = run_ctx.coordinator
-    resume_cycles = 0
+    closure_nudges = resume_cycles = 0
 
     try:
         while resume_cycles < _MAX_RESUME_CYCLES:
@@ -1034,17 +1206,27 @@ async def run_agent_loop(
                     hooks=hooks,
                 )
             except BudgetPausedError as paused:
-                should_continue, pause_err = await _wait_for_budget_unpause(run_ctx, paused)
-                if not should_continue:
-                    status = "stopped"
-                    last_error = pause_err
+                ok_pause, pause_err, current_input = await _resume_after_budget_pause(
+                    run_ctx, paused, sqlite_session, current_input
+                )
+                if not ok_pause:
+                    status, last_error = "stopped", pause_err
                     break
-                if sqlite_session is not None and await sqlite_session.get_items():
-                    current_input = "Continue from where your previous turn paused."
+                continue
+            except OperatorSteerInterruptError:
+                next_input, closure_nudges = await _next_coordination_input(
+                    run_ctx=run_ctx,
+                    coord=run_ctx.coordinator,
+                    closure_nudges=closure_nudges,
+                    require_finish_tool=require_finish_tool,
+                )
+                if next_input is None:
+                    status = "completed"
+                    break
+                current_input = next_input
                 continue
             except (SubagentBudgetReservedError, BudgetExceededError) as budget_exc:
-                status = "stopped"
-                last_error = str(budget_exc)
+                status, last_error = "stopped", str(budget_exc)
                 break
 
             resume_cycles += 1
@@ -1054,7 +1236,7 @@ async def run_agent_loop(
 
             next_input, closure_nudges = await _next_coordination_input(
                 run_ctx=run_ctx,
-                coord=coord,
+                coord=run_ctx.coordinator,
                 closure_nudges=closure_nudges,
                 require_finish_tool=require_finish_tool,
             )
@@ -1063,9 +1245,7 @@ async def run_agent_loop(
                 break
             current_input = next_input
     except asyncio.CancelledError:
-        status = "stopped"
-        last_error = "Stopped by parent or mission shutdown."
-        _emit_event(run_ctx, "agent_lifecycle", {"status": "stopped", "error": last_error})
+        _emit_stopped_on_cancel(run_ctx)
         raise
     finally:
         with contextlib.suppress(Exception):
