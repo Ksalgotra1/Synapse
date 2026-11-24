@@ -5,11 +5,12 @@ from __future__ import annotations
 import json
 import os
 import uuid
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Sequence
     from pathlib import Path
 
 
@@ -35,6 +36,7 @@ def _render_code_locations(
     locations: Sequence[Mapping[str, Any]],
     *,
     heading: str = "Code Locations",
+    allow_verified_fix: bool = False,
 ) -> list[str]:
     if not locations:
         return []
@@ -49,13 +51,14 @@ def _render_code_locations(
         snippet = str(loc.get("snippet") or "").rstrip()
         if snippet:
             lines.extend(["```", snippet, "```", ""])
-        fix_before = str(loc.get("fix_before") or "").rstrip()
-        fix_after = str(loc.get("fix_after") or "").rstrip()
-        if fix_before or fix_after:
-            lines.extend(["**Verified Fix:**", "", "```diff"])
-            lines.extend(f"- {b_line}" for b_line in fix_before.splitlines())
-            lines.extend(f"+ {a_line}" for a_line in fix_after.splitlines())
-            lines.extend(["```", ""])
+        if allow_verified_fix:
+            fix_before = str(loc.get("fix_before") or "").rstrip()
+            fix_after = str(loc.get("fix_after") or "").rstrip()
+            if fix_before or fix_after:
+                lines.extend(["**Verified Fix:**", "", "```diff"])
+                lines.extend(f"- {b_line}" for b_line in fix_before.splitlines())
+                lines.extend(f"+ {a_line}" for a_line in fix_after.splitlines())
+                lines.extend(["```", ""])
     return lines
 
 
@@ -80,9 +83,10 @@ def render_finding_markdown(finding: Mapping[str, Any]) -> str:
 
     if report_type == "dependency":
         lines.append(f"| **CVE** | `{finding.get('cve', '')}` |")
+        ecosystem = finding.get("ecosystem") or finding.get("package_ecosystem", "")
         lines.append(
             f"| **Package** | `{finding.get('package_name', '')}@"
-            f"{finding.get('installed_version', '')}` (`{finding.get('package_ecosystem', '')}`) |"
+            f"{finding.get('installed_version', '')}` (`{ecosystem}`) |"
         )
         lines.append(f"| **Manifest** | `{finding.get('manifest_path', '')}` |")
         lines.append(f"| **Fixed Version** | `{finding.get('fixed_version') or 'none'}` |")
@@ -125,11 +129,18 @@ def render_finding_markdown(finding: Mapping[str, Any]) -> str:
     if poc_script:
         lines.extend(["### PoC Script / Command", "", "```", poc_script, "```", ""])
 
-    lines.extend(_render_code_locations(finding.get("code_locations") or ()))
+    gate_approved = bool(finding.get("gate_approved"))
+    lines.extend(
+        _render_code_locations(
+            finding.get("code_locations") or (),
+            allow_verified_fix=gate_approved,
+        )
+    )
     lines.extend(
         _render_code_locations(
             finding.get("fix_locations") or (),
             heading="Verified Patch Hunks",
+            allow_verified_fix=gate_approved,
         )
     )
     return "\n".join(lines).rstrip() + "\n"
@@ -178,11 +189,15 @@ def render_executive_report(
             if amendments:
                 lines.append("#### Unfolded Amendments")
                 lines.append("")
-                lines.extend(
-                    f"- **{am.get('agent_name', am.get('agent_id', 'agent'))}**: "
-                    f"{am.get('addendum', '')}"
-                    for am in amendments
-                )
+                for am in amendments:
+                    author = (
+                        am.get("author_agent_name")
+                        or am.get("agent_name")
+                        or am.get("author_agent_id")
+                        or am.get("agent_id")
+                        or "agent"
+                    )
+                    lines.append(f"- **{author}**: {am.get('addendum', '')}")
                 lines.append("")
 
     if coverage_entries:
@@ -196,10 +211,17 @@ def render_executive_report(
         )
         for cov in coverage_entries:
             ev_preview = str(cov.get("evidence") or "").replace("\n", " ")[:120]
+            cov_class = cov.get("category") or cov.get("vulnerability_class") or ""
+            actor = cov.get("updated_by") or cov.get("created_by")
+            cov_agent = (
+                (actor.get("agent_name") if isinstance(actor, Mapping) else None)
+                or cov.get("agent_name")
+                or ""
+            )
             lines.append(
                 f"| `{cov.get('coverage_id', '')}` | `{cov.get('surface', '')}` | "
-                f"`{cov.get('vulnerability_class', '')}` | `{cov.get('outcome', '')}` | "
-                f"{cov.get('agent_name', '')} | {ev_preview} |"
+                f"`{cov_class}` | `{cov.get('outcome', '')}` | "
+                f"{cov_agent} | {ev_preview} |"
             )
         lines.append("")
 

@@ -431,6 +431,7 @@ RUN set -eux; \
     test -s /home/pentester/tools/wordlists/dirb/common.txt; \
     /app/.venv/bin/python -c "import caido_api, egress_policy, egress_gateway, hypothesis, flask_unsign, websockets, aiohttp"
 RUN rm -f /usr/local/bin/curl
+ENV HOME=/home/pentester
 ENV UV_PYTHON_INSTALL_DIR=/opt/uv-python
 ENV TRIVY_SKIP_VERSION_CHECK=true
 ENV TRIVY_DISABLE_TELEMETRY=true
@@ -441,6 +442,39 @@ RUN set -eux; \
     uv python list --only-installed
 RUN printf '%s\n' \
         '#!/bin/sh' \
+        'if [ -n "${SYNAPSE_EXCLUDED_PATHS_JSON:-}" ]; then' \
+        '  /app/.venv/bin/python - "$@" <<'\''PY'\''' \
+        'import sys, caido_api' \
+        'method = "GET"' \
+        'urls = []' \
+        'args = sys.argv[1:]' \
+        'i = 0' \
+        'while i < len(args):' \
+        '    a = args[i]' \
+        '    if a in ("-X", "--request") and i + 1 < len(args):' \
+        '        method = args[i + 1].upper(); i += 2; continue' \
+        '    if a.startswith("-X") and len(a) > 2:' \
+        '        method = a[2:].upper()' \
+        '    elif a.startswith("--request="):' \
+        '        method = a.split("=", 1)[1].upper()' \
+        '    elif a in ("--url",) and i + 1 < len(args):' \
+        '        urls.append(args[i + 1]); i += 2; continue' \
+        '    elif a.startswith("--url="):' \
+        '        urls.append(a.split("=", 1)[1])' \
+        '    elif a in ("-d", "--data", "--data-raw", "--data-binary", "--data-urlencode", "-F", "--form") or a.startswith("-d"):' \
+        '        if method == "GET": method = "POST"' \
+        '    elif a.startswith(("http://", "https://")):' \
+        '        urls.append(a)' \
+        '    i += 1' \
+        'for u in urls:' \
+        '    ok, reason = caido_api.check_excluded_path(method, u)' \
+        '    if not ok:' \
+        '        sys.stderr.write(f"caido-curl blocked by excluded_paths: {reason}\n")' \
+        '        sys.exit(77)' \
+        'PY' \
+        '  rc=$?' \
+        '  if [ "$rc" -ne 0 ]; then exit "$rc"; fi' \
+        'fi' \
         'exec /usr/bin/curl --proxy http://127.0.0.1:48080 --noproxy "" "$@"' \
         > /usr/local/bin/caido-curl && \
     chmod 0755 /usr/local/bin/caido-curl

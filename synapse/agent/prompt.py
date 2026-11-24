@@ -406,6 +406,7 @@ def render_scope_prompt(
     role: RoleType = "BREACH",
     diff_scope: str | None = None,
     mcp_connections: Sequence[Mapping[str, Any]] = (),
+    excluded_paths: Sequence[str] = (),
 ) -> str:
     """Render ``scope.jinja`` as the initial user mission task prompt."""
     template = _JINJA_ENV.get_template("scope.jinja")
@@ -417,6 +418,7 @@ def render_scope_prompt(
         role=role,
         diff_scope=diff_scope,
         mcp_connections=mcp_connections,
+        excluded_paths=list(excluded_paths),
     )
 
 

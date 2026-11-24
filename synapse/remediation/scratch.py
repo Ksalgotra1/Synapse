@@ -7,7 +7,7 @@ import posixpath
 import re
 import shlex
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from synapse.report.state import normalize_repo_relative_path
@@ -148,6 +148,7 @@ class DiffCaptureResult:
     untracked_files: list[str]
     tag_intact: bool
     workspace_dirty_delta: list[str]
+    hygiene_warnings: list[str] = field(default_factory=list)
 
 
 def _validate_component(value: str, *, label: str) -> str:
@@ -581,7 +582,70 @@ async def capture_scratch_diff(
         untracked_files=untracked_files,
         tag_intact=tag_intact,
         workspace_dirty_delta=workspace_dirty_delta,
+        hygiene_warnings=_detect_artifact_hygiene_warnings([*changed_files, *untracked_files]),
     )
+
+
+_ARTIFACT_DIR_SEGMENTS = frozenset(
+    {"venv", ".venv", "node_modules", "__pycache__", ".pytest_cache", ".mypy_cache"}
+)
+_CACHE_FILE_SUFFIXES = (".pyc", ".pyo")
+
+
+def non_cache_untracked_files(paths: Sequence[str]) -> list[str]:
+    """Return untracked scratch paths excluding ephemeral build/test cache artifacts."""
+    kept: list[str] = []
+    for raw in paths:
+        norm = str(raw).replace("\\", "/").strip()
+        if not norm:
+            continue
+        parts = set(norm.split("/"))
+        if parts & _ARTIFACT_DIR_SEGMENTS or norm.endswith(_CACHE_FILE_SUFFIXES):
+            continue
+        kept.append(norm)
+    return kept
+
+
+def _detect_artifact_hygiene_warnings(paths: Sequence[str]) -> list[str]:
+    warnings: list[str] = []
+    for path_str in paths:
+        parts = set(path_str.replace("\\", "/").split("/"))
+        matched = sorted(parts & _ARTIFACT_DIR_SEGMENTS)
+        if matched:
+            warnings.append(
+                f"Scratch diff contains environment/cache artifact "
+                f"`{path_str}` ({', '.join(matched)})."
+            )
+    return warnings
+
+
+async def snapshot_attempt_patch(
+    sandbox_session: BaseSandboxSession,
+    scratch_info: ScratchWorkspaceInfo,
+    attempt_num: int,
+    diff_bytes: bytes,
+) -> str | None:
+    """Persist non-empty candidate patch bytes inside scratch ``.git/`` before retries."""
+    if not diff_bytes.strip() or not scratch_info.is_git_repo:
+        return None
+    patch_path = posixpath.join(
+        scratch_info.scratch_dir,
+        ".git",
+        f"synapse-attempt-{int(attempt_num)}.patch",
+    )
+    await _run_exec(
+        sandbox_session,
+        "git",
+        *CANONICAL_GIT_DIFF_CONFIG,
+        "-C",
+        scratch_info.scratch_dir,
+        "diff",
+        "--binary",
+        "--no-ext-diff",
+        f"--output={patch_path}",
+        scratch_info.base_commit,
+    )
+    return patch_path
 
 
 async def cleanup_scratch_workspace(

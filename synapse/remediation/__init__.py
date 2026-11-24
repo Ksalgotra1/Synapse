@@ -34,13 +34,24 @@ from synapse.remediation.scratch import (
     parse_unified_diff_hunks,
     prepare_scratch_workspace,
     resolve_workspace_subdir_for_finding,
+    snapshot_attempt_patch,
+)
+from synapse.remediation.verifier import (
+    CheckExecutionResult,
+    DeclaredCheckInput,
+    HarnessVerificationReport,
+    record_mend_checks,
+    run_harness_checks,
 )
 
 
 __all__ = [
+    "CheckExecutionResult",
+    "DeclaredCheckInput",
     "DiffCaptureResult",
     "GitHubRepoRef",
     "GovernanceReport",
+    "HarnessVerificationReport",
     "PRPublishResult",
     "PRStageResult",
     "RemediationAttempt",
@@ -59,10 +70,13 @@ __all__ = [
     "persist_approved_patch",
     "prepare_scratch_workspace",
     "publish_github_pr",
+    "record_mend_checks",
     "remediate_finding",
     "remediate_findings",
     "render_pr_body",
     "resolve_github_access_token",
     "resolve_workspace_subdir_for_finding",
+    "run_harness_checks",
+    "snapshot_attempt_patch",
     "stage_fix_branch_and_proposal",
 ]

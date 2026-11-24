@@ -649,6 +649,7 @@ class SynapseTUIApp(App[int]):
                 status_sink=_status_sink,
                 settings=cfg,
                 targets=prepared.scope_targets,
+                run_dir=run_dir,
             )
             self._warm_session_bundle = session_bundle
             if session_bundle.get("host_caido_url"):
@@ -668,6 +669,7 @@ class SynapseTUIApp(App[int]):
                 skills=cfg_spec.skills,
                 is_whitebox=prepared.is_whitebox,
                 is_diff_scoped=prepared.is_diff_scoped,
+                diff_scope=prepared.diff_text,
                 model_name=cfg_spec.model,
                 max_turns=cfg_spec.max_turns,
                 max_agents=cfg_spec.max_agents,
@@ -1586,7 +1588,13 @@ class SynapseTUIApp(App[int]):
             self.live_bus = bus
             self._consume_bus_worker(bus)
 
-        report_state = ReportState.from_run_dir(self.run_dir, event_bus=bus)
+        report_state = (
+            self.live_handle.report_state
+            if self.live_handle is not None and self.live_handle.report_state is not None
+            else ReportState.from_run_dir(self.run_dir, event_bus=bus)
+        )
+        if report_state.event_bus is not bus:
+            report_state.event_bus = bus
         provisioner = (
             cfg_spec.session_provisioner
             if cfg_spec and cfg_spec.session_provisioner
@@ -1597,7 +1605,7 @@ class SynapseTUIApp(App[int]):
             if cfg_spec and cfg_spec.session_cleaner
             else session_manager.cleanup
         )
-        session_bundle = self._warm_session_bundle
+        session_bundle = None if self._mission_active else self._warm_session_bundle
         active_mounts: list[dict[str, Any]] | None = None
         temp_session_id: str | None = None
         if session_bundle is None:
@@ -1620,6 +1628,8 @@ class SynapseTUIApp(App[int]):
                 temp_session_id,
                 image=cfg.runtime.image,
                 local_sources=local_sources,
+                targets=report_state.targets,
+                run_dir=self.run_dir,
                 settings=cfg,
             )
         return bus, owns_bus, report_state, session_bundle, active_mounts, temp_session_id, cleaner
@@ -1777,7 +1787,13 @@ class SynapseTUIApp(App[int]):
             if self.live_bus is not None and not self.live_bus.is_closed
             else MissionEventBus(self.run_dir, run_id=self.state_store.run_id)
         )
-        report_state = ReportState.from_run_dir(self.run_dir, event_bus=bus)
+        report_state = (
+            self.live_handle.report_state
+            if self.live_handle is not None and self.live_handle.report_state is not None
+            else ReportState.from_run_dir(self.run_dir, event_bus=bus)
+        )
+        if report_state.event_bus is not bus:
+            report_state.event_bus = bus
         try:
             if publish:
                 pub = await publish_github_pr(

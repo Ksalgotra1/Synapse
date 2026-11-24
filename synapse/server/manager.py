@@ -11,6 +11,7 @@ import tempfile
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -19,6 +20,7 @@ from synapse.core.hooks import MissionBudgetController
 from synapse.core.mission_handle import LiveMissionHandle
 from synapse.core.mission_setup import (
     PreparedMissionTargets,
+    classify_targets,
     cleanup_run_staging,
     load_disk_agents,
     prepare_mission_targets,
@@ -94,6 +96,63 @@ class ManagedMission:
     remediation_tasks: set[asyncio.Task[Any]] = field(default_factory=set)
 
 
+_POLICY_STRICTNESS: dict[str, int] = {"open": 0, "scoped": 1, "offline": 2}
+
+
+def _validate_host_workspace_path(path_str: str, cfg: Settings, *, label: str) -> Path:
+    """Enforce server workspace-root containment when running under ``synapse serve``."""
+    candidate = Path(path_str).expanduser().resolve()
+    roots = [
+        Path(raw).expanduser().resolve()
+        for raw in (cfg.server.allowed_workspace_roots or ())
+        if str(raw).strip()
+    ]
+    if roots:
+        if not any(candidate.is_relative_to(root) for root in roots):
+            raise PermissionError(
+                f"Host {label} path {candidate} is outside configured allowed_workspace_roots."
+            )
+        return candidate
+    if cfg.server.enforce_workspace_roots:
+        raise PermissionError(
+            f"Host filesystem {label} paths are disabled on this server; "
+            "configure SYNAPSE_SERVER_ALLOWED_WORKSPACE_ROOTS or --allow-workspace-root."
+        )
+    return candidate
+
+
+def _apply_monotonic_policy(
+    cfg: Settings,
+    req: CreateMissionRequest,
+    rt_updates: dict[str, Any],
+) -> None:
+    if req.network_policy is not None:
+        base_rank = _POLICY_STRICTNESS[cfg.runtime.network_policy]
+        req_rank = _POLICY_STRICTNESS[req.network_policy]
+        if req_rank < base_rank:
+            raise PermissionError(
+                f"Cannot loosen server network_policy from {cfg.runtime.network_policy!r} "
+                f"to {req.network_policy!r} via HTTP API."
+            )
+        rt_updates["network_policy"] = req.network_policy
+    if req.allow_registries is not None:
+        if req.allow_registries and not cfg.runtime.allow_registries:
+            raise PermissionError("Cannot enable allow_registries when disabled by server policy.")
+        rt_updates["allow_registries"] = req.allow_registries
+    if req.allow_oob is not None:
+        if req.allow_oob and not cfg.runtime.allow_oob:
+            raise PermissionError("Cannot enable allow_oob when disabled by server policy.")
+        rt_updates["allow_oob"] = req.allow_oob
+    if req.allow_domains:
+        if cfg.runtime.network_policy != "open":
+            raise PermissionError(
+                "Cannot expand allow_domains via HTTP API when server network_policy != 'open'."
+            )
+        rt_updates["allow_domains"] = list(
+            dict.fromkeys([*cfg.runtime.allow_domains, *req.allow_domains])
+        )
+
+
 class MissionManager:
     """Stateful coordinator backing ``synapse serve`` REST and SSE endpoints."""
 
@@ -167,25 +226,21 @@ class MissionManager:
         if req is None:
             return {}
         rt_updates: dict[str, Any] = {}
-        for field_name in (
-            "network_policy",
-            "allow_registries",
-            "allow_oob",
-            "enable_raw_sockets",
-            "docker_network",
-        ):
-            val = getattr(req, field_name)
-            if val is not None:
-                rt_updates[field_name] = val
-        if req.allow_domains:
-            rt_updates["allow_domains"] = list(
-                dict.fromkeys([*cfg.runtime.allow_domains, *req.allow_domains])
+        _apply_monotonic_policy(cfg, req, rt_updates)
+        if req.max_rps is not None:
+            rt_updates["max_rps"] = (
+                min(float(cfg.runtime.max_rps), float(req.max_rps))
+                if cfg.runtime.max_rps is not None
+                else float(req.max_rps)
             )
-        if req.mcp_config is not None:
-            mcp_path = Path(req.mcp_config).expanduser()
-            if not mcp_path.is_file():
-                raise FileNotFoundError(f"MCP config file not found: {mcp_path}")
-            rt_updates["mcp_config"] = str(mcp_path)
+        if req.child_max_turns is not None:
+            rt_updates["child_max_turns"] = min(
+                int(cfg.runtime.child_max_turns), int(req.child_max_turns)
+            )
+        if req.exclude_paths:
+            rt_updates["exclude_paths"] = list(
+                dict.fromkeys([*cfg.runtime.exclude_paths, *req.exclude_paths])
+            )
         return rt_updates
 
     def _effective_settings(
@@ -219,6 +274,17 @@ class MissionManager:
         )
         validated_skills = validate_requested_skills(req.skills, role, max_skills=5)
         cfg = self._effective_settings(req.model, req)
+        for target in classify_targets(req.targets, cfg=cfg):
+            t_type = target.get("type")
+            details = target.get("details") or {}
+            if t_type == "local_code":
+                _validate_host_workspace_path(str(target["original"]), cfg, label="target")
+            elif t_type == "api_spec" and details.get("source") == "local_file":
+                _validate_host_workspace_path(
+                    str(details.get("target_spec") or target["original"]),
+                    cfg,
+                    label="api_spec",
+                )
         prepared = await prepare_mission_targets(
             req.targets,
             cfg=cfg,
@@ -317,6 +383,7 @@ class MissionManager:
                 status_sink=_status_sink,
                 settings=cfg,
                 targets=prepared.scope_targets,
+                run_dir=managed.run_dir,
             )
             if session_bundle.get("host_caido_url"):
                 handle.caido_url = str(session_bundle["host_caido_url"])
@@ -333,6 +400,7 @@ class MissionManager:
                 skills=skills,
                 is_whitebox=prepared.is_whitebox,
                 is_diff_scoped=prepared.is_diff_scoped,
+                diff_scope=prepared.diff_text,
                 model_name=req.model,
                 max_turns=req.max_turns,
                 max_agents=req.max_agents,
@@ -394,13 +462,14 @@ class MissionManager:
                 )
         finally:
             handle.cancel_pending_prompt()
-            managed.active = False
-            bus.close()
+            handle.session_bundle = None
             if session_bundle is not None or run_id in self._active_session_ids:
                 with contextlib.suppress(Exception):
                     await self._session_cleaner(run_id)
             self._active_session_ids.discard(run_id)
             cleanup_run_staging(run_id)
+            managed.active = False
+            bus.close()
 
     async def _run_warm_auto_remediate(
         self,
@@ -890,9 +959,11 @@ class MissionManager:
         cfg: Settings,
     ) -> RemediateFindingResponse:
         managed = self._missions.get(mission_id)
+        # Only reuse the warm sandbox after the scan has finished so GATE's offline_policy()
+        # never cuts off live BREACH probes during mid-scan remediation.
         warm_bundle = (
             managed.handle.session_bundle
-            if managed is not None and managed.active and managed.handle.session_bundle is not None
+            if managed is not None and not managed.active
             else None
         )
         owns_bus = False
@@ -907,7 +978,12 @@ class MissionManager:
         temp_session_id: str | None = None
         session_bundle: dict[str, Any] | None = warm_bundle
         active_mounts: list[dict[str, Any]] | None = None
-        report_state = ReportState.from_run_dir(run_dir, event_bus=bus)
+        report_state = (
+            managed.handle.report_state
+            if managed is not None and managed.handle.report_state is not None
+            else ReportState.from_run_dir(run_dir, event_bus=bus)
+        )
+        report_state.event_bus = bus
         rem_res: RemediationResult | None = None
         pr_meta: dict[str, Any] | None = None
 
@@ -937,6 +1013,8 @@ class MissionManager:
                     image=cfg.runtime.image,
                     local_sources=local_sources,
                     settings=cfg,
+                    targets=report_state.targets,
+                    run_dir=run_dir,
                 )
 
             assert session_bundle is not None
@@ -1027,7 +1105,11 @@ class MissionManager:
         owns_bus = live_bus is None
         bus = live_bus or MissionEventBus(run_dir, run_id=safe_mid)
         report_state = ReportState.from_run_dir(run_dir, event_bus=bus)
-        repo_override = Path(req.repo_path).expanduser().resolve() if req.repo_path else None
+        repo_override = (
+            _validate_host_workspace_path(req.repo_path, self.settings, label="repo_path")
+            if req.repo_path
+            else None
+        )
 
         try:
             if req.publish:
@@ -1141,6 +1223,56 @@ class MissionManager:
             managed.active = False
             with contextlib.suppress(Exception):
                 managed.bus.close()
+
+    async def reconcile_stale_runs(self, *, reap_orphans: bool = False) -> list[str]:
+        """Mark leftover ``running``/``starting`` disk runs as ``interrupted`` after restart."""
+        reconciled: list[str] = []
+        if not self.runs_root.is_dir():
+            return reconciled
+        now_iso = datetime.now(UTC).isoformat()
+        for entry in sorted(self.runs_root.iterdir()):
+            if not entry.is_dir() or entry.name in self._missions:
+                continue
+            touched = False
+            run_json = entry / "run.json"
+            if run_json.is_file():
+                try:
+                    raw = json.loads(run_json.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    raw = None
+                if isinstance(raw, dict) and str(raw.get("status") or "") in {
+                    "starting",
+                    "running",
+                }:
+                    raw["status"] = "interrupted"
+                    raw["interrupted_at"] = now_iso
+                    raw.setdefault("error", "Server restarted while mission was active.")
+                    run_json.write_text(json.dumps(raw, indent=2), encoding="utf-8")
+                    touched = True
+
+            runtime_json = entry / "state" / "runtime.json"
+            if runtime_json.is_file():
+                try:
+                    rt_raw = json.loads(runtime_json.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    rt_raw = None
+                if isinstance(rt_raw, dict) and str(rt_raw.get("status") or "") in {
+                    "starting",
+                    "active",
+                }:
+                    if reap_orphans:
+                        with contextlib.suppress(Exception):
+                            await asyncio.to_thread(
+                                session_manager.reap_runtime_metadata, rt_raw
+                            )
+                    rt_raw["status"] = "orphaned_reaped" if reap_orphans else "orphaned"
+                    rt_raw["updated_at"] = now_iso
+                    runtime_json.write_text(json.dumps(rt_raw, indent=2), encoding="utf-8")
+                    touched = True
+
+            if touched:
+                reconciled.append(entry.name)
+        return reconciled
 
 
 __all__ = [

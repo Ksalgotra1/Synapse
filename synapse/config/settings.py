@@ -65,11 +65,19 @@ def _parse_key_list(value: object) -> list[str]:
     return []
 
 
+_DEFAULT_CORS_ORIGINS: list[str] = [
+    "http://localhost:3000",
+    "http://127.0.0.1:3000",
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+]
+
+
 def _parse_cors_origins(value: object) -> list[str]:
     if value is None:
-        return ["*"]
+        return list(_DEFAULT_CORS_ORIGINS)
     parsed = _parse_key_list(value)
-    return parsed or ["*"]
+    return parsed or list(_DEFAULT_CORS_ORIGINS)
 
 
 _BASE_CONFIG = SettingsConfigDict(
@@ -247,7 +255,14 @@ class LlmSettings(BaseSettings):
 class DedupeSettings(BaseSettings):
     model_config = _BASE_CONFIG
 
+    enabled: bool = Field(default=True, alias="SYNAPSE_DEDUPE_ENABLED")
     model: str | None = Field(default=None, alias="SYNAPSE_DEDUPE_MODEL")
+    max_compare_findings: int = Field(
+        default=100,
+        ge=10,
+        le=500,
+        alias="SYNAPSE_DEDUPE_MAX_COMPARE",
+    )
     reasoning_effort: ReasoningEffort | None = Field(
         default=None,
         alias="SYNAPSE_DEDUPE_REASONING_EFFORT",
@@ -311,6 +326,15 @@ class RuntimeSettings(BaseSettings):
         default_factory=list,
         alias="SYNAPSE_ALLOW_DOMAINS",
     )
+    exclude_paths: Annotated[list[str], NoDecode] = Field(
+        default_factory=list,
+        alias="SYNAPSE_EXCLUDE_PATHS",
+    )
+    max_rps: float | None = Field(
+        default=None,
+        gt=0,
+        alias="SYNAPSE_MAX_RPS",
+    )
     allow_oob: bool = Field(default=False, alias="SYNAPSE_ALLOW_OOB")
     enable_raw_sockets: bool = Field(default=False, alias="SYNAPSE_ENABLE_RAW_SOCKETS")
     docker_network: str | None = Field(
@@ -323,13 +347,14 @@ class RuntimeSettings(BaseSettings):
     max_agents: int = Field(default=25, ge=1, le=200, alias="SYNAPSE_MAX_AGENTS")
     max_concurrency: int = Field(default=6, ge=1, le=32, alias="SYNAPSE_MAX_CONCURRENCY")
     max_agent_depth: int = Field(default=2, ge=1, le=10, alias="SYNAPSE_MAX_AGENT_DEPTH")
+    child_max_turns: int = Field(default=80, ge=5, le=500, alias="SYNAPSE_CHILD_MAX_TURNS")
 
     @field_validator("network_policy", mode="before")
     @classmethod
     def _normalize_network_policy(cls, value: object) -> object:
         return _lowercase(value)
 
-    @field_validator("allow_domains", mode="before")
+    @field_validator("allow_domains", "exclude_paths", mode="before")
     @classmethod
     def _normalize_allow_domains(cls, value: object) -> list[str]:
         return _parse_key_list(value)
@@ -341,6 +366,12 @@ class RemediationSettings(BaseSettings):
     auto_remediate: bool = Field(default=False, alias="SYNAPSE_AUTO_REMEDIATE")
     auto_pr: bool = Field(default=False, alias="SYNAPSE_AUTO_PR")
     max_gate_retries: int = Field(default=1, ge=0, le=5, alias="SYNAPSE_MAX_GATE_RETRIES")
+    persist_package_cache: bool = Field(default=True, alias="SYNAPSE_PERSIST_PACKAGE_CACHE")
+    package_cache_dir: str | None = Field(default=None, alias="SYNAPSE_PACKAGE_CACHE_DIR")
+    require_harness_checks: bool = Field(
+        default=True,
+        alias="SYNAPSE_REQUIRE_HARNESS_CHECKS",
+    )
 
 
 class GitHubSettings(BaseSettings):
@@ -359,16 +390,33 @@ class ServerSettings(BaseSettings):
     host: str = Field(default="127.0.0.1", alias="SYNAPSE_SERVER_HOST")
     port: int = Field(default=8000, ge=1, le=65535, alias="SYNAPSE_SERVER_PORT")
     api_key: str | None = Field(default=None, alias="SYNAPSE_SERVER_API_KEY", repr=False)
+    allow_unauthenticated: bool = Field(
+        default=False,
+        alias="SYNAPSE_SERVER_ALLOW_UNAUTHENTICATED",
+    )
     runs_dir: str | None = Field(default=None, alias="SYNAPSE_RUNS_DIR")
     cors_origins: Annotated[list[str], NoDecode] = Field(
-        default_factory=lambda: ["*"],
+        default_factory=lambda: list(_DEFAULT_CORS_ORIGINS),
         alias="SYNAPSE_CORS_ORIGINS",
+    )
+    allowed_workspace_roots: Annotated[list[str], NoDecode] = Field(
+        default_factory=list,
+        alias="SYNAPSE_SERVER_ALLOWED_WORKSPACE_ROOTS",
+    )
+    enforce_workspace_roots: bool = Field(
+        default=False,
+        alias="SYNAPSE_SERVER_ENFORCE_WORKSPACE_ROOTS",
     )
 
     @field_validator("cors_origins", mode="before")
     @classmethod
     def _normalize_cors_origins(cls, value: object) -> list[str]:
         return _parse_cors_origins(value)
+
+    @field_validator("allowed_workspace_roots", mode="before")
+    @classmethod
+    def _normalize_workspace_roots(cls, value: object) -> list[str]:
+        return _parse_key_list(value)
 
 
 class TelemetrySettings(BaseSettings):

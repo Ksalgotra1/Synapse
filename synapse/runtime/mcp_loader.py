@@ -209,6 +209,13 @@ class ManagedMCPPool:
         """Return names of connected MCP servers."""
         return [spec.name for spec, _ in self._connected]
 
+    def connection_summaries(self) -> list[dict[str, str]]:
+        """Return structured ``{name, purpose}`` descriptors for ``scope.jinja``."""
+        return [
+            {"name": spec.name, "purpose": spec.description}
+            for spec, _ in self._connected
+        ]
+
     def prompt_notes(self) -> str | None:
         """Render a concise summary line for ``<runtime_context>`` if servers are live."""
         if not self._connected:

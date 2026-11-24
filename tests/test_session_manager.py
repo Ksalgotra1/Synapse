@@ -6,7 +6,7 @@ import asyncio
 import io
 import tarfile
 from types import SimpleNamespace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from synapse.runtime.caido_handle import CaidoBootstrapHandle
 from synapse.runtime.docker_client import SynapseDockerSandboxClient
@@ -182,3 +182,91 @@ async def test_caido_bootstrap_handle_shield_and_close() -> None:
     assert handle.peek() is fake
     await handle.aclose()
     assert closed is True
+
+
+async def test_open_mode_still_drops_caps_and_deferred_runtime_updates(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    import json
+
+    from synapse.config.settings import RuntimeSettings, Settings
+    from synapse.runtime import session_manager
+    from synapse.runtime.session_manager import _build_container_env_map
+
+    class _FakeImages:
+        def get(self, _image: str) -> object:
+            return object()
+
+    class _FakeContainers:
+        def __init__(self) -> None:
+            self.created_kwargs: dict[str, Any] | None = None
+
+        def create(self, **kwargs: Any) -> Any:
+            self.created_kwargs = kwargs
+            return SimpleNamespace(id="cid-open", start=lambda: None, attrs={})
+
+    fake_docker = SimpleNamespace(
+        images=_FakeImages(),
+        containers=_FakeContainers(),
+        api=SimpleNamespace(create_endpoint_config=lambda **_kw: {}),
+        close=lambda: None,
+    )
+    open_client = SynapseDockerSandboxClient(fake_docker)
+    open_client.synapse_network_policy = "open"
+    open_client.synapse_enable_raw_sockets = False
+    await open_client._create_container("synapse-sandbox:latest", exposed_ports=(48080,))
+    open_kwargs = fake_docker.containers.created_kwargs
+    assert open_kwargs is not None
+    assert open_kwargs["cap_drop"] == ["ALL"]
+    assert "no-new-privileges:true" in open_kwargs["security_opt"]
+    assert open_kwargs["pids_limit"] == 512
+
+    cfg = Settings(runtime=RuntimeSettings(exclude_paths=["/admin"], max_rps=3.5))
+    env_map = _build_container_env_map(container_caido_url="http://127.0.0.1:48080", cfg=cfg)
+    assert env_map["HOME"] == "/home/pentester"
+    assert "SYNAPSE_HOST_UID" not in env_map
+    assert env_map["SYNAPSE_EXCLUDED_PATHS_JSON"] == '["/admin"]'
+    assert env_map["SYNAPSE_MAX_RPS"] == "3.5"
+
+    # Deferred bring_up updates state/runtime.json from starting -> active with container_id.
+    scan_id = "defer-rt-test"
+    run_dir = tmp_path / "run_def"
+    def _copy_state(*, update: dict[str, Any]) -> Any:
+        merged = {"container_id": "cid-def", "manifest": None}
+        merged.update(update)
+        return SimpleNamespace(**merged)
+
+    fake_session = SimpleNamespace(
+        state=SimpleNamespace(container_id="cid-def", manifest=None, model_copy=_copy_state),
+        resolve_exposed_port=lambda _p: asyncio.sleep(
+            0, result=SimpleNamespace(tls=False, host="127.0.0.1", port=48080)
+        ),
+    )
+
+    async def _fake_bring_up(**_kw: Any) -> tuple[Any, Any]:
+        return SimpleNamespace(delete=lambda _s: asyncio.sleep(0)), fake_session
+
+    monkeypatch.setattr(session_manager, "_bring_up_sandbox_session", _fake_bring_up)
+    monkeypatch.setattr(
+        session_manager,
+        "bootstrap_caido",
+        lambda *_a, **_kw: asyncio.sleep(
+            0, result=SimpleNamespace(aclose=lambda: asyncio.sleep(0))
+        ),
+    )
+    bundle = await session_manager.create_or_reuse(
+        scan_id,
+        image="synapse-sandbox:latest",
+        local_sources=[],
+        defer=True,
+        run_dir=run_dir,
+        settings=cfg,
+    )
+    try:
+        await bundle["caido_client"].get()
+        rt_doc = json.loads((run_dir / "state" / "runtime.json").read_text(encoding="utf-8"))
+        assert rt_doc["status"] == "active"
+        assert rt_doc["container_id"] == "cid-def"
+    finally:
+        await session_manager.cleanup(scan_id)

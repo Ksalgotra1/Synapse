@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -14,12 +15,18 @@ import litellm
 
 from synapse.config.loader import load_settings
 from synapse.config.models import DEFAULT_MODEL, normalize_litellm_model_name
+from synapse.llm.reasoning_stream import (
+    KeyPoolManager,
+    extract_retry_after,
+    is_transient_model_error,
+)
 
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
 
     from synapse.config.settings import Settings
+    from synapse.llm.request_log import TokenCostLedger
 
 
 logger = logging.getLogger(__name__)
@@ -184,6 +191,63 @@ def _parse_judge_json(raw_text: str, valid_ids: set[str]) -> DedupeVerdict:
     return DedupeVerdict(is_duplicate=False, confidence=confidence, reason=reason, method="llm")
 
 
+def _supports_reasoning_model(normalized_model: str) -> bool:
+    lowered = normalized_model.lower()
+    if any(tok in lowered for tok in ("/o1", "/o3", "/o4", "gpt-5", "deepseek-reasoner")):
+        return True
+    if lowered.startswith(("o1", "o3", "o4")):
+        return True
+    try:
+        checker = getattr(litellm, "supports_reasoning", None)
+        return bool(callable(checker) and checker(model=normalized_model))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _record_dedupe_usage(
+    resp: Any,
+    *,
+    model_name: str,
+    ledger: TokenCostLedger | None,
+) -> None:
+    if ledger is None or resp is None:
+        return
+    usage = getattr(resp, "usage", None)
+    if usage is None:
+        return
+    in_tokens = int(
+        getattr(usage, "input_tokens", None)
+        or getattr(usage, "prompt_tokens", None)
+        or 0
+    )
+    out_tokens = int(
+        getattr(usage, "output_tokens", None)
+        or getattr(usage, "completion_tokens", None)
+        or 0
+    )
+    in_details = (
+        getattr(usage, "input_tokens_details", None)
+        or getattr(usage, "prompt_tokens_details", None)
+    )
+    cached_tokens = (
+        int(getattr(in_details, "cached_tokens", 0) or 0) if in_details else 0
+    )
+    out_details = (
+        getattr(usage, "output_tokens_details", None)
+        or getattr(usage, "completion_tokens_details", None)
+    )
+    reason_tokens = (
+        int(getattr(out_details, "reasoning_tokens", 0) or 0) if out_details else 0
+    )
+    ledger.record(
+        model=model_name,
+        input_tokens=in_tokens,
+        cached_input_tokens=cached_tokens,
+        output_tokens=out_tokens,
+        reasoning_tokens=reason_tokens,
+    )
+
+
 async def _default_llm_judge(
     system_prompt: str,
     user_prompt: str,
@@ -193,25 +257,102 @@ async def _default_llm_judge(
     api_base: str | None,
     extra_headers: dict[str, str] | None,
     timeout_s: float,
+    api_keys: Sequence[str] | None = None,
+    reasoning_effort: str | None = None,
+    extra_body: dict[str, Any] | None = None,
+    ledger: TokenCostLedger | None = None,
 ) -> str:
+    normalized = normalize_litellm_model_name(model_name)
     kwargs: dict[str, Any] = {
-        "model": normalize_litellm_model_name(model_name),
+        "model": normalized,
         "messages": [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
         ],
-        "temperature": 0,
         "timeout": timeout_s,
         "api_key": api_key,
     }
+    effort = str(reasoning_effort or "").strip().lower()
+    if effort and effort not in {"none", "off"}:
+        kwargs["reasoning_effort"] = effort
+    if not (effort and effort not in {"none", "off"}) and not _supports_reasoning_model(normalized):
+        kwargs["temperature"] = 0
+    if extra_body:
+        kwargs["extra_body"] = dict(extra_body)
     if api_base:
         kwargs["api_base"] = api_base
     if extra_headers:
         kwargs["extra_headers"] = extra_headers
-    resp = await litellm.acompletion(**kwargs)
-    choices = getattr(resp, "choices", None) or []
-    message = getattr(choices[0], "message", None) if choices else None
-    return str(getattr(message, "content", "") or "")
+
+    pool = KeyPoolManager(list(api_keys or ([api_key] if api_key else [])))
+    last_exc: Exception | None = None
+    max_attempts = 2
+    for attempt in range(max_attempts):
+        leased_key = pool.lease_key() or api_key
+        if leased_key:
+            kwargs["api_key"] = leased_key
+        try:
+            resp = await litellm.acompletion(**kwargs)
+            _record_dedupe_usage(resp, model_name=model_name, ledger=ledger)
+            choices = getattr(resp, "choices", None) or []
+            message = getattr(choices[0], "message", None) if choices else None
+            return str(getattr(message, "content", "") or "")
+        except Exception as exc:
+            last_exc = exc
+            if leased_key and (
+                getattr(exc, "status_code", None) == 429 or "429" in str(exc)
+            ):
+                pool.mark_rate_limited(leased_key, retry_after=extract_retry_after(exc))
+            if attempt + 1 < max_attempts and is_transient_model_error(exc):
+                await asyncio.sleep(min(2.0, extract_retry_after(exc, default=0.5)))
+                continue
+            raise
+    assert last_exc is not None
+    raise last_exc
+
+
+def _select_comparison_candidates(
+    candidate: Mapping[str, Any],
+    vuln_existing: Sequence[Mapping[str, Any]],
+    *,
+    max_items: int,
+) -> list[Mapping[str, Any]]:
+    """Prioritize related endpoint/CWE/file findings before filling up with recent ones."""
+    if len(vuln_existing) <= max_items:
+        return list(vuln_existing)
+
+    cand_cwe = str(candidate.get("cwe") or "").strip().upper()
+    cand_ep = _normalized_endpoint_path(candidate.get("endpoint"))
+    cand_loc = _primary_location_key(candidate)
+    cand_file = cand_loc[0] if cand_loc is not None else ""
+
+    related: list[Mapping[str, Any]] = []
+    seen_indices: set[int] = set()
+    for idx, item in enumerate(vuln_existing):
+        item_cwe = str(item.get("cwe") or "").strip().upper()
+        item_ep = _normalized_endpoint_path(item.get("endpoint"))
+        item_loc = _primary_location_key(item)
+        item_file = item_loc[0] if item_loc is not None else ""
+        if (
+            (cand_cwe and item_cwe == cand_cwe)
+            or (cand_ep and item_ep == cand_ep)
+            or (cand_file and item_file == cand_file)
+        ):
+            related.append(item)
+            seen_indices.add(idx)
+
+    tail: list[Mapping[str, Any]] = []
+    remaining_budget = max_items - len(related)
+    if remaining_budget > 0:
+        for idx in range(len(vuln_existing) - 1, -1, -1):
+            if idx in seen_indices:
+                continue
+            tail.append(vuln_existing[idx])
+            if len(tail) >= remaining_budget:
+                break
+        tail.reverse()
+
+    return (related[:max_items] + tail)[:max_items]
 
 
 async def check_duplicate_finding(
@@ -221,6 +362,7 @@ async def check_duplicate_finding(
     settings: Settings | None = None,
     disable_llm: bool = False,
     llm_judge: Callable[[str, str], Awaitable[str]] | None = None,
+    ledger: TokenCostLedger | None = None,
 ) -> DedupeVerdict:
     """Run deterministic dedupe followed by fail-open LLM semantic dedupe."""
     det = check_deterministic_duplicate(candidate, existing)
@@ -233,9 +375,15 @@ async def check_duplicate_finding(
 
     cfg = settings or load_settings()
     model_name = (cfg.dedupe.model or cfg.llm.model or DEFAULT_MODEL).strip()
-    api_key = cfg.dedupe.api_key or cfg.llm.resolve_api_key(model_name)
+    api_keys = (
+        [cfg.dedupe.api_key.strip()]
+        if cfg.dedupe.api_key and cfg.dedupe.api_key.strip()
+        else cfg.llm.resolved_api_keys(model_name)
+    )
+    api_key = api_keys[0] if api_keys else None
     api_base = cfg.dedupe.api_base or cfg.llm.api_base
     extra_headers = cfg.dedupe.extra_headers or cfg.llm.extra_headers
+    extra_body = cfg.dedupe.extra_body or cfg.llm.extra_body
 
     if llm_judge is None and not api_key:
         return DedupeVerdict(
@@ -243,7 +391,8 @@ async def check_duplicate_finding(
             warning="LLM semantic deduplication skipped: no API key configured.",
         )
 
-    recent = vuln_existing[-25:]
+    max_compare = int(getattr(cfg.dedupe, "max_compare_findings", 100) or 100)
+    recent = _select_comparison_candidates(candidate, vuln_existing, max_items=max_compare)
     valid_ids = {str(item.get("report_id") or "") for item in recent}
     user_prompt = json.dumps(
         {
@@ -265,6 +414,10 @@ async def check_duplicate_finding(
                 api_base=api_base,
                 extra_headers=extra_headers,
                 timeout_s=min(float(cfg.llm.timeout), 45.0),
+                api_keys=api_keys,
+                reasoning_effort=cfg.dedupe.reasoning_effort,
+                extra_body=extra_body,
+                ledger=ledger,
             )
         )
         return _parse_judge_json(raw_reply, valid_ids)

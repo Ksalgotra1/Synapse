@@ -25,6 +25,7 @@ from synapse.config.loader import load_settings
 from synapse.config.models import DEFAULT_MODEL, SynapseProvider
 from synapse.config.tool_call_ids import CALL_ITEM_TYPES, OUTPUT_ITEM_TYPES
 from synapse.core.hooks import (
+    LLM_TURN_KEY,
     BudgetExceededError,
     BudgetPausedError,
     MissionBudgetController,
@@ -629,6 +630,18 @@ def _start_steer_watcher(
     return task, lambda: preempted
 
 
+_PERSISTENT_TOOL_CTX_KEYS: tuple[str, ...] = (
+    "_gate_verdict",
+    "_finish_summary",
+    "_declared_checks",
+    "_hook_state",
+    LLM_TURN_KEY,
+    "_last_reports_seen_ids",
+    "_finish_stale_rejected_once",
+    "_executive_summary",
+)
+
+
 async def _stop_steer_watcher(
     watch_task: asyncio.Task[None] | None,
     tool_ctx: Any,
@@ -638,7 +651,7 @@ async def _stop_steer_watcher(
         watch_task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await watch_task
-    for sync_key in ("_gate_verdict", "_finish_summary"):
+    for sync_key in _PERSISTENT_TOOL_CTX_KEYS:
         if sync_key in tool_ctx:
             run_ctx.extra[sync_key] = tool_ctx[sync_key]
 
@@ -1153,6 +1166,16 @@ def _emit_stopped_on_cancel(run_ctx: AgentRunContext) -> str:
     return err
 
 
+def _remaining_cumulative_turns(run_ctx: AgentRunContext, max_turns: int) -> int:
+    hook_state = run_ctx.extra.get("_hook_state")
+    raw_turns = (
+        hook_state.get(LLM_TURN_KEY)
+        if isinstance(hook_state, dict) and LLM_TURN_KEY in hook_state
+        else run_ctx.extra.get(LLM_TURN_KEY, 0)
+    )
+    return max_turns - int(raw_turns or 0)
+
+
 async def run_agent_loop(
     *,
     agent: SandboxAgent[Any],
@@ -1187,6 +1210,10 @@ async def run_agent_loop(
 
     try:
         while resume_cycles < _MAX_RESUME_CYCLES:
+            remaining_turns = _remaining_cumulative_turns(run_ctx, max_turns)
+            if remaining_turns <= 0:
+                status, last_error = "completed", f"Cumulative max_turns ({max_turns}) reached."
+                break
             run_ctx.extra.pop("_active_cycle_messages", None)
             try:
                 ok, final_output, finish_ok, last_error = await _run_with_transient_retries(
@@ -1198,7 +1225,7 @@ async def run_agent_loop(
                     sandbox_session=sandbox_session,
                     sqlite_session=sqlite_session,
                     cfg=cfg,
-                    max_turns=max_turns,
+                    max_turns=remaining_turns,
                     model_name=model_name,
                     call_id_to_name=call_id_to_name,
                     pool=pool,
@@ -1209,30 +1236,20 @@ async def run_agent_loop(
                 ok_pause, pause_err, current_input = await _resume_after_budget_pause(
                     run_ctx, paused, sqlite_session, current_input
                 )
-                if not ok_pause:
-                    status, last_error = "stopped", pause_err
-                    break
-                continue
+                if ok_pause:
+                    continue
+                status, last_error = "stopped", pause_err
+                break
             except OperatorSteerInterruptError:
-                next_input, closure_nudges = await _next_coordination_input(
-                    run_ctx=run_ctx,
-                    coord=run_ctx.coordinator,
-                    closure_nudges=closure_nudges,
-                    require_finish_tool=require_finish_tool,
-                )
-                if next_input is None:
-                    status = "completed"
-                    break
-                current_input = next_input
-                continue
+                pass
             except (SubagentBudgetReservedError, BudgetExceededError) as budget_exc:
                 status, last_error = "stopped", str(budget_exc)
                 break
-
-            resume_cycles += 1
-            if not ok or finish_ok:
-                status = "completed" if ok else "failed"
-                break
+            else:
+                resume_cycles += 1
+                if not ok or finish_ok:
+                    status = "completed" if ok else "failed"
+                    break
 
             next_input, closure_nudges = await _next_coordination_input(
                 run_ctx=run_ctx,

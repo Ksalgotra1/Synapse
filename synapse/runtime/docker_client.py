@@ -243,7 +243,7 @@ class SynapseDockerSandboxClient(DockerSandboxClient):
         if self.synapse_container_name:
             create_kwargs["name"] = self.synapse_container_name
 
-        if self.synapse_network_policy in ("scoped", "offline") and not raw_sockets:
+        if not raw_sockets:
             create_kwargs["cap_drop"] = ["ALL"]
             sec_opts = list(create_kwargs.get("security_opt") or [])
             if "no-new-privileges:true" not in sec_opts:
@@ -253,7 +253,7 @@ class SynapseDockerSandboxClient(DockerSandboxClient):
             if sys.platform == "linux" and os.getuid() != 1000:
                 create_kwargs["user"] = f"{os.getuid()}:{os.getgid()}"
                 create_kwargs["group_add"] = ["0"]
-        elif raw_sockets:
+        else:
             _append_network_caps(create_kwargs)
 
         if self.synapse_internal_network:

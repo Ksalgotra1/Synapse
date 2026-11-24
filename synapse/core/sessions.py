@@ -11,6 +11,7 @@ from typing import Any
 from agents import SQLiteSession
 
 from synapse.config.tool_call_ids import CALL_ITEM_TYPES, OUTPUT_ITEM_TYPES
+from synapse.utils.secret_files import ensure_secret_file_mode
 
 
 _OMITTED_IMAGE_PLACEHOLDER: dict[str, Any] = {
@@ -42,6 +43,7 @@ def configure_sqlite_pragmas(
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute(f"PRAGMA busy_timeout={timeout_val}")
         conn.commit()
+    ensure_secret_file_mode(path)
 
 
 def create_agent_session(

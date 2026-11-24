@@ -6,16 +6,20 @@ import asyncio
 import contextlib
 import inspect
 import io
+import json
 import logging
 import os
-import sys
 import tarfile
 import time
+from collections.abc import Mapping
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
+import docker
 from agents.sandbox.entries import BaseEntry, LocalDir
 from agents.sandbox.manifest import Environment, Manifest
+from docker.errors import DockerException
 
 from synapse.config import load_settings
 from synapse.runtime.backends import backend_supports_bind_mounts, get_backend
@@ -31,7 +35,7 @@ from synapse.runtime.egress_sidecar import (
 
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Mapping, Sequence
+    from collections.abc import Awaitable, Sequence
 
     from agents.sandbox.session import BaseSandboxSession
 
@@ -45,6 +49,7 @@ logger = logging.getLogger(__name__)
 _CONTAINER_CAIDO_PORT = 48080
 
 _SESSION_CACHE: dict[str, dict[str, Any]] = {}
+_RUNTIME_FILES: dict[str, Path] = {}
 
 _WORKSPACE_ROOT = "/workspace"
 
@@ -56,11 +61,20 @@ _EXTRA_FILE_EXTRACT_TIMEOUT_S = 120
 _EXTRA_FILE_MODE = 0o644
 
 
-def _host_identity_env() -> dict[str, str]:
-    platform_name: str = sys.platform
-    if platform_name != "linux":
-        return {}
-    return {"SYNAPSE_HOST_UID": str(os.getuid()), "SYNAPSE_HOST_GID": str(os.getgid())}
+def build_package_cache_mounts(cache_root: Path) -> list[dict[str, Any]]:
+    """Create per-run host package caches for ``uv``, ``pip``, ``npm``, and Go modules."""
+    specs = (
+        ("uv", "/home/pentester/.cache/uv"),
+        ("pip", "/home/pentester/.cache/pip"),
+        ("npm", "/home/pentester/.npm"),
+        ("gomod", "/home/pentester/go/pkg/mod"),
+    )
+    mounts: list[dict[str, Any]] = []
+    for sub, target in specs:
+        host_dir = (cache_root / sub).expanduser().resolve()
+        host_dir.mkdir(parents=True, exist_ok=True)
+        mounts.append({"source": str(host_dir), "target": target, "read_only": False})
+    return mounts
 
 
 def build_bind_mounts(local_sources: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -251,6 +265,7 @@ def _build_deferred_bundle(
     caido_url_fn: Any,
     caido_fn: Any,
     gw_holder: dict[str, Any],
+    on_ready: Any = None,
 ) -> dict[str, Any]:
     deferred = DeferredSandboxSession(
         bring_up,
@@ -270,6 +285,10 @@ def _build_deferred_bundle(
         if gw_state is not None:
             bundle["_gateway_state"] = gw_state
             bundle["egress_client"] = gw_state.get("egress_client")
+            bundle["egress_sidecar_id"] = gw_state.get("sidecar_id")
+            bundle["internal_network_id"] = gw_state.get("network_id")
+        if callable(on_ready):
+            on_ready(bundle, session, gw_state)
         resolved_url = await caido_url_fn(session)
         bundle["host_caido_url"] = resolved_url
         return await caido_fn(session, resolved_url)
@@ -283,9 +302,10 @@ def _build_deferred_bundle(
 def _build_container_env_map(
     *,
     container_caido_url: str,
-    use_egress_gateway: bool,
+    cfg: Settings,
 ) -> dict[str, str]:
     env_map: dict[str, str] = {
+        "HOME": "/home/pentester",
         "PYTHONUNBUFFERED": "1",
         "HOST_GATEWAY": "host.docker.internal",
         "http_proxy": container_caido_url,
@@ -293,8 +313,11 @@ def _build_container_env_map(
         "ALL_PROXY": container_caido_url,
         "NO_PROXY": "localhost,127.0.0.1",
     }
-    if not use_egress_gateway:
-        env_map.update(_host_identity_env())
+    excluded = [str(p).strip() for p in (cfg.runtime.exclude_paths or ()) if str(p).strip()]
+    if excluded:
+        env_map["SYNAPSE_EXCLUDED_PATHS_JSON"] = json.dumps(excluded)
+    if cfg.runtime.max_rps is not None and float(cfg.runtime.max_rps) > 0:
+        env_map["SYNAPSE_MAX_RPS"] = str(float(cfg.runtime.max_rps))
     return env_map
 
 
@@ -332,6 +355,131 @@ def _extract_container_id(session: Any) -> str | None:
     state = inner_state or getattr(session, "state", None)
     cid = getattr(state, "container_id", None)
     return str(cid) if cid else None
+
+
+def _write_runtime_metadata(path: Path, payload: Mapping[str, Any]) -> None:
+    with contextlib.suppress(OSError):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(dict(payload), indent=2), encoding="utf-8")
+
+
+def reap_runtime_metadata(runtime_data: Mapping[str, Any]) -> bool:
+    """Best-effort cleanup of orphaned container/sidecar/network recorded in runtime.json."""
+    try:
+        client = docker.from_env()
+    except (DockerException, OSError):
+        return False
+
+    acted = False
+    try:
+        for key in ("container_id", "egress_sidecar_id"):
+            cid = str(runtime_data.get(key) or "").strip()
+            if not cid:
+                continue
+            acted = True
+            with contextlib.suppress(DockerException, OSError):
+                client.containers.get(cid).remove(force=True)
+        net_id = str(runtime_data.get("internal_network_id") or "").strip()
+        if net_id:
+            acted = True
+            with contextlib.suppress(DockerException, OSError):
+                client.networks.get(net_id).remove()
+    finally:
+        with contextlib.suppress(DockerException, OSError):
+            client.close()
+    return acted
+
+
+def _resolve_package_cache_mounts(
+    cfg: Settings,
+    package_cache_dir: Path | str | None,
+    run_dir: Path | str | None,
+) -> list[dict[str, Any]]:
+    if not cfg.remediation.persist_package_cache:
+        return []
+    cache_root: Path | None = None
+    if cfg.remediation.package_cache_dir:
+        cache_root = Path(cfg.remediation.package_cache_dir).expanduser()
+    elif package_cache_dir is not None:
+        cache_root = Path(package_cache_dir).expanduser()
+    elif run_dir is not None:
+        cache_root = Path(run_dir).expanduser() / ".pkg-cache"
+    return build_package_cache_mounts(cache_root) if cache_root is not None else []
+
+
+def _prepare_mounts_and_manifest(
+    *,
+    backend_name: str,
+    local_sources: list[dict[str, Any]],
+    cfg: Settings,
+    package_cache_dir: Path | str | None,
+    run_dir: Path | str | None,
+    container_caido_url: str,
+) -> tuple[list[dict[str, Any]], Manifest]:
+    supports_bind = backend_supports_bind_mounts(backend_name)
+    bind_mounts = build_bind_mounts(local_sources) if supports_bind else []
+    if supports_bind:
+        bind_mounts.extend(_resolve_package_cache_mounts(cfg, package_cache_dir, run_dir))
+    entries: dict[str | Path, BaseEntry] = (
+        {} if supports_bind else build_manifest_entries(local_sources)
+    )
+    env_map = _build_container_env_map(
+        container_caido_url=container_caido_url,
+        cfg=cfg,
+    )
+    manifest = Manifest(entries=entries, environment=Environment(value=cast("Any", env_map)))
+    return bind_mounts, manifest
+
+
+def _record_runtime_state(
+    scan_id: str,
+    bundle: dict[str, Any],
+    *,
+    run_dir: Path | str | None,
+    backend_name: str,
+    image: str,
+    status: str,
+    session: Any = None,
+    gw_state: Mapping[str, Any] | None = None,
+) -> None:
+    if run_dir is None:
+        return
+    runtime_path = Path(run_dir).expanduser() / "state" / "runtime.json"
+    _RUNTIME_FILES[scan_id] = runtime_path
+    bundle["_runtime_path"] = runtime_path
+    _write_runtime_metadata(
+        runtime_path,
+        {
+            "scan_id": scan_id,
+            "backend": backend_name,
+            "image": image,
+            "status": status,
+            "pid": os.getpid(),
+            "updated_at": datetime.now(UTC).isoformat(),
+            "container_id": _extract_container_id(session) if session is not None else None,
+            "egress_sidecar_id": gw_state.get("sidecar_id") if gw_state else None,
+            "internal_network_id": gw_state.get("network_id") if gw_state else None,
+        },
+    )
+
+
+def _mark_runtime_cleaned_up(scan_id: str, runtime_path: Path | None) -> None:
+    if not isinstance(runtime_path, Path):
+        return
+    existing_meta: dict[str, Any] = {}
+    if runtime_path.is_file():
+        with contextlib.suppress(OSError, json.JSONDecodeError):
+            loaded = json.loads(runtime_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                existing_meta = loaded
+    existing_meta.update(
+        {
+            "scan_id": scan_id,
+            "status": "cleaned_up",
+            "cleaned_at": datetime.now(UTC).isoformat(),
+        }
+    )
+    _write_runtime_metadata(runtime_path, existing_meta)
 
 
 async def _bring_up_sandbox_session(
@@ -400,6 +548,37 @@ async def _bring_up_sandbox_session(
     return client, session
 
 
+def _warn_open_and_tls_limits(
+    scan_id: str,
+    *,
+    cfg: Settings,
+    targets: Sequence[Mapping[str, Any]] | None,
+    report: StatusSink,
+) -> None:
+    if cfg.runtime.network_policy == "open":
+        logger.warning(
+            "Sandbox network_policy='open': container %s has unrestricted egress.",
+            scan_id,
+        )
+        report("Warning: network_policy=open (unrestricted egress)")
+    has_https_target = any(
+        str(t.get("original") or t.get("value") or "").strip().lower().startswith("https://")
+        for t in (targets or ())
+        if isinstance(t, Mapping)
+    )
+    has_http_limits = bool(cfg.runtime.exclude_paths) or (
+        cfg.runtime.max_rps is not None and float(cfg.runtime.max_rps) > 0
+    )
+    if has_https_target and has_http_limits:
+        logger.warning(
+            "exclude_paths/max_rps with https:// targets enforces HTTP-level checks in "
+            "caido-curl, caido_api.make_http_client(), repeat_request, and CONNECT host pacing, "
+            "while raw TLS-tunneling CLI tools (sqlmap/ffuf/agent-browser) bypass upstream "
+            "encrypted CONNECT path inspection."
+        )
+        report("Warning: TLS CLI tools bypass CONNECT path inspection")
+
+
 async def create_or_reuse(
     scan_id: str,
     *,
@@ -410,6 +589,8 @@ async def create_or_reuse(
     defer: bool = False,
     settings: Settings | None = None,
     targets: Sequence[Mapping[str, Any]] | None = None,
+    package_cache_dir: Path | str | None = None,
+    run_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     """Return the cached session bundle for *scan_id* or provision a new sandbox."""
 
@@ -429,19 +610,15 @@ async def create_or_reuse(
         backend_name == "docker" and cfg.runtime.network_policy in ("scoped", "offline")
     )
 
-    supports_bind = backend_supports_bind_mounts(backend_name)
-    bind_mounts = build_bind_mounts(local_sources) if supports_bind else []
-    entries: dict[str | Path, BaseEntry] = (
-        {} if supports_bind else build_manifest_entries(local_sources)
-    )
-
     container_caido_url = f"http://127.0.0.1:{_CONTAINER_CAIDO_PORT}"
-    env_map = _build_container_env_map(
+    bind_mounts, manifest = _prepare_mounts_and_manifest(
+        backend_name=backend_name,
+        local_sources=local_sources,
+        cfg=cfg,
+        package_cache_dir=package_cache_dir,
+        run_dir=run_dir,
         container_caido_url=container_caido_url,
-        use_egress_gateway=use_egress_gateway,
     )
-    manifest = Manifest(entries=entries, environment=Environment(value=cast("Any", env_map)))
-
     logger.info(
         "Creating sandbox session for scan %s (backend=%s, image=%s, network_policy=%s)",
         scan_id,
@@ -449,12 +626,7 @@ async def create_or_reuse(
         image,
         cfg.runtime.network_policy,
     )
-    if cfg.runtime.network_policy == "open":
-        logger.warning(
-            "Sandbox network_policy='open': container %s has unrestricted egress.",
-            scan_id,
-        )
-        report("Warning: network_policy=open (unrestricted egress)")
+    _warn_open_and_tls_limits(scan_id, cfg=cfg, targets=targets, report=report)
 
     gw_holder: dict[str, Any] = {}
 
@@ -496,6 +668,24 @@ async def create_or_reuse(
             upstream_proxy=upstream,
         )
 
+    def _on_deferred_ready(
+        deferred_bundle: dict[str, Any],
+        ready_session: Any,
+        ready_gw_state: Mapping[str, Any] | None,
+    ) -> None:
+        if scan_id not in _SESSION_CACHE or deferred_bundle.get("_cleaned_up"):
+            return
+        _record_runtime_state(
+            scan_id,
+            deferred_bundle,
+            run_dir=run_dir,
+            backend_name=backend_name,
+            image=image,
+            status="active",
+            session=ready_session,
+            gw_state=ready_gw_state,
+        )
+
     if defer:
         bring_up = asyncio.create_task(_bring_up(), name=f"sandbox-bring-up-{scan_id}")
         bundle = _build_deferred_bundle(
@@ -505,6 +695,15 @@ async def create_or_reuse(
             caido_url_fn=_caido_url,
             caido_fn=_caido,
             gw_holder=gw_holder,
+            on_ready=_on_deferred_ready,
+        )
+        _record_runtime_state(
+            scan_id,
+            bundle,
+            run_dir=run_dir,
+            backend_name=backend_name,
+            image=image,
+            status="starting",
         )
         _SESSION_CACHE[scan_id] = bundle
         logger.info("Sandbox session for scan %s deferred and cached", scan_id)
@@ -528,6 +727,16 @@ async def create_or_reuse(
         "egress_sidecar_id": gw_state.get("sidecar_id") if gw_state else None,
         "internal_network_id": gw_state.get("network_id") if gw_state else None,
     }
+    _record_runtime_state(
+        scan_id,
+        bundle,
+        run_dir=run_dir,
+        backend_name=backend_name,
+        image=image,
+        status="active",
+        session=session,
+        gw_state=gw_state,
+    )
     _SESSION_CACHE[scan_id] = bundle
     logger.info("Sandbox session for scan %s ready and cached", scan_id)
     return bundle
@@ -563,39 +772,45 @@ async def _discard_session(client: Any, session: Any) -> None:
 
 async def cleanup(scan_id: str) -> None:
     """Tear down *scan_id*'s containers, internal network, and cache entry."""
+    tracked_runtime_path = _RUNTIME_FILES.pop(scan_id, None)
     bundle = _SESSION_CACHE.pop(scan_id, None)
     if bundle is None:
         logger.debug("cleanup(%s): no cached session", scan_id)
+        _mark_runtime_cleaned_up(scan_id, tracked_runtime_path)
         return
+    bundle["_cleaned_up"] = True
 
-    caido_client = bundle.get("caido_client")
-    if caido_client is not None:
-        try:
-            await caido_client.aclose()
-        except Exception:
-            logger.debug("cleanup(%s): caido_client.aclose() raised", scan_id, exc_info=True)
-
+    runtime_path = bundle.get("_runtime_path") or tracked_runtime_path
     client = bundle["client"]
-    try:
-        await client.delete(bundle["session"])
-        logger.info("Cleaned up sandbox session for scan %s", scan_id)
-    except Exception:
-        logger.exception(
-            "cleanup(%s): client.delete raised; container may need manual reaping",
-            scan_id,
-        )
-
     gw_holder = bundle.get("_gateway_holder") or {}
-    gw_state = bundle.get("_gateway_state") or gw_holder.get("state")
-    if gw_state is not None:
+    try:
+        caido_client = bundle.get("caido_client")
+        if caido_client is not None:
+            try:
+                await caido_client.aclose()
+            except Exception:
+                logger.debug("cleanup(%s): caido_client.aclose() raised", scan_id, exc_info=True)
         try:
-            await asyncio.to_thread(teardown_gateway_state_sync, gw_state)
+            await client.delete(bundle["session"])
+            logger.info("Cleaned up sandbox session for scan %s", scan_id)
         except Exception:
-            logger.exception("cleanup(%s): egress sidecar teardown raised", scan_id)
+            logger.exception(
+                "cleanup(%s): client.delete raised; container may need manual reaping",
+                scan_id,
+            )
+    finally:
+        gw_state = bundle.get("_gateway_state") or gw_holder.get("state")
+        if gw_state is not None:
+            try:
+                await asyncio.shield(asyncio.to_thread(teardown_gateway_state_sync, gw_state))
+            except Exception:
+                logger.exception("cleanup(%s): egress sidecar teardown raised", scan_id)
 
-    docker_client = getattr(client, "docker_client", None)
-    if docker_client is not None:
-        try:
-            docker_client.close()
-        except Exception:
-            logger.debug("cleanup(%s): docker_client.close() raised", scan_id, exc_info=True)
+        docker_client = getattr(client, "docker_client", None)
+        if docker_client is not None:
+            try:
+                docker_client.close()
+            except Exception:
+                logger.debug("cleanup(%s): docker_client.close() raised", scan_id, exc_info=True)
+
+        _mark_runtime_cleaned_up(scan_id, runtime_path)

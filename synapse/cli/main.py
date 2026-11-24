@@ -159,6 +159,24 @@ def _add_scan_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -
         help="Additional allowed outbound domain, wildcard, or host:port",
     )
     scan.add_argument(
+        "--exclude-path",
+        action="append",
+        default=None,
+        help="Path prefix or glob pattern to block/exclude from active testing (e.g. /admin/reset)",
+    )
+    scan.add_argument(
+        "--max-rps",
+        type=float,
+        default=None,
+        help="Maximum outbound requests per second per host enforced by the egress proxy",
+    )
+    scan.add_argument(
+        "--child-max-turns",
+        type=int,
+        default=None,
+        help="Maximum LLM turns per spawned BREACH subagent (default: 80)",
+    )
+    scan.add_argument(
         "--allow-oob",
         action="store_true",
         help="Allow default OAST/interactsh domains in scoped mode",
@@ -200,11 +218,30 @@ def _add_post_scan_parsers(sub: argparse._SubParsersAction[argparse.ArgumentPars
 
     rem = sub.add_parser("remediate", help="Run MEND <-> GATE remediation for a completed run")
     rem.add_argument("run_id", help="Run ID under synapse_runs/ or path to a run directory")
-    rem.add_argument("--findings", action="append", default=None, help="Comma-separated report IDs")
+    rem.add_argument(
+        "--findings",
+        "--finding",
+        dest="findings",
+        action="append",
+        default=None,
+        help="Comma-separated report IDs",
+    )
     rem.add_argument("--all", action="store_true", help="Remediate all findings in the run")
     rem.add_argument("--model", default=None, help="LLM model identifier override")
     rem.add_argument("--max-turns", type=int, default=120)
     rem.add_argument("--max-gate-retries", type=int, default=None)
+    rem.add_argument(
+        "--network-policy",
+        choices=["scoped", "offline", "open"],
+        default=None,
+        help="Container outbound egress policy override during remediation",
+    )
+    rem.add_argument(
+        "--max-budget",
+        type=float,
+        default=None,
+        help="Maximum shared remediation LLM spend in USD",
+    )
     rem.add_argument("--auto-pr", action="store_true", help="Stage/publish PRs after approval")
     rem.add_argument("--draft-pr", action="store_true", help="Open generated PRs as drafts")
     rem.add_argument("--verbose", action="store_true")
@@ -250,6 +287,17 @@ def _build_parser() -> argparse.ArgumentParser:
     serve.add_argument("--port", type=int, default=None, help="TCP port (default: 8000)")
     serve.add_argument("--runs-dir", type=Path, default=None, help="Mission runs root directory")
     serve.add_argument("--api-key", default=None, help="Optional bearer/X-API-Key token")
+    serve.add_argument(
+        "--allow-unauthenticated",
+        action="store_true",
+        help="Explicitly permit binding on non-loopback hosts without an API key",
+    )
+    serve.add_argument(
+        "--allow-workspace-root",
+        action="append",
+        default=None,
+        help="Permitted host workspace root for local targets/repos via HTTP API",
+    )
     return parser
 
 
@@ -268,6 +316,21 @@ def _build_llm_cli_overrides(args: argparse.Namespace) -> dict[str, Any]:
     return llm_updates
 
 
+def _apply_rate_and_turn_overrides(rt_updates: dict[str, Any], args: argparse.Namespace) -> None:
+    raw_rps = getattr(args, "max_rps", None)
+    if raw_rps is not None:
+        rps_val = float(raw_rps)
+        if not math.isfinite(rps_val) or rps_val <= 0:
+            raise ValueError("--max-rps must be a finite number greater than 0.")
+        rt_updates["max_rps"] = rps_val
+    raw_child_turns = getattr(args, "child_max_turns", None)
+    if raw_child_turns is not None:
+        child_turns = int(raw_child_turns)
+        if child_turns < 5:
+            raise ValueError("--child-max-turns must be at least 5.")
+        rt_updates["child_max_turns"] = child_turns
+
+
 def _build_runtime_cli_overrides(cfg: Settings, args: argparse.Namespace) -> dict[str, Any]:
     rt_updates: dict[str, Any] = {}
     if getattr(args, "network_policy", None):
@@ -276,8 +339,15 @@ def _build_runtime_cli_overrides(cfg: Settings, args: argparse.Namespace) -> dic
         rt_updates["allow_registries"] = False
     extra_domains = _parse_skills(getattr(args, "allow_domain", None))
     if extra_domains:
-        merged_domains = [*cfg.runtime.allow_domains, *extra_domains]
-        rt_updates["allow_domains"] = list(dict.fromkeys(merged_domains))
+        rt_updates["allow_domains"] = list(
+            dict.fromkeys([*cfg.runtime.allow_domains, *extra_domains])
+        )
+    extra_excludes = _parse_skills(getattr(args, "exclude_path", None))
+    if extra_excludes:
+        rt_updates["exclude_paths"] = list(
+            dict.fromkeys([*cfg.runtime.exclude_paths, *extra_excludes])
+        )
+    _apply_rate_and_turn_overrides(rt_updates, args)
     if bool(getattr(args, "allow_oob", False)):
         rt_updates["allow_oob"] = True
     if bool(getattr(args, "enable_raw_sockets", False)):
@@ -391,7 +461,7 @@ async def _run_scan(args: argparse.Namespace, console: Console) -> int:
         run_dir.mkdir(parents=True, exist_ok=True)
 
         bus = MissionEventBus(run_dir, run_id=run_id)
-        ledger = TokenCostLedger()
+        ledger = TokenCostLedger(cfg.llm)
         renderer = RichMissionRenderer(
             console=console,
             verbose=bool(args.verbose),
@@ -427,6 +497,7 @@ async def _run_scan(args: argparse.Namespace, console: Console) -> int:
             status_sink=_status_sink,
             settings=cfg,
             targets=prepared.scope_targets,
+            run_dir=run_dir,
         )
 
         scan_result = await run_synapse_scan(
@@ -441,6 +512,7 @@ async def _run_scan(args: argparse.Namespace, console: Console) -> int:
             skills=validated_skills,
             is_whitebox=prepared.is_whitebox,
             is_diff_scoped=prepared.is_diff_scoped,
+            diff_scope=prepared.diff_text,
             model_name=args.model,
             max_turns=int(args.max_turns),
             max_agents=args.max_agents,
@@ -590,6 +662,8 @@ def _run_serve_cmd(args: argparse.Namespace) -> int:
         port=args.port,
         runs_dir=args.runs_dir,
         api_key=args.api_key,
+        allow_unauthenticated=bool(getattr(args, "allow_unauthenticated", False)),
+        allowed_workspace_roots=getattr(args, "allow_workspace_root", None),
     )
     return 0
 

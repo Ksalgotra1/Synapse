@@ -29,12 +29,16 @@ from synapse.remediation.scratch import (
     ScratchWorkspaceInfo,
     capture_scratch_diff,
     cleanup_scratch_workspace,
+    non_cache_untracked_files,
     parse_unified_diff_hunks,
     prepare_scratch_workspace,
     resolve_workspace_subdir_for_finding,
+    snapshot_attempt_patch,
 )
+from synapse.remediation.verifier import HarnessVerificationReport, run_harness_checks
 from synapse.report.writer import atomic_write_json
 from synapse.runtime.egress_policy import offline_policy
+from synapse.runtime.egress_sidecar import SharedExclusiveGate
 from synapse.tools.agents_graph import extract_gate_verdict_json
 from synapse.tools.blackboard import CoverageStore, NotesStore
 from synapse.tools.registry import build_mission_tools
@@ -68,6 +72,7 @@ class RemediationAttempt:
     scope: str
     untracked_files: list[str] = field(default_factory=list)
     provenance_error: str | None = None
+    harness_report: HarnessVerificationReport | None = None
 
 
 @dataclass(frozen=True)
@@ -134,6 +139,12 @@ def _verify_gate_provenance(
             "Scratch diff changed during read-only GATE audit "
             f"(before={pre_capture.diff_sha256[:12]}, after={post_capture.diff_sha256[:12]})."
         )
+    post_untracked = non_cache_untracked_files(post_capture.untracked_files)
+    if post_untracked:
+        errors.append(
+            "Scratch contains untracked non-cache files omitted from patch/PR: "
+            f"{post_untracked[:5]}."
+        )
     if raw_decision == "approve" and gate_sha.lower() != pre_capture.diff_sha256.lower():
         errors.append(
             f"GATE reported diff_sha256={gate_sha!r} != captured {pre_capture.diff_sha256!r}."
@@ -158,6 +169,7 @@ def persist_approved_patch(
     gate_reason: str,
     gate_scope: str,
     attempts_count: int,
+    verification_checks: Mapping[str, Any] | None = None,
 ) -> tuple[Path, Path]:
     """Write binary patch + provenance JSON, attach fix metadata, and regenerate reports."""
     patches_dir = report_state.run_dir / "patches"
@@ -165,7 +177,7 @@ def persist_approved_patch(
     meta_path = patches_dir / f"{report_id}.json"
     _atomic_write_bytes(patch_path, capture.diff_bytes)
 
-    patch_meta = {
+    patch_meta: dict[str, Any] = {
         "report_id": report_id,
         "diff_sha256": capture.diff_sha256,
         "patch_path": str(patch_path),
@@ -180,12 +192,22 @@ def persist_approved_patch(
         "attempts": attempts_count,
         "approved_at": datetime.now(UTC).isoformat(),
     }
+    if verification_checks is not None:
+        patch_meta["verification_checks"] = dict(verification_checks)
     atomic_write_json(meta_path, patch_meta)
 
     hunks = parse_unified_diff_hunks(capture.unified_diff)
 
+    harness_note = ""
+    if verification_checks and verification_checks.get("declared_count"):
+        harness_note = (
+            f"Harness Verified Checks: {verification_checks.get('executed_count', 0)}/"
+            f"{verification_checks.get('declared_count', 0)} passed "
+            f"(diff_unchanged={bool(verification_checks.get('diff_unchanged'))}).\n"
+        )
     fix_verification = (
         f"GATE `{gate_agent_id}` approved diff SHA-256 `{capture.diff_sha256}`.\n"
+        f"{harness_note}"
         f"Scope: {gate_scope or 'verified finding boundary'}\n"
         f"Audit Notes: {gate_reason}\n\n"
         f"{mend_summary.strip()}"
@@ -227,17 +249,21 @@ def _diff_blast_radius_advisory(capture: DiffCaptureResult) -> str | None:
         if (line.startswith("+") and not line.startswith("+++"))
         or (line.startswith("-") and not line.startswith("---"))
     )
-    notes: list[str] = []
+    blast_notes: list[str] = []
     if file_count > 8:
-        notes.append(f"{file_count} files modified (> 8)")
+        blast_notes.append(f"{file_count} files modified (> 8)")
     if changed_lines > 300:
-        notes.append(f"{changed_lines} diff lines changed (> 300)")
-    if not notes:
+        blast_notes.append(f"{changed_lines} diff lines changed (> 300)")
+    hygiene_notes = list(capture.hygiene_warnings)
+    if not blast_notes and not hygiene_notes:
         return None
-    return (
-        "BLAST-RADIUS ADVISORY: Candidate patch is larger than typical localized fixes "
-        f"({'; '.join(notes)}). Inspect carefully to verify every change is strictly required "
-        "by sibling parity/fix correctness rather than unrelated refactoring."
+    if blast_notes:
+        combined = [*blast_notes, *hygiene_notes]
+        return "BLAST-RADIUS ADVISORY: Inspect carefully before approving:\n- " + "\n- ".join(
+            combined
+        )
+    return "SCRATCH HYGIENE ADVISORY: Inspect carefully before approving:\n- " + "\n- ".join(
+        hygiene_notes
     )
 
 
@@ -249,6 +275,7 @@ async def _run_gate_once(
     scratch_info: ScratchWorkspaceInfo,
     mend_summary: str,
     pre_capture: DiffCaptureResult,
+    harness_report: HarnessVerificationReport | None = None,
     cfg: Settings,
     report_state: ReportState,
     session_bundle: dict[str, Any] | None,
@@ -294,6 +321,7 @@ async def _run_gate_once(
         mend_summary,
         pre_capture,
         advisory=_diff_blast_radius_advisory(pre_capture),
+        harness_report=harness_report,
     )
     egress_client = session_bundle.get("egress_client") if session_bundle is not None else None
     try:
@@ -353,6 +381,137 @@ async def _run_gate_once(
     return gate_id, parsed, gate_res
 
 
+def _record_precheck_withhold(
+    *,
+    report_state: ReportState,
+    report_id: str,
+    attempt_num: int,
+    mend_id: str,
+    capture: DiffCaptureResult,
+    mend_summary: str,
+    reason: str,
+    scope: str,
+    reviewer_id: str,
+    reviewer_name: str,
+    harness_report: HarnessVerificationReport | None = None,
+) -> tuple[RemediationAttempt, DiffCaptureResult, str, None]:
+    report_state.record_gate_verdict(
+        report_id,
+        decision="withhold",
+        diff_sha256=capture.diff_sha256,
+        reason=reason,
+        scope=scope,
+        reviewer_agent_id=reviewer_id,
+        reviewer_agent_name=reviewer_name,
+    )
+    attempt_rec = RemediationAttempt(
+        attempt=attempt_num,
+        mend_agent_id=mend_id,
+        gate_agent_id=reviewer_id,
+        decision="withhold",
+        diff_sha256=capture.diff_sha256,
+        gate_reported_sha256="",
+        reason=reason,
+        scope=scope,
+        untracked_files=capture.untracked_files,
+        harness_report=harness_report,
+    )
+    return attempt_rec, capture, mend_summary, None
+
+
+async def _run_harness_for_attempt(
+    *,
+    sandbox_session: Any,
+    scratch_info: ScratchWorkspaceInfo,
+    declared_checks: list[dict[str, Any]],
+    pre_diff_sha256: str,
+    egress_client: Any,
+) -> HarnessVerificationReport:
+    if not declared_checks:
+        return HarnessVerificationReport(
+            declared_count=0,
+            executed_count=0,
+            all_passed=True,
+            pre_diff_sha256=pre_diff_sha256,
+            post_diff_sha256=pre_diff_sha256,
+            diff_unchanged=True,
+        )
+    if egress_client is not None:
+        async with egress_client.phase_policy(offline_policy()):
+            return await run_harness_checks(
+                sandbox_session,
+                scratch_info,
+                declared_checks,
+                pre_diff_sha256=pre_diff_sha256,
+            )
+    return await run_harness_checks(
+        sandbox_session,
+        scratch_info,
+        declared_checks,
+        pre_diff_sha256=pre_diff_sha256,
+    )
+
+
+def _check_empty_or_untracked_precheck(
+    *,
+    report_state: ReportState,
+    report_id: str,
+    attempt_num: int,
+    mend_id: str,
+    pre_capture: DiffCaptureResult,
+    last_attempt: RemediationAttempt | None,
+    mend_summary: str,
+) -> tuple[RemediationAttempt, DiffCaptureResult, str, None] | None:
+    if not pre_capture.diff_bytes.strip():
+        empty_reason = (
+            "Scratch diff is empty against baseline commit; remember to edit files "
+            "in scratch and stage any newly created files via `git add <file>`."
+        )
+        if (
+            last_attempt is not None
+            and last_attempt.diff_sha256
+            and last_attempt.diff_sha256 != pre_capture.diff_sha256
+        ):
+            empty_reason = (
+                "Empty-diff regression: previous attempt had a non-empty candidate patch "
+                f"({last_attempt.diff_sha256[:12]}), but retry reverted scratch to empty. "
+                "Never undo working fixes or `git rm` regression tests; refine the patch cleanly."
+            )
+        return _record_precheck_withhold(
+            report_state=report_state,
+            report_id=report_id,
+            attempt_num=attempt_num,
+            mend_id=mend_id,
+            capture=pre_capture,
+            mend_summary=mend_summary,
+            reason=empty_reason,
+            scope="empty scratch diff",
+            reviewer_id=f"gate-precheck-{report_id}",
+            reviewer_name="GATE Precheck",
+        )
+
+    pre_untracked = non_cache_untracked_files(pre_capture.untracked_files)
+    if pre_untracked:
+        untracked_reason = (
+            "Scratch contains untracked non-cache files excluded from `git diff` that would be "
+            f"silently dropped from `.patch`/PR: {pre_untracked[:5]}. Stage new tests/files via "
+            "`git add <file>` or remove temporary scratch files."
+        )
+        return _record_precheck_withhold(
+            report_state=report_state,
+            report_id=report_id,
+            attempt_num=attempt_num,
+            mend_id=mend_id,
+            capture=pre_capture,
+            mend_summary=mend_summary,
+            reason=untracked_reason,
+            scope="untracked scratch files",
+            reviewer_id=f"gate-precheck-{report_id}",
+            reviewer_name="GATE Precheck",
+        )
+    return None
+
+
 async def _run_single_attempt(
     *,
     attempt_num: int,
@@ -398,69 +557,117 @@ async def _run_single_attempt(
         report_state=report_state,
         report_id=report_id,
     )
-    mend_res = await run_agent_loop(
-        agent=mend_agent,
-        run_ctx=mend_ctx,
-        initial_input=mend_input,
-        session_bundle=session_bundle,
-        sqlite_session=mend_session,
-        max_turns=max_turns,
-        provider=provider,
-        key_pool=active_pool,
-        require_finish_tool=True,
-    )
+    rw_gate = session_bundle.get("_egress_rw_gate")
+    if not isinstance(rw_gate, SharedExclusiveGate):
+        rw_gate = SharedExclusiveGate()
+        session_bundle["_egress_rw_gate"] = rw_gate
+
+    async with rw_gate.shared():
+        mend_res = await run_agent_loop(
+            agent=mend_agent,
+            run_ctx=mend_ctx,
+            initial_input=mend_input,
+            session_bundle=session_bundle,
+            sqlite_session=mend_session,
+            max_turns=max_turns,
+            provider=provider,
+            key_pool=active_pool,
+            require_finish_tool=True,
+        )
     if mend_res.status != "completed":
         return None, None, "", mend_res.error or f"MEND terminated with status={mend_res.status}"
 
     mend_summary = _unwrap_finish_summary(mend_res.final_output, mend_ctx.extra)
     pre_capture = await capture_scratch_diff(sandbox_session, scratch_info)
 
-    if not pre_capture.diff_bytes.strip():
-        empty_reason = (
-            "Scratch diff is empty against baseline commit; remember to edit files "
-            "in scratch and stage any newly created files via `git add <file>`."
-        )
-        report_state.record_gate_verdict(
-            report_id,
-            decision="withhold",
-            diff_sha256=pre_capture.diff_sha256,
-            reason=empty_reason,
-            scope="empty scratch diff",
-            reviewer_agent_id=f"gate-precheck-{report_id}",
-            reviewer_agent_name="GATE Precheck",
-        )
-        attempt_rec = RemediationAttempt(
-            attempt=attempt_num,
-            mend_agent_id=mend_id,
-            gate_agent_id=f"gate-precheck-{report_id}",
-            decision="withhold",
-            diff_sha256=pre_capture.diff_sha256,
-            gate_reported_sha256="",
-            reason=empty_reason,
-            scope="empty scratch diff",
-            untracked_files=pre_capture.untracked_files,
-        )
-        return attempt_rec, pre_capture, mend_summary, None
-
-    gate_id, parsed_verdict, gate_res = await _run_gate_once(
-        attempt=attempt_num,
-        report_id=report_id,
-        finding=finding,
-        scratch_info=scratch_info,
-        mend_summary=mend_summary,
-        pre_capture=pre_capture,
-        cfg=cfg,
+    precheck_withhold = _check_empty_or_untracked_precheck(
         report_state=report_state,
-        session_bundle=session_bundle,
-        event_bus=bus,
-        ledger=active_ledger,
-        request_logger=active_req_logger,
-        key_pool=active_pool,
-        provider=provider,
-        model_name=model_name,
-        max_turns=max_turns,
-        run_as=run_as,
+        report_id=report_id,
+        attempt_num=attempt_num,
+        mend_id=mend_id,
+        pre_capture=pre_capture,
+        last_attempt=last_attempt,
+        mend_summary=mend_summary,
     )
+    if precheck_withhold is not None:
+        return precheck_withhold
+
+    await snapshot_attempt_patch(sandbox_session, scratch_info, attempt_num, pre_capture.diff_bytes)
+
+    declared_checks = list(mend_ctx.extra.get("_declared_checks") or ())
+    if not declared_checks and getattr(cfg.remediation, "require_harness_checks", True):
+        missing_checks_reason = (
+            "MEND finished without declaring verification checks via `record_mend_checks`. "
+            "Call `record_mend_checks` with concrete lint/typecheck/test/poc_replay commands "
+            "for your patch before calling `agent_finish`."
+        )
+        return _record_precheck_withhold(
+            report_state=report_state,
+            report_id=report_id,
+            attempt_num=attempt_num,
+            mend_id=mend_id,
+            capture=pre_capture,
+            mend_summary=mend_summary,
+            reason=missing_checks_reason,
+            scope="missing harness verification checks",
+            reviewer_id=f"gate-harness-{report_id}",
+            reviewer_name="GATE Harness Check",
+        )
+
+    egress_client = session_bundle.get("egress_client")
+    harness_report: HarnessVerificationReport
+    async with rw_gate.exclusive():
+        harness_report = await _run_harness_for_attempt(
+            sandbox_session=sandbox_session,
+            scratch_info=scratch_info,
+            declared_checks=declared_checks,
+            pre_diff_sha256=pre_capture.diff_sha256,
+            egress_client=egress_client,
+        )
+
+        if harness_report.declared_count > 0 and not harness_report.all_passed:
+            failing_bits = [
+                f"{r.kind} `{r.command}` (exit {r.exit_code})"
+                for r in harness_report.results
+                if not r.passed
+            ]
+            if harness_report.diff_error:
+                failing_bits.append(harness_report.diff_error)
+            harness_reason = "Harness verification checks failed: " + "; ".join(failing_bits)
+            return _record_precheck_withhold(
+                report_state=report_state,
+                report_id=report_id,
+                attempt_num=attempt_num,
+                mend_id=mend_id,
+                capture=pre_capture,
+                mend_summary=mend_summary,
+                reason=harness_reason,
+                scope="harness check pre-verification",
+                reviewer_id=f"gate-harness-{report_id}",
+                reviewer_name="GATE Harness Check",
+                harness_report=harness_report,
+            )
+
+        gate_id, parsed_verdict, gate_res = await _run_gate_once(
+            attempt=attempt_num,
+            report_id=report_id,
+            finding=finding,
+            scratch_info=scratch_info,
+            mend_summary=mend_summary,
+            pre_capture=pre_capture,
+            harness_report=harness_report,
+            cfg=cfg,
+            report_state=report_state,
+            session_bundle=session_bundle,
+            event_bus=bus,
+            ledger=active_ledger,
+            request_logger=active_req_logger,
+            key_pool=active_pool,
+            provider=provider,
+            model_name=model_name,
+            max_turns=max_turns,
+            run_as=run_as,
+        )
     if gate_res.status != "completed":
         err = gate_res.error or f"GATE terminated with status={gate_res.status}"
         return None, pre_capture, mend_summary, err
@@ -500,6 +707,7 @@ async def _run_single_attempt(
         scope=scope,
         untracked_files=pre_capture.untracked_files,
         provenance_error=prov_err,
+        harness_report=harness_report,
     )
     return attempt_rec, pre_capture, mend_summary, None
 
@@ -538,7 +746,7 @@ async def remediate_finding(
         raise RuntimeError("Active sandbox session is required to remediate findings.")
 
     bus = event_bus or report_state.event_bus
-    active_ledger = ledger or TokenCostLedger()
+    active_ledger = ledger or TokenCostLedger(cfg.llm)
     start_cost = active_ledger.snapshot().total_cost_usd
     active_req_logger = request_logger or RequestLogger(report_state.run_dir)
     effective_model = (model_name or cfg.llm.model_for_role("MEND") or DEFAULT_MODEL).strip()
@@ -643,6 +851,11 @@ async def remediate_finding(
                     gate_reason=last_attempt.reason,
                     gate_scope=last_attempt.scope,
                     attempts_count=attempt_num,
+                    verification_checks=(
+                        last_attempt.harness_report.to_dict()
+                        if last_attempt.harness_report is not None
+                        else None
+                    ),
                 )
                 return RemediationResult(
                     report_id=report_id,

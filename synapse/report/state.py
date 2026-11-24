@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import threading
@@ -10,6 +11,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlsplit, urlunsplit
+from weakref import WeakKeyDictionary
 
 from synapse.report.sarif import write_sarif_report
 from synapse.report.writer import (
@@ -181,6 +183,9 @@ class ReportState:
         self.pr_records_path = self.run_dir / "state" / "pr_records.json"
 
         self._lock = threading.RLock()
+        self._filing_locks: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = (
+            WeakKeyDictionary()
+        )
         self._findings: list[dict[str, Any]] = []
         self._gate_verdicts: dict[str, dict[str, Any]] = {}
         self._pr_records: dict[str, dict[str, Any]] = {}
@@ -190,6 +195,16 @@ class ReportState:
         self._executive_summary: str | None = None
 
         self._load_existing()
+
+    def filing_lock(self) -> asyncio.Lock:
+        """Return the per-event-loop async lock serializing dedupe + finding persistence."""
+        loop = asyncio.get_running_loop()
+        with self._lock:
+            lock = self._filing_locks.get(loop)
+            if lock is None:
+                lock = asyncio.Lock()
+                self._filing_locks[loop] = lock
+            return lock
 
     @property
     def status(self) -> str:

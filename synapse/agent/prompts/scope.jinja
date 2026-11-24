@@ -18,6 +18,15 @@ AUTHORIZATION & SCOPE RULES:
 {% endfor %}
 {% endif %}
 
+{% if excluded_paths %}
+## Excluded Paths (DO NOT CALL)
+The following path prefixes/patterns are out-of-bounds or destructive and blocked at the proxy:
+{% for pat in excluded_paths %}
+- `{{ pat }}`
+{% endfor %}
+Note for `https://` targets: raw TLS-tunneling CLI tools (`sqlmap`, `ffuf`, headless Chromium) tunnel through encrypted `CONNECT host:443` and bypass upstream path inspection — use `caido-curl`, `caido_api.make_http_client()`, or `repeat_request` and avoid probing excluded paths directly.
+{% endif %}
+
 {% if diff_scope %}
 ## Diff Scope Context
 ```text

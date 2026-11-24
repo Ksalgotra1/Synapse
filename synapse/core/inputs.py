@@ -149,6 +149,8 @@ def build_initial_task_input(
     scan_mode: str = "standard",
     role: RoleType = "BREACH",
     diff_scope: str | None = None,
+    mcp_connections: Sequence[Mapping[str, Any]] = (),
+    excluded_paths: Sequence[str] = (),
 ) -> str:
     """Render initial authorized scope prompt text for an agent run."""
     return render_scope_prompt(
@@ -158,6 +160,8 @@ def build_initial_task_input(
         scan_mode=scan_mode,
         role=role,
         diff_scope=diff_scope,
+        mcp_connections=mcp_connections,
+        excluded_paths=excluded_paths,
     )
 
 
@@ -174,15 +178,31 @@ def build_child_task_input(
     """Render a compact, structured delegated task packet for a child subagent."""
     target_lines: list[str] = []
     for item in targets:
-        summary = item.get("target") or item.get("value") or item.get("url") or item.get("path")
+        summary = (
+            item.get("original")
+            or item.get("target")
+            or item.get("value")
+            or item.get("url")
+            or item.get("path")
+        )
         if summary:
-            target_lines.append(f"  - {summary}")
+            t_type = str(item.get("type") or "").strip()
+            subdir = str(item.get("workspace_subdir") or "").strip()
+            prefix = f"[{t_type}] " if t_type else ""
+            suffix = f" (workspace: /workspace/{subdir})" if subdir else ""
+            target_lines.append(f"  - {prefix}{summary}{suffix}")
 
     mount_lines: list[str] = []
     for mount in workspace_mounts:
-        container_path = mount.get("container_path")
+        subdir = str(mount.get("workspace_subdir") or "").strip()
+        container_path = (
+            mount.get("container_path")
+            or mount.get("target")
+            or (f"/workspace/{subdir}" if subdir else None)
+        )
         if container_path:
-            mount_lines.append(f"  - {container_path}")
+            ro = " (read-only)" if mount.get("read_only") else ""
+            mount_lines.append(f"  - {container_path}{ro}")
 
     parts = [
         "<delegated_task>",

@@ -21,8 +21,9 @@ from openai.types.responses import (
     ResponseTextDeltaEvent,
 )
 
-from synapse.config.settings import Settings
+from synapse.config.settings import RuntimeSettings, Settings
 from synapse.core.agents import AgentCoordinator
+from synapse.core.inputs import build_child_task_input, build_initial_task_input
 from synapse.core.mission_handle import LiveMissionHandle
 from synapse.core.runner import run_synapse_scan
 from synapse.core.sessions import clone_session_history, create_agent_session
@@ -558,36 +559,32 @@ async def test_mend_gate_force_isolation_and_clone_strips_unmatched_calls(tmp_pa
             role="BREACH",
             inherit_context=True,
         )
-        mend_node = await coord.spawn_child(
-            parent_id="core-root",
-            name="MEND Isolated",
-            task="Patch",
-            role="MEND",
-            inherit_context=True,
-            report_id="vuln-0001",
-        )
-        gate_node = await coord.spawn_child(
-            parent_id="core-root",
-            name="GATE Isolated",
-            task="Review",
-            role="GATE",
-            inherit_context=True,
-            report_id="vuln-0001",
-        )
+        with pytest.raises(ValueError, match="remediation pipeline"):
+            await coord.spawn_child(
+                parent_id="core-root",
+                name="MEND Isolated",
+                task="Patch",
+                role="MEND",
+                inherit_context=True,
+                report_id="vuln-0001",
+            )
+        with pytest.raises(ValueError, match="remediation pipeline"):
+            await coord.spawn_child(
+                parent_id="core-root",
+                name="GATE Isolated",
+                task="Review",
+                role="GATE",
+                inherit_context=True,
+                report_id="vuln-0001",
+            )
         assert breach_node.inherit_context is False
         assert peer_breach.inherit_context is True
-        assert mend_node.inherit_context is False
-        assert gate_node.inherit_context is False
 
         breach_items = await coord._sessions[breach_node.agent_id].get_items()
         assert not any("Root history message" in str(it) for it in breach_items)
         peer_items = await coord._sessions[peer_breach.agent_id].get_items()
         assert any("BREACH finding detail" in str(it) for it in peer_items)
         assert not any("b_orch" in str(it) for it in peer_items)
-        mend_items = await coord._sessions[mend_node.agent_id].get_items()
-        assert not any("Root history message" in str(it) for it in mend_items)
-        gate_items = await coord._sessions[gate_node.agent_id].get_items()
-        assert not any("Root history message" in str(it) for it in gate_items)
     finally:
         await coord.shutdown_all()
         root_s.close()
@@ -865,3 +862,202 @@ async def test_operator_steer_defers_during_active_tool_call(tmp_path: Path) -> 
     assert "sandbox-pty-ok" in turn2_inp
     assert "[LIVE OPERATOR / COORDINATION MESSAGES]" in turn2_inst
     assert "Focus on report summary after tool." in turn2_inst
+
+
+def test_task_input_renders_diff_mcp_excluded_and_child_workspace_fields() -> None:
+    initial = build_initial_task_input(
+        targets=[{"type": "local_code", "original": "/tmp/app", "workspace_subdir": "app"}],
+        diff_scope="diff --git a/app.py b/app.py",
+        mcp_connections=[{"name": "semgrep-mcp", "purpose": "Static rules"}],
+        excluded_paths=["/admin/reset", "POST /dangerous/*"],
+    )
+    assert "## Diff Scope Context" in initial
+    assert "diff --git a/app.py b/app.py" in initial
+    assert "semgrep-mcp" in initial
+    assert "## Excluded Paths (DO NOT CALL)" in initial
+    assert "/admin/reset" in initial
+
+    child_txt = build_child_task_input(
+        task="Audit API routes",
+        parent_name="SYNAPSE Core",
+        role="BREACH",
+        targets=[
+            {
+                "type": "web_url",
+                "original": "http://127.0.0.1:5000",
+                "workspace_subdir": "api",
+            }
+        ],
+    )
+    assert "http://127.0.0.1:5000" in child_txt
+    assert "(workspace: /workspace/api)" in child_txt
+
+
+@pytest.mark.asyncio
+async def test_root_finalize_persists_completed_and_child_max_turns_capped(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    run_dir = tmp_path / "run-root-cap"
+    ws_dir = tmp_path / "ws"
+    ws_dir.mkdir()
+    seen_child_max_turns: list[int] = []
+
+    import synapse.core.agents as agents_mod
+
+    orig_run_agent_loop = agents_mod.run_agent_loop
+
+    async def _recording_loop(**kwargs: Any) -> Any:
+        run_ctx = kwargs["run_ctx"]
+        if not run_ctx.is_root:
+            seen_child_max_turns.append(int(kwargs["max_turns"]))
+        return await orig_run_agent_loop(**kwargs)
+
+    monkeypatch.setattr(agents_mod, "run_agent_loop", _recording_loop)
+
+    def _script(agent_name: str, turn: int, _inp: Any) -> list[Any]:
+        if agent_name == "SYNAPSE Core":
+            if turn == 1:
+                return _tool_response_events(
+                    "c1",
+                    [
+                        (
+                            "create_agent",
+                            {"name": "BREACH Worker", "role": "BREACH", "task": "Check endpoint"},
+                        ),
+                        ("wait_for_agents", {"reason": "Wait child"}),
+                    ],
+                )
+            return _tool_response_events(
+                f"c{turn}", [("finish_scan", {"executive_summary": "All done."})]
+            )
+        return _tool_response_events("b1", [("agent_finish", {"summary": "Worker ok"})])
+
+    res = await run_synapse_scan(
+        targets=[{"type": "local_code", "original": str(ws_dir), "workspace_subdir": "ws"}],
+        run_dir=run_dir,
+        run_id="root-cap",
+        max_turns=250,
+        settings=Settings(runtime=RuntimeSettings(child_max_turns=12)),
+        session_bundle={"session": _InMemorySandboxSession(ws_dir)},
+        provider=_FakeProvider(_ScriptedRouterModel(_script)),
+        run_as=None,
+    )
+    assert res.status == "completed"
+    assert seen_child_max_turns == [12]
+
+    agents_doc = json.loads((run_dir / "state" / "agents.json").read_text(encoding="utf-8"))
+    root_rows = [row for row in agents_doc["agents"] if row["agent_id"] == "core-root"]
+    assert root_rows and root_rows[0]["status"] == "completed"
+    assert "All done." in str(root_rows[0].get("summary") or "")
+
+
+@pytest.mark.asyncio
+async def test_stop_agent_ancestor_guard_finish_scan_reconcile_and_cumulative_turns(
+    tmp_path: Path,
+) -> None:
+    from agents.tool_context import ToolContext
+
+    from synapse.core.execution import AgentRunContext, run_agent_loop
+    from synapse.core.hooks import LLM_TURN_KEY
+    from synapse.report.state import ReportState
+    from synapse.tools.agents_graph import finish_scan
+    from synapse.tools.reporting import list_reports
+
+    run_dir = tmp_path / "run-guards"
+    coord = AgentCoordinator(
+        run_id="guards",
+        run_dir=run_dir,
+        settings=Settings(),
+        session_bundle={"session": _InMemorySandboxSession(tmp_path)},
+        provider=_FakeProvider(
+            _ScriptedRouterModel(
+                lambda _n, _t, _i: _tool_response_events(
+                    "g", [("wait_for_agents", {"reason": "p"})]
+                )
+            )
+        ),
+        run_as=None,
+    )
+    rs = create_agent_session(run_dir, "core-root")
+    coord.register_root(agent_id="core-root", name="Core", role="CORE", task="Root", session=rs)
+    try:
+        b1 = await coord.spawn_child(parent_id="core-root", name="B1", task="t1", role="BREACH")
+        b2 = await coord.spawn_child(parent_id="core-root", name="B2", task="t2", role="BREACH")
+        with pytest.raises(PermissionError, match="ancestor"):
+            await coord.stop_agent(requester_id=b1.agent_id, target_agent_id=b2.agent_id)
+        stopped = await coord.stop_agent(requester_id="core-root", target_agent_id=b2.agent_id)
+        assert b2.agent_id in stopped
+    finally:
+        await coord.shutdown_all()
+        rs.close()
+
+    # finish_scan rejects first attempt when unseen findings exist, then approves after.
+    rstate = ReportState(run_dir / "rep", run_id="rep")
+    rstate.add_finding(
+        {
+            "title": "Finding 1",
+            "report_type": "vulnerability",
+            "severity": "low",
+            "cwe": "CWE-79",
+        },
+        agent_id="b1",
+        agent_name="B1",
+        role="BREACH",
+    )
+    f_ctx: ToolContext[Any] = ToolContext(
+        context={"role": "CORE", "agent_id": "core", "report_state": rstate},
+        tool_name="finish_scan",
+        tool_call_id="fs1",
+        tool_arguments='{"executive_summary":"Initial"}',
+    )
+    first_finish = json.loads(
+        await finish_scan.on_invoke_tool(f_ctx, '{"executive_summary":"Initial"}')
+    )
+    assert first_finish["success"] is False
+    await list_reports.on_invoke_tool(f_ctx, "{}")
+    second_finish = json.loads(
+        await finish_scan.on_invoke_tool(f_ctx, '{"executive_summary":"Reconciled"}')
+    )
+    assert second_finish["success"] is True
+
+    # Cumulative max_turns persists across resume cycles via LLM_TURN_KEY.
+    class _WaitLoopModel(_ScriptedRouterModel):
+        def __init__(self) -> None:
+            super().__init__(
+                lambda _n, _t, _i: _tool_response_events(
+                    f"turn-{self.turns.get('Loop', 0)}",
+                    [("load_skill", {"skill_name": "nonexistent_for_turn_step"})],
+                )
+            )
+
+    loop_ctx = AgentRunContext(
+        run_id="cum",
+        run_dir=run_dir / "cum",
+        agent_id="core",
+        agent_name="Loop",
+        role="CORE",
+        is_root=True,
+        extra={LLM_TURN_KEY: 2},
+    )
+    from synapse.agent.factory import build_synapse_agent
+    from synapse.tools.load_skill import load_skill
+
+    ag = build_synapse_agent(
+        name="Loop",
+        role="CORE",
+        model_name="gpt-5",
+        extra_tools=[load_skill],
+        include_proxy_tools=False,
+    )
+    wait_model = _WaitLoopModel()
+    loop_res = await run_agent_loop(
+        agent=ag,
+        run_ctx=loop_ctx,
+        initial_input="check",
+        max_turns=2,
+        provider=_FakeProvider(wait_model),
+    )
+    assert loop_res.status == "completed"
+    assert loop_res.requests == 0
+    assert loop_ctx.extra[LLM_TURN_KEY] == 2

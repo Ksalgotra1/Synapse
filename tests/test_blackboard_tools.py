@@ -603,7 +603,7 @@ async def test_web_search_and_wait_for_user_and_agent_graph_guardrails(
     )
     assert "Invalid JSON input" in nested_core_raw or "CORE" in nested_core_raw
 
-    # Forces inherit_context=False on MEND/GATE and cross-role CORE -> BREACH spawns.
+    # Blocks direct MEND/GATE spawning via create_agent; forces isolation on CORE -> BREACH.
     mend_spawn = json.loads(
         await create_agent.on_invoke_tool(
             gctx,
@@ -618,10 +618,8 @@ async def test_web_search_and_wait_for_user_and_agent_graph_guardrails(
             ),
         )
     )
-    assert mend_spawn["success"] is True
-    assert mend_spawn["inherit_context"] is False
-    assert mend_spawn["forced_isolated"] is True
-    assert coord.spawned[-1]["inherit_context"] is False
+    assert mend_spawn["success"] is False
+    assert "remediation pipeline" in mend_spawn["error"]
 
     cross_breach_spawn = json.loads(
         await create_agent.on_invoke_tool(

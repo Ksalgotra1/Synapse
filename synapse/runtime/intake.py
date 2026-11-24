@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import base64
 import ipaddress
 import json
 import os
@@ -18,6 +17,7 @@ from urllib.parse import parse_qs, urlparse
 
 import requests
 
+from synapse.remediation.github_auth import git_auth_env, scrub_secrets
 from synapse.runtime.api_spec import detect_spec_format
 
 
@@ -1070,19 +1070,16 @@ def clone_repository(
     if clone_path.exists():
         shutil.rmtree(clone_path)
 
-    cmd: list[str] = [git_executable]
-    if token and repo_url.startswith("https://"):
-        basic = base64.b64encode(f"x-access-token:{token}".encode()).decode("ascii")
-        cmd.extend(["-c", f"http.extraheader=AUTHORIZATION: Basic {basic}"])
-    cmd.extend(["clone", repo_url, str(clone_path)])
+    auth_env = git_auth_env(repo_url, token)
+    cmd: list[str] = [git_executable, "clone", repo_url, str(clone_path)]
+    clone_env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", **auth_env}
 
     try:
-        subprocess.run(cmd, capture_output=True, text=True, check=True)  # noqa: S603
+        subprocess.run(cmd, capture_output=True, text=True, check=True, env=clone_env)  # noqa: S603
         return str(clone_path.absolute())
     except subprocess.CalledProcessError as exc:
         detail = exc.stderr if hasattr(exc, "stderr") and exc.stderr else str(exc)
-        if token:
-            detail = detail.replace(token, "***")
+        detail = scrub_secrets(detail, token)
         raise ValueError(f"Could not clone repository {repo_url}: {detail}") from exc
 
 

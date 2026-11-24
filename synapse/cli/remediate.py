@@ -270,6 +270,16 @@ async def run_remediate_command(args: argparse.Namespace, console: Console) -> i
     cfg = load_settings()
     if args.model:
         cfg = cfg.model_copy(update={"llm": cfg.llm.model_copy(update={"model": args.model})})
+    max_budget = getattr(args, "max_budget", None)
+    if max_budget is not None:
+        cfg = cfg.model_copy(
+            update={"llm": cfg.llm.model_copy(update={"max_budget_usd": float(max_budget)})}
+        )
+    net_policy = getattr(args, "network_policy", None)
+    if net_policy is not None:
+        cfg = cfg.model_copy(
+            update={"runtime": cfg.runtime.model_copy(update={"network_policy": net_policy})}
+        )
 
     run_dir = resolve_run_dir(args.run_id)
     probe_state = ReportState.from_run_dir(run_dir)
@@ -300,7 +310,7 @@ async def run_remediate_command(args: argparse.Namespace, console: Console) -> i
         return 1
 
     bus = MissionEventBus(run_dir, run_id=probe_state.run_id)
-    ledger = TokenCostLedger()
+    ledger = TokenCostLedger(cfg.llm)
     report_state = ReportState.from_run_dir(run_dir, event_bus=bus)
     report_state.workspace_mounts = sanitize_workspace_mounts(active_mounts)
     renderer = RichMissionRenderer(
@@ -321,6 +331,8 @@ async def run_remediate_command(args: argparse.Namespace, console: Console) -> i
             image=cfg.runtime.image,
             local_sources=local_sources,
             settings=cfg,
+            targets=report_state.targets,
+            run_dir=run_dir,
         )
         rem_results = await remediate_findings(
             selected,

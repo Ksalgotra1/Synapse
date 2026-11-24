@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pytest
+from agents.tool_context import ToolContext
 
 from synapse.config.settings import LlmSettings, Settings
 from synapse.report import (
@@ -20,7 +22,11 @@ from synapse.report import (
     score_to_severity,
     validate_code_locations,
 )
+from synapse.report.dedupe import _select_comparison_candidates
+from synapse.report.writer import render_executive_report, render_finding_markdown
 from synapse.server.events import MissionEventBus
+from synapse.tools.reporting import create_vulnerability_report, update_vulnerability_report
+from synapse.tools.threat_model import ThreatModelStore
 
 
 if TYPE_CHECKING:
@@ -353,3 +359,300 @@ def test_sarif_tag_limit_and_severity_ordering() -> None:
     tags = sarif["runs"][0]["tool"]["driver"]["rules"][0]["properties"]["tags"]
     assert len(tags) <= 10
     assert sarif["runs"][0]["results"][0]["level"] == "note"
+
+
+@pytest.mark.asyncio
+async def test_pass1_threat_model_rev_writer_sarif_lock_and_dedupe(tmp_path: Path) -> None:
+    run_dir = tmp_path / "run-pass1"
+    tm = ThreatModelStore(run_dir)
+    e1, _ = tm.save("ws://app", "Initial model", agent_id="c1", agent_name="Core", role="CORE")
+    e2, _ = tm.save("ws://app", "Refined model", agent_id="c1", agent_name="Core", role="CORE")
+    assert (e1["revision"], e2["revision"]) == (1, 2)
+
+    tm.amend("ws://app", "Added auth boundary", agent_id="b1", agent_name="AuthB", role="BREACH")
+    models = tm.all_models()
+
+    # Pre-GATE rendered report omits Verified Fix even if stray fix_after exists.
+    base_finding = {
+        "report_id": "vuln-0001",
+        "report_type": "vulnerability",
+        "title": "Pre-GATE flaw",
+        "severity": "high",
+        "cvss_score": 8.0,
+        "gate_approved": False,
+        "fix_verification": "Must not appear yet",
+        "code_locations": [
+            {"file": "app.py", "start_line": 1, "fix_before": "a", "fix_after": "b"}
+        ],
+    }
+    dep_finding = {
+        "report_id": "vuln-0002",
+        "report_type": "dependency",
+        "title": "CVE-2026-0001",
+        "severity": "medium",
+        "cvss_score": 5.3,
+        "cve": "CVE-2026-0001",
+        "package_name": "pkg",
+        "installed_version": "1.0.0",
+        "ecosystem": "pypi",
+        "manifest_path": "requirements.txt",
+        "reachability": "reachable",
+    }
+    coverage = [
+        {
+            "coverage_id": "cov-0001",
+            "surface": "/login",
+            "category": "authn",
+            "outcome": "tested_clean",
+            "updated_by": {"agent_name": "AuthHunter"},
+            "evidence": "Verified",
+        }
+    ]
+    md_before = render_executive_report(
+        run_meta={"run_id": "r1", "status": "completed", "severity_counts": {"high": 1}},
+        findings=[base_finding, dep_finding],
+        threat_models=models,
+        coverage_entries=coverage,
+        executive_summary="Summary.",
+    )
+    assert "**Verified Fix:**" not in md_before
+    assert "(`pypi`)" in render_finding_markdown(dep_finding)
+    assert "**AuthB**: Added auth boundary" in md_before
+    assert "| `cov-0001` | `/login` | `authn` | `tested_clean` | AuthHunter |" in md_before
+
+    # Truncated SARIF fix hunks omit partial fixes[] from SARIF output.
+    truncated_sarif = build_sarif_log(
+        [
+            {
+                **base_finding,
+                "gate_approved": True,
+                "code_locations": [
+                    {
+                        "file": "app.py",
+                        "start_line": 1,
+                        "fix_before": "a",
+                        "fix_after": "b",
+                        "fix_truncated": True,
+                    }
+                ],
+            }
+        ]
+    )
+    assert "fixes" not in truncated_sarif["runs"][0]["results"][0]
+
+    # create_vulnerability_report rejects fix_before-only code locations pre-GATE.
+    state = ReportState(run_dir, run_id="r1")
+    assert isinstance(state.filing_lock(), asyncio.Lock)
+    payload = json.dumps(
+        {
+            "title": "SQLi",
+            "description": "d",
+            "impact": "i",
+            "target": "http://localhost",
+            "technical_analysis": "t",
+            "poc_description": "p",
+            "poc_script_code": "curl",
+            "remediation_steps": "fix",
+            "cvss_breakdown": {
+                "attack_vector": "N",
+                "attack_complexity": "L",
+                "privileges_required": "N",
+                "user_interaction": "N",
+                "scope": "U",
+                "confidentiality": "H",
+                "integrity": "H",
+                "availability": "N",
+            },
+            "counterevidence": "ctrl",
+            "confidence": "high",
+            "confidence_rationale": "ok",
+            "severity_change_conditions": "none",
+            "code_locations": [{"file": "app.py", "start_line": 1, "fix_before": "bad()"}],
+        }
+    )
+    tool_ctx: ToolContext[Any] = ToolContext(
+        context={"report_state": state, "agent_id": "b1", "agent_name": "B1", "role": "BREACH"},
+        tool_name="create_vulnerability_report",
+        tool_call_id="c1",
+        tool_arguments=payload,
+    )
+    res_raw = await create_vulnerability_report.on_invoke_tool(tool_ctx, payload)
+    created_res = json.loads(res_raw)
+    assert created_res["success"] is True
+    created_finding = state.get_finding(created_res["report_id"])
+    assert created_finding is not None
+    assert "fix_before" not in created_finding["code_locations"][0]
+
+    upd_payload = json.dumps(
+        {
+            "report_id": created_res["report_id"],
+            "fix_verification": "attempted without gate",
+            "code_locations": [{"file": "app.py", "start_line": 1, "fix_before": "bad()"}],
+        }
+    )
+    upd_ctx: ToolContext[Any] = ToolContext(
+        context={"report_state": state, "agent_id": "m1", "agent_name": "M1", "role": "MEND"},
+        tool_name="update_vulnerability_report",
+        tool_call_id="c2",
+        tool_arguments=upd_payload,
+    )
+    upd_res = json.loads(await update_vulnerability_report.on_invoke_tool(upd_ctx, upd_payload))
+    assert upd_res["success"] is False
+    assert "GATE" in upd_res["error"]
+
+    # _select_comparison_candidates keeps older same-endpoint/CWE matches beyond newest window.
+    existing = [
+        {"report_id": f"vuln-{i:04d}", "cwe": "CWE-639" if i == 0 else "CWE-79", "endpoint": "/a"}
+        for i in range(30)
+    ]
+    selected = _select_comparison_candidates(
+        {"cwe": "CWE-639", "endpoint": "/other"}, existing, max_items=5
+    )
+    assert any(item["report_id"] == "vuln-0000" for item in selected)
+
+
+@pytest.mark.asyncio
+async def test_http_confidence_cap_dedupe_accounting_and_sarif_grouping(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import litellm
+
+    from synapse.llm.request_log import TokenCostLedger
+
+    bus = MissionEventBus(tmp_path / "run_cap", run_id="cap")
+    try:
+        state = ReportState(tmp_path / "run_cap", run_id="cap", event_bus=bus)
+        payload = json.dumps(
+            {
+                "title": "Unverified SQLi Claim",
+                "description": "Pattern found without HTTP replay.",
+                "impact": "DB read",
+                "target": "app.py",
+                "technical_analysis": "String concatenation",
+                "poc_description": "Sent GET /users?id=1'",
+                "poc_script_code": "curl https://app.local/users",
+                "remediation_steps": "Parameterize",
+                "cvss_breakdown": {
+                    "attack_vector": "N",
+                    "attack_complexity": "L",
+                    "privileges_required": "N",
+                    "user_interaction": "N",
+                    "scope": "U",
+                    "confidentiality": "H",
+                    "integrity": "N",
+                    "availability": "N",
+                },
+                "counterevidence": "None checked",
+                "confidence": "high",
+                "confidence_rationale": "Looks vulnerable",
+                "severity_change_conditions": "None",
+                "cwe": "CWE-89",
+                "endpoint": "https://app.local/users",
+                "method": "GET",
+                "code_locations": [{"file": "app.py", "start_line": 10}],
+            }
+        )
+        tctx: ToolContext[Any] = ToolContext(
+            context={"report_state": state, "agent_id": "b1", "agent_name": "B1", "role": "BREACH"},
+            tool_name="create_vulnerability_report",
+            tool_call_id="c_cap",
+            tool_arguments=payload,
+        )
+        created = json.loads(await create_vulnerability_report.on_invoke_tool(tctx, payload))
+        assert created["success"] is True
+        saved = state.get_finding(created["report_id"])
+        assert saved is not None
+        assert saved["confidence"] == "medium"
+        assert saved["unverified_http_evidence"] is True
+
+        # SARIF groups multiple hunks on one file and sets startColumn=1 for replace-mode regions.
+        state.record_gate_verdict(
+            created["report_id"],
+            decision="approve",
+            diff_sha256="a" * 64,
+            reason="ok",
+            scope="app.py",
+            reviewer_agent_id="g1",
+            reviewer_agent_name="G1",
+        )
+        state.update_finding(
+            created["report_id"],
+            {
+                "fix_locations": [
+                    {"file": "app.py", "start_line": 10, "end_line": 11, "fix_after": "safe1()\n"},
+                    {"file": "app.py", "start_line": 30, "end_line": 30, "fix_after": "safe2()\n"},
+                ],
+                "fix_verification": "Verified via tests.",
+                "diff_sha256": "a" * 64,
+            },
+            agent_id="m1",
+            agent_name="M1",
+            role="MEND",
+        )
+        sarif_doc = build_sarif_log(state.list_findings())
+        changes = sarif_doc["runs"][0]["results"][0]["fixes"][0]["artifactChanges"]
+        assert len(changes) == 1
+        assert len(changes[0]["replacements"]) == 2
+        assert changes[0]["replacements"][0]["deletedRegion"]["startColumn"] == 1
+    finally:
+        bus.close()
+
+    # Semantic dedupe retries transient failures, omits temperature on reasoning models.
+    calls: list[dict[str, Any]] = []
+
+    class _Usage:
+        prompt_tokens = 120
+        completion_tokens = 30
+        prompt_tokens_details = type("_In", (), {"cached_tokens": 20})()
+        completion_tokens_details = type("_Out", (), {"reasoning_tokens": 10})()
+
+    class _Resp:
+        def __init__(self) -> None:
+            self.usage = _Usage()
+            self.choices = [
+                type(
+                    "_Ch",
+                    (),
+                    {
+                        "message": type(
+                            "_Msg",
+                            (),
+                            {
+                                "content": json.dumps(
+                                    {
+                                        "is_duplicate": False,
+                                        "duplicate_of": None,
+                                        "confidence": 0.9,
+                                        "reason": "Distinct bug.",
+                                    }
+                                )
+                            },
+                        )()
+                    },
+                )()
+            ]
+
+    async def _fake_acompletion(**kwargs: Any) -> Any:
+        calls.append(dict(kwargs))
+        if len(calls) == 1:
+            raise TimeoutError("transient timeout")
+        return _Resp()
+
+    monkeypatch.setattr(litellm, "acompletion", _fake_acompletion)
+    ledger = TokenCostLedger(LlmSettings())
+    dedupe_cfg = Settings(llm=LlmSettings(model="o3-mini", api_key="sk-test"))
+    verdict = await check_duplicate_finding(
+        {"title": "XSS", "cwe": "CWE-79", "endpoint": "/x", "report_type": "vulnerability"},
+        [{"report_id": "vuln-0001", "title": "SQLi", "cwe": "CWE-89", "endpoint": "/x"}],
+        settings=dedupe_cfg,
+        ledger=ledger,
+    )
+    assert verdict.is_duplicate is False
+    assert len(calls) == 2
+    assert "temperature" not in calls[0]
+    snap = ledger.snapshot()
+    assert snap.requests == 1
+    assert snap.input_tokens == 120
+    assert snap.output_tokens == 30
+    assert snap.reasoning_tokens == 10

@@ -14,6 +14,7 @@ if TYPE_CHECKING:
 
     from synapse.remediation.pipeline import RemediationAttempt
     from synapse.remediation.scratch import DiffCaptureResult, ScratchWorkspaceInfo
+    from synapse.remediation.verifier import HarnessVerificationReport
 
 
 _PR_BODY_HEADING_RE = re.compile(
@@ -133,10 +134,16 @@ def build_mend_prompt(
         (
             "3. Stage ONLY newly created source/test files explicitly with "
             "`git add <new_file>` (NEVER `git add -A`), remove any temporary logs/DBs, "
-            "run repository lint/type/test checks, and replay baseline vs exploit via Caido "
+            "run repository lint/type/test checks (hydrating existing pinned deps into an "
+            f"isolated env under `/tmp/synapse-env-{scratch_info.report_id}` if needed, "
+            "without mutating repo manifests), and replay baseline vs exploit via Caido "
             "on an isolated port if the app boots."
         ),
-        "4. Run and include output of:",
+        (
+            "4. Record your exact verification commands via `record_mend_checks(checks=[...])` "
+            "(lint/typecheck/test/poc_replay) so the harness independently re-runs and attests "
+            "them for GATE, then run and include output of:"
+        ),
         f"   `git -C {scratch_info.scratch_dir} status --short`",
         (
             "   `git -C "
@@ -158,8 +165,8 @@ def build_mend_prompt(
                 "<environment_context>",
                 (
                     "Scan-time environment notes (verify paths exist inside this container "
-                    "before use; in a cold container recreate an isolated env offline with "
-                    "`uv venv --offline --python 3.11|3.12 ...` if needed):"
+                    "before use; in a cold container recreate an isolated env under "
+                    f"`/tmp/synapse-env-{scratch_info.report_id}` using mounted caches first):"
                 ),
                 "",
                 env_block,
@@ -200,11 +207,21 @@ def build_mend_retry_prompt(
             "  If intentional new regression tests/files, stage with `git add <file>`; "
             "if temporary logs/DBs/junk, delete them."
         )
+    if attempt_record.harness_report is not None and not attempt_record.harness_report.all_passed:
+        parts.extend(
+            [
+                "",
+                "Harness Verification Failures:",
+                attempt_record.harness_report.format_for_gate(),
+            ]
+        )
     parts.extend(
         [
             "",
             (
-                f"Revise your fix inside `{scratch_info.scratch_dir}`, re-run repository checks, "
+                "IMPORTANT: NEVER revert your fix or run `git rm` on regression tests to "
+                "produce an empty diff. Keep and iteratively refine the candidate patch in "
+                f"`{scratch_info.scratch_dir}`, re-run checks, call `record_mend_checks(...)`, "
                 f"recompute `git -C {scratch_info.scratch_dir} diff --binary --no-ext-diff "
                 f"{SYNAPSE_BASE_TAG} | sha256sum`, and call `agent_finish(summary=...)` once ready."
             ),
@@ -220,6 +237,7 @@ def build_gate_prompt(
     capture: DiffCaptureResult,
     *,
     advisory: str | None = None,
+    harness_report: HarnessVerificationReport | None = None,
 ) -> str:
     """Render independent read-only GATE audit prompt with pinned SHA-256."""
     packet_json = json.dumps(_compact_finding_packet(finding), indent=2, ensure_ascii=False)
@@ -243,6 +261,18 @@ def build_gate_prompt(
     ]
     if advisory:
         lines.extend(["<diff_advisory>", advisory.strip(), "</diff_advisory>", ""])
+    if harness_report is not None:
+        checks_text = harness_report.format_for_gate()
+    else:
+        checks_text = "No harness verification run recorded for this submission."
+    lines.extend(
+        [
+            "<harness_verified_checks>",
+            checks_text,
+            "</harness_verified_checks>",
+            "",
+        ]
+    )
     lines.extend(
         [
             (
@@ -257,7 +287,8 @@ def build_gate_prompt(
             ),
             (
                 "3. Sibling completeness, security boundary closure, legitimate caller "
-                "preservation, real check execution, and accurate `fix_pr_body`."
+                "preservation, real check execution (comparing `<harness_verified_checks>`), "
+                "and accurate `fix_pr_body`."
             ),
             "",
             (

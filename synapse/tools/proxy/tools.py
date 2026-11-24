@@ -8,15 +8,18 @@ import functools
 import json
 import logging
 import re
+import time
 from dataclasses import is_dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Literal
+from urllib.parse import urlsplit
 from weakref import WeakKeyDictionary
 
 from agents import RunContextWrapper, function_tool
 from caido_sdk_client import BaseError
 
 from synapse.runtime.caido_handle import CaidoBootstrapHandle
+from synapse.runtime.egress_policy import EgressPolicy, check_request_path
 from synapse.tools.nullish import clean_optional
 from synapse.tools.proxy import caido_api
 from synapse.tools.proxy.caido_api import (
@@ -293,27 +296,56 @@ async def view_request(
         return _err("view_request", exc)
 
 
+_MAX_SEARCH_PATTERN_CHARS = 256
+_MAX_SEARCH_CONTENT_CHARS = 250_000
+_MAX_SEARCH_ELAPSED_S = 0.5
+_NESTED_QUANTIFIER_RE = re.compile(r"\((?:[^()\\]|\\.)*[+*][^()]*\)\s*[+*?{]")
+
+
 def _format_search_hits(content: str, pattern: str) -> dict[str, Any]:
+    if len(pattern) > _MAX_SEARCH_PATTERN_CHARS:
+        return {
+            "success": False,
+            "error": f"Regex pattern exceeds {_MAX_SEARCH_PATTERN_CHARS}-character limit.",
+        }
+    if _NESTED_QUANTIFIER_RE.search(pattern):
+        return {
+            "success": False,
+            "error": "Rejected regex with nested quantifiers to prevent ReDoS.",
+        }
     try:
         regex = re.compile(pattern)
     except re.error as exc:
         return {"success": False, "error": f"Invalid regex: {exc}"}
 
+    truncated = len(content) > _MAX_SEARCH_CONTENT_CHARS
+    scanned = content[:_MAX_SEARCH_CONTENT_CHARS] if truncated else content
+    deadline = time.monotonic() + _MAX_SEARCH_ELAPSED_S
     hits = []
-    for match in regex.finditer(content):
+    timed_out = False
+    for match in regex.finditer(scanned):
+        if time.monotonic() > deadline:
+            timed_out = True
+            break
         start, end = match.span()
         hits.append(
             {
                 "match": match.group(0),
                 "position": start,
-                "before": content[max(0, start - 40) : start],
-                "after": content[end : end + 40],
+                "before": scanned[max(0, start - 40) : start],
+                "after": scanned[end : end + 40],
             },
         )
         if len(hits) >= 20:
             break
 
-    return {"success": True, "hits": hits, "total_hits": len(hits)}
+    return {
+        "success": True,
+        "hits": hits,
+        "total_hits": len(hits),
+        "truncated": truncated,
+        "timed_out": timed_out,
+    }
 
 
 def _format_text_page(content: str, *, page: int, page_size: int) -> dict[str, Any]:
@@ -342,6 +374,14 @@ async def repeat_request(
         return _no_client()
     mods = modifications or {}
 
+    inner_ctx = ctx.context if isinstance(ctx.context, dict) else {}
+    settings_obj = inner_ctx.get("settings")
+    excluded_paths = list(
+        getattr(getattr(settings_obj, "runtime", None), "exclude_paths", ()) or ()
+    ) or caido_api._env_excluded_paths()
+    raw_max_rps = getattr(getattr(settings_obj, "runtime", None), "max_rps", None)
+    max_rps = float(raw_max_rps) if (raw_max_rps is not None and float(raw_max_rps) > 0) else None
+
     async def _do(client: Client) -> dict[str, Any] | None:
         result = await caido_api.get_request_with_client(client, request_id, part="request")
         if result is None or result.request.raw is None:
@@ -351,6 +391,15 @@ async def repeat_request(
         components = caido_api.parse_raw_request(raw_str)
         full_url = caido_api.full_url_from_components(original, components, mods)
         modified = caido_api.apply_modifications(components, mods, full_url)
+        if excluded_paths:
+            allowed_path, path_reason = check_request_path(
+                str(modified["method"]),
+                urlsplit(str(modified["url"])).path or "/",
+                EgressPolicy(excluded_paths=excluded_paths),
+            )
+            if not allowed_path:
+                raise PermissionError(f"Blocked by mission excluded_paths guardrail: {path_reason}")
+        await caido_api.pace_request_async(str(modified["url"]), max_rps=max_rps)
         connection, raw = caido_api.build_raw_request(
             method=modified["method"],
             url=modified["url"],
