@@ -133,6 +133,21 @@ def _make_multistack_provider(
                     f'write_text({fixed_content!r})"'
                 )
                 return _fn_turn("mend_edit", "exec_command", {"cmd": py_patch}, "rm1")
+            if turn == 2:
+                return _fn_turn(
+                    "mend_chk",
+                    "record_mend_checks",
+                    {
+                        "checks": [
+                            {
+                                "kind": "test",
+                                "command": "python3 -c 'print(\"HARNESS_OK\")'",
+                                "description": "e2e patch check",
+                            }
+                        ]
+                    },
+                    "rm_chk",
+                )
             return _fn_turn(
                 "mend_fin",
                 "agent_finish",

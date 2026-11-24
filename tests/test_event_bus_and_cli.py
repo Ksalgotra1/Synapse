@@ -47,6 +47,8 @@ from synapse.server.events import MissionEventBus
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
+    import pytest
+
 
 class _InMemorySandboxSession(BaseSandboxSession):
     """Minimal in-memory BaseSandboxSession for isolated host-side unit tests."""
@@ -953,3 +955,37 @@ def test_renderer_separates_reasoning_headings_and_formats_egress_blocked(tmp_pa
     assert "**Considering follow-up**" in rendered
     assert "[Egress Blocked] releases.astral.sh:443 (domain_not_in_allowlist)" in rendered
     assert "[Egress Blocked ·" not in rendered
+
+
+def test_cli_pass3_runtime_and_serve_flags(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from synapse.cli.main import _apply_scan_cli_overrides, _build_parser
+
+    parser = _build_parser()
+    scan_args = parser.parse_args(
+        [
+            "scan",
+            str(tmp_path),
+            "--exclude-path",
+            "/admin/reset",
+            "--max-rps",
+            "12.5",
+            "--child-max-turns",
+            "35",
+        ]
+    )
+    cfg = _apply_scan_cli_overrides(Settings(), scan_args)
+    assert cfg.runtime.exclude_paths == ["/admin/reset"]
+    assert cfg.runtime.max_rps == 12.5
+    assert cfg.runtime.child_max_turns == 35
+
+    captured_serve: dict[str, Any] = {}
+    monkeypatch.setattr(
+        "synapse.cli.main.run_server",
+        lambda **kwargs: captured_serve.update(kwargs),
+    )
+    assert cli_main(["serve", "--host", "0.0.0.0", "--allow-unauthenticated"]) == 0
+    assert captured_serve["host"] == "0.0.0.0"
+    assert captured_serve["allow_unauthenticated"] is True

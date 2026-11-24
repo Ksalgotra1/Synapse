@@ -358,6 +358,20 @@ async def test_remediate_finding_uses_typed_verdict_offline_phase_and_blast_advi
                             )
                         },
                     )
+                elif t == 2:
+                    evs = _tool_turn(
+                        "m_chk",
+                        "record_mend_checks",
+                        {
+                            "checks": [
+                                {
+                                    "kind": "test",
+                                    "command": "python3 -c 'print(\"OK\")'",
+                                    "description": "smoke verify",
+                                }
+                            ]
+                        },
+                    )
                 else:
                     evs = _tool_turn(
                         "m2",
@@ -410,7 +424,7 @@ async def test_remediate_finding_uses_typed_verdict_offline_phase_and_blast_advi
         bus.close()
 
     assert res.approved is True
-    assert observed_modes == ["offline"]
+    assert observed_modes == ["offline", "offline"]
     events = bus.replay_since(0)
     assert any(ev.type == "egress_blocked" and ev.role == "GATE" for ev in events)
 

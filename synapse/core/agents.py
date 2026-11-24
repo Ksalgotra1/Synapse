@@ -342,6 +342,38 @@ class AgentCoordinator:
             self._persist_locked()
             return node
 
+    def finalize_root(
+        self,
+        *,
+        status: AgentStatus,
+        summary: str | None = None,
+        error: str | None = None,
+    ) -> None:
+        """Persist terminal status, summary, and lifecycle event for the root agent."""
+        ev_meta: tuple[str, str, str] | None = None
+        with self._lock:
+            if not self._root_id:
+                return
+            node = self._nodes.get(self._root_id)
+            if node is None:
+                return
+            node.status = status
+            if summary and summary.strip():
+                node.summary = summary.strip()
+            node.error = error
+            node.updated_at = datetime.now(UTC).isoformat()
+            self._persist_locked()
+            ev_meta = (node.agent_id, node.name, node.role)
+
+        if ev_meta is not None and self.event_bus is not None and not self.event_bus.is_closed:
+            self.event_bus.emit(
+                "agent_lifecycle",
+                agent_id=ev_meta[0],
+                agent_name=ev_meta[1],
+                role=ev_meta[2],
+                data={"status": status, "error": error},
+            )
+
     def record_loaded_skills(
         self,
         agent_id: str,
@@ -463,7 +495,11 @@ class AgentCoordinator:
         report_id: str | None = None,
     ) -> AgentNode:
         """Validate limits, optionally clone parent history cleanly, and schedule child."""
-        if role not in ("BREACH", "MEND", "GATE"):
+        if role != "BREACH":
+            if role in ("MEND", "GATE"):
+                raise ValueError(
+                    f"{role} agents may only be launched by the remediation pipeline."
+                )
             raise ValueError(f"Unsupported child role {role!r}; CORE cannot be spawned.")
 
         if (
@@ -643,14 +679,20 @@ class AgentCoordinator:
                 is_root=False,
                 report_id=node.report_id,
                 disable_dedupe=self.disable_dedupe,
+                extra={"auto_record_gate_verdict": False},
             )
+            child_cap = int(
+                getattr(self.settings.runtime, "child_max_turns", self.max_turns)
+                or self.max_turns
+            )
+            effective_max_turns = min(self.max_turns, max(1, child_cap))
             loop_res = await run_agent_loop(
                 agent=agent,
                 run_ctx=child_ctx,
                 initial_input=child_input,
                 session_bundle=self.session_bundle,
                 sqlite_session=session,
-                max_turns=self.max_turns,
+                max_turns=effective_max_turns,
                 provider=self.provider,
                 key_pool=self.key_pool,
             )
@@ -944,6 +986,19 @@ class AgentCoordinator:
                     queue.append(child)
         return ordered
 
+    def _is_ancestor_locked(self, ancestor_id: str, target_id: str) -> bool:
+        cur: str | None = target_id
+        visited: set[str] = set()
+        while cur and cur not in visited:
+            visited.add(cur)
+            node = self._nodes.get(cur)
+            if node is None:
+                return False
+            if node.parent_id == ancestor_id:
+                return True
+            cur = node.parent_id
+        return False
+
     async def stop_agent(
         self,
         *,
@@ -957,6 +1012,13 @@ class AgentCoordinator:
                 raise KeyError(f"Unknown agent {target_agent_id!r}.")
             if target_agent_id in (self._root_id, requester_id):
                 raise ValueError("Cannot stop root orchestrator or caller via stop_agent.")
+            if requester_id != self._root_id and not self._is_ancestor_locked(
+                requester_id, target_agent_id
+            ):
+                raise PermissionError(
+                    f"Agent {requester_id!r} cannot stop sibling agent {target_agent_id!r}; "
+                    "only the root orchestrator or an ancestor may stop it."
+                )
             targets = self._collect_descendants_locked(target_agent_id)
             tasks_to_await: list[asyncio.Task[AgentLoopResult]] = []
             for tid in targets:

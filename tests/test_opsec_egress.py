@@ -17,11 +17,16 @@ import pytest
 
 from synapse.config.settings import RuntimeSettings, Settings
 from synapse.runtime import egress_gateway, session_manager
-from synapse.runtime.egress_gateway import EgressGatewayServer
+from synapse.runtime.egress_gateway import (
+    EgressGatewayServer,
+    _HostRateLimiter,
+    _rebuild_http_request,
+)
 from synapse.runtime.egress_policy import (
     EgressPolicy,
     build_egress_policy_for_targets,
     check_destination,
+    check_request_path,
     is_blocked_ip,
     offline_policy,
 )
@@ -560,6 +565,18 @@ async def test_docker_scoped_egress_zero_caps_and_zero_leaks(
         async with egress_client.phase_policy(offline_policy()):
             assert (await egress_client.get_policy()).mode == "offline"
         assert (await egress_client.get_policy()).mode == "scoped"
+
+        # 6. caido-curl blocks SYNAPSE_EXCLUDED_PATHS_JSON before calling curl.
+        curl_blocked = await session.exec(
+            "env",
+            'SYNAPSE_EXCLUDED_PATHS_JSON=["/forbidden"]',
+            "/usr/local/bin/caido-curl",
+            "-sS",
+            "http://127.0.0.1:48080/forbidden/secret",
+            timeout=10,
+        )
+        assert curl_blocked.exit_code == 77
+        assert "excluded_paths" in (curl_blocked.stderr or b"").decode("utf-8", errors="replace")
     finally:
         if bundle is not None:
             await session_manager.cleanup(scan_id)
@@ -616,3 +633,78 @@ async def test_host_gateway_allows_ipv6_ula_prefers_ipv4_and_blocks_imds(
 
     with pytest.raises(egress_gateway.EgressBlockedError, match="private_network_blocked"):
         await egress_gateway.resolve_and_validate_ip("evil.example", 443, policy)
+
+
+async def test_excluded_paths_rate_limiter_and_websocket_upgrade(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    policy = EgressPolicy(
+        mode="scoped",
+        allowed_domains=["app.local"],
+        excluded_paths=["/admin/reset", "POST /users/*/purge", "/tmp-blob/*"],
+    )
+    assert check_request_path("GET", "/admin/reset", policy)[0] is False
+    assert check_request_path("GET", "/admin/reset/now", policy)[0] is False
+    assert check_request_path("GET", "/users/1/purge", policy)[0] is True
+    assert check_request_path("POST", "/users/1/purge", policy)[0] is False
+    assert check_request_path("GET", "/tmp-blob/a", policy)[0] is False
+    assert check_request_path("GET", "/api/items", policy)[0] is True
+
+    # WebSocket upgrade headers remain intact in _rebuild_http_request
+    ws_head = _rebuild_http_request(
+        "GET",
+        "/ws",
+        "HTTP/1.1",
+        ["Host: app.local", "Connection: Upgrade", "Upgrade: websocket"],
+        websocket_upgrade=True,
+    )
+    assert b"Connection: Upgrade" in ws_head
+    assert b"Upgrade: websocket" in ws_head
+    assert b"Connection: close" not in ws_head
+
+    # _HostRateLimiter paces burst calls at max_rps=20 (~50ms per step)
+    limiter = _HostRateLimiter()
+    loop = asyncio.get_running_loop()
+    t0 = loop.time()
+    for _ in range(3):
+        await limiter.acquire("app.local", 80, 20.0)
+    assert (loop.time() - t0) >= 0.08
+
+    # EgressGatewayServer rejects excluded HTTP path with 403 and records event.
+    gw = EgressGatewayServer(
+        policy=policy,
+        internal_host="127.0.0.1",
+        bridge_host="127.0.0.1",
+        proxy_port=0,
+        control_port=0,
+        caido_port=0,
+    )
+    s_client, s_srv = socket.socketpair()
+    s_client.settimeout(0.0)
+    s_srv.settimeout(0.0)
+    cr, cw = await asyncio.open_connection(sock=s_client)
+    sr, sw = await asyncio.open_connection(sock=s_srv)
+    srv_task = asyncio.create_task(gw._handle_proxy_client(sr, sw))
+    cw.write(b"GET http://app.local/admin/reset HTTP/1.1\r\nHost: app.local\r\n\r\n")
+    await cw.drain()
+    if cw.can_write_eof():
+        cw.write_eof()
+    resp = await asyncio.wait_for(cr.read(), timeout=5.0)
+    cw.close()
+    await asyncio.wait_for(srv_task, timeout=5.0)
+    assert resp.startswith(b"HTTP/1.1 403 Forbidden")
+    assert b"excluded_path" in resp
+    blocked, _ = gw.blocked_since(0)
+    assert blocked and "excluded_path" in blocked[0]["reason"]
+
+
+def test_default_registry_domains_excludes_broad_code_hosting() -> None:
+    from synapse.runtime.egress_policy import DEFAULT_REGISTRY_DOMAINS
+
+    for removed in (
+        "github.com",
+        "*.github.com",
+        "*.githubusercontent.com",
+        "storage.googleapis.com",
+    ):
+        assert removed not in DEFAULT_REGISTRY_DOMAINS

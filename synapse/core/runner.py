@@ -262,6 +262,83 @@ def _init_mission_provider(
     return effective_model, key_pool, owned_provider, owned_provider
 
 
+def _emit_mission_started(
+    bus: MissionEventBus,
+    *,
+    role: RoleType,
+    scan_mode: str,
+    single_agent: bool,
+    targets: Sequence[Mapping[str, Any]],
+) -> None:
+    bus.emit(
+        "mission_status",
+        agent_id="mission",
+        agent_name="SYNAPSE",
+        role=role,
+        data={
+            "status": "started",
+            "scan_mode": scan_mode,
+            "single_agent": single_agent,
+            "targets": [dict(t) for t in targets],
+        },
+    )
+
+
+def _init_mission_stores(
+    resolved_run_dir: Path,
+    *,
+    resolved_run_id: str,
+    bus: MissionEventBus,
+    targets: Sequence[Mapping[str, Any]],
+    workspace_mounts: Sequence[Mapping[str, Any]],
+    scan_mode: str,
+) -> tuple[RequestLogger, ReportState, ThreatModelStore, NotesStore, TodosStore, CoverageStore]:
+    return (
+        RequestLogger(resolved_run_dir),
+        ReportState(
+            resolved_run_dir,
+            run_id=resolved_run_id,
+            event_bus=bus,
+            targets=targets,
+            workspace_mounts=workspace_mounts,
+            scan_mode=scan_mode,
+        ),
+        ThreatModelStore(resolved_run_dir),
+        NotesStore(resolved_run_dir),
+        TodosStore(resolved_run_dir),
+        CoverageStore(resolved_run_dir),
+    )
+
+
+def _finalize_root_node(
+    coordinator: AgentCoordinator | None,
+    *,
+    root_result: AgentLoopResult | None,
+    root_ctx_extra: Mapping[str, Any],
+    root_cancelled: bool,
+    root_exc_error: str | None,
+) -> None:
+    if coordinator is None:
+        return
+    if root_result is not None:
+        final_root_status = root_result.status
+        final_root_summary = _extract_executive_summary(
+            root_output=root_result.final_output,
+            root_ctx_extra=root_ctx_extra,
+            root_result=root_result,
+        )
+        final_root_error = root_result.error
+    else:
+        final_root_status = "stopped" if root_cancelled else "failed"
+        final_root_summary = None
+        final_root_error = root_exc_error
+    coordinator.finalize_root(
+        status=final_root_status,
+        summary=final_root_summary,
+        error=final_root_error,
+    )
+
+
 async def _cleanup_mission_runtime(
     *,
     egress_poll_task: asyncio.Task[None] | None,
@@ -298,6 +375,7 @@ async def run_synapse_scan(
     skills: Sequence[str] = (),
     is_whitebox: bool = True,
     is_diff_scoped: bool = False,
+    diff_scope: str | None = None,
     model_name: str | None = None,
     max_turns: int = 500,
     max_agents: int | None = None,
@@ -328,43 +406,33 @@ async def run_synapse_scan(
         else MissionEventBus(resolved_run_dir, run_id=resolved_run_id)
     )
     active_ledger = ledger or (
-        mission_handle.ledger if mission_handle is not None else TokenCostLedger()
+        mission_handle.ledger if mission_handle is not None else TokenCostLedger(cfg.llm)
     )
     if mission_handle is not None:
         mission_handle.status = "running"
-    bus.emit(
-        "mission_status",
-        agent_id="mission",
-        agent_name="SYNAPSE",
+    _emit_mission_started(
+        bus,
         role=role,
-        data={
-            "status": "started",
-            "scan_mode": scan_mode,
-            "single_agent": single_agent,
-            "targets": [dict(t) for t in targets],
-        },
+        scan_mode=scan_mode,
+        single_agent=single_agent,
+        targets=targets,
     )
 
-    req_logger = RequestLogger(resolved_run_dir)
-    report_state = ReportState(
+    (
+        req_logger,
+        report_state,
+        threat_model_store,
+        notes_store,
+        todos_store,
+        coverage_store,
+    ) = _init_mission_stores(
         resolved_run_dir,
-        run_id=resolved_run_id,
-        event_bus=bus,
+        resolved_run_id=resolved_run_id,
+        bus=bus,
         targets=targets,
         workspace_mounts=workspace_mounts,
         scan_mode=scan_mode,
     )
-    threat_model_store = ThreatModelStore(resolved_run_dir)
-    notes_store = NotesStore(resolved_run_dir)
-    todos_store = TodosStore(resolved_run_dir)
-    coverage_store = CoverageStore(resolved_run_dir)
-
-    effective_user_input_callback = user_input_callback or (
-        mission_handle.make_user_input_callback()
-        if interactive and mission_handle is not None
-        else None
-    )
-
     effective_model, key_pool, owned_provider, active_provider = _init_mission_provider(
         cfg,
         role=role,
@@ -375,18 +443,24 @@ async def run_synapse_scan(
         "SYNAPSE Core" if role == "CORE" else f"SYNAPSE {role}"
     )
     root_session = create_agent_session(resolved_run_dir, root_id)
-
-    initial_input = build_initial_task_input(
-        targets=targets,
-        workspace_mounts=workspace_mounts,
-        instruction=instruction,
-        scan_mode=scan_mode,
-        role=role,
+    budget_controller = _resolve_budget_controller(mission_handle, cfg)
+    effective_user_input_callback = user_input_callback or (
+        mission_handle.make_user_input_callback()
+        if interactive and mission_handle is not None
+        else None
     )
 
-    budget_controller = _resolve_budget_controller(mission_handle, cfg)
-
     async with ManagedMCPPool.from_settings(cfg) as mcp_pool:
+        initial_input = build_initial_task_input(
+            targets=targets,
+            workspace_mounts=workspace_mounts,
+            instruction=instruction,
+            scan_mode=scan_mode,
+            role=role,
+            diff_scope=diff_scope,
+            mcp_connections=mcp_pool.connection_summaries(),
+            excluded_paths=cfg.runtime.exclude_paths,
+        )
         coordinator: AgentCoordinator | None = None
         agents_count = 1
         if not single_agent:
@@ -408,7 +482,7 @@ async def run_synapse_scan(
                 workspace_mounts=workspace_mounts,
                 scan_mode=scan_mode,
                 is_whitebox=is_whitebox,
-                is_diff_scoped=is_diff_scoped,
+                is_diff_scoped=bool(is_diff_scoped or diff_scope),
                 interactive=interactive,
                 user_input_callback=effective_user_input_callback,
                 provider=active_provider,
@@ -461,7 +535,7 @@ async def run_synapse_scan(
             skills=list(skills),
             scan_mode=scan_mode,
             is_whitebox=is_whitebox,
-            is_diff_scoped=is_diff_scoped,
+            is_diff_scoped=bool(is_diff_scoped or diff_scope),
             model_name=model_name,
             extra_tools=extra_tools,
             mcp_servers=mcp_pool.servers if role in ("CORE", "BREACH") else (),
@@ -504,6 +578,9 @@ async def run_synapse_scan(
         egress_client = session_bundle.get("egress_client") if session_bundle else None
         egress_poll_task = _start_egress_poller(egress_client, bus)
 
+        root_result: AgentLoopResult | None = None
+        root_exc_error: str | None = None
+        root_cancelled = False
         try:
             root_result = await run_agent_loop(
                 agent=root_agent,
@@ -515,7 +592,21 @@ async def run_synapse_scan(
                 provider=active_provider,
                 key_pool=key_pool,
             )
+        except asyncio.CancelledError:
+            root_cancelled = True
+            root_exc_error = "Mission cancelled by operator."
+            raise
+        except Exception as exc:
+            root_exc_error = f"{type(exc).__name__}: {exc}"
+            raise
         finally:
+            _finalize_root_node(
+                coordinator,
+                root_result=root_result,
+                root_ctx_extra=root_ctx.extra,
+                root_cancelled=root_cancelled,
+                root_exc_error=root_exc_error,
+            )
             agents_count = await _cleanup_mission_runtime(
                 egress_poll_task=egress_poll_task,
                 egress_client=egress_client,

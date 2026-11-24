@@ -32,6 +32,7 @@ class CreateMissionRequest(BaseModel):
     max_turns: int = Field(default=500, ge=1)
     max_agents: int | None = Field(default=None, ge=1, le=200)
     max_concurrency: int | None = Field(default=None, ge=1, le=32)
+    child_max_turns: int | None = Field(default=None, ge=1, le=500)
     no_dedupe: bool = False
     auto_remediate: bool = False
     auto_pr: bool = False
@@ -41,10 +42,9 @@ class CreateMissionRequest(BaseModel):
     network_policy: NetworkPolicyMode | None = None
     allow_registries: bool | None = None
     allow_domains: list[str] = Field(default_factory=list)
+    exclude_paths: list[str] = Field(default_factory=list)
+    max_rps: float | None = Field(default=None, gt=0)
     allow_oob: bool | None = None
-    enable_raw_sockets: bool | None = None
-    docker_network: str | None = None
-    mcp_config: str | None = None
     max_budget_usd: float | None = Field(default=None, gt=0)
     budget_policy: BudgetPolicy | None = None
 

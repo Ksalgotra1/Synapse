@@ -12,6 +12,7 @@ import time
 import uuid
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any
+from weakref import WeakKeyDictionary
 
 import httpx
 
@@ -32,6 +33,42 @@ EGRESS_PROXY_PORT = 3128
 _EGRESS_CONTROL_PORT = 3129
 
 
+class SharedExclusiveGate:
+    """Async gate allowing concurrent ``shared`` (MEND) or exclusive ``exclusive`` (GATE/checks)."""
+
+    def __init__(self) -> None:
+        self._cond = asyncio.Condition()
+        self._readers = 0
+        self._writer = False
+
+    @asynccontextmanager
+    async def shared(self) -> AsyncIterator[None]:
+        """Acquire shared network phase access for ``MEND`` work."""
+        async with self._cond:
+            await self._cond.wait_for(lambda: not self._writer)
+            self._readers += 1
+        try:
+            yield
+        finally:
+            async with self._cond:
+                self._readers -= 1
+                if self._readers == 0:
+                    self._cond.notify_all()
+
+    @asynccontextmanager
+    async def exclusive(self) -> AsyncIterator[None]:
+        """Acquire exclusive offline phase access for ``GATE`` / harness verification."""
+        async with self._cond:
+            await self._cond.wait_for(lambda: not self._writer and self._readers == 0)
+            self._writer = True
+        try:
+            yield
+        finally:
+            async with self._cond:
+                self._writer = False
+                self._cond.notify_all()
+
+
 class EgressSidecarClient:
     """Host-side authenticated HTTP client controlling the dual-homed egress sidecar."""
 
@@ -39,6 +76,17 @@ class EgressSidecarClient:
         self.control_url = control_url.rstrip("/")
         self._headers = {"Authorization": f"Bearer {token}"} if token else {}
         self._last_blocked_seq = 0
+        self._policy_locks: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = (
+            WeakKeyDictionary()
+        )
+
+    def _get_policy_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        lock = self._policy_locks.get(loop)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._policy_locks[loop] = lock
+        return lock
 
     async def wait_ready(self, *, timeout_s: float = 20.0) -> None:
         """Poll ``/healthz`` until the sidecar control API accepts authenticated calls."""
@@ -89,13 +137,14 @@ class EgressSidecarClient:
     @asynccontextmanager
     async def phase_policy(self, temporary_policy: EgressPolicy) -> AsyncIterator[None]:
         """Temporarily switch egress policy (e.g. ``offline`` during GATE) and restore."""
-        previous = await self.get_policy()
-        await self.set_policy(temporary_policy)
-        try:
-            yield
-        finally:
-            with contextlib.suppress(Exception):
-                await self.set_policy(previous)
+        async with self._get_policy_lock():
+            previous = await self.get_policy()
+            await self.set_policy(temporary_policy)
+            try:
+                yield
+            finally:
+                with contextlib.suppress(Exception):
+                    await self.set_policy(previous)
 
 
 def _published_localhost_port(container: Any, container_port: int) -> int:
@@ -240,6 +289,8 @@ async def provision_egress_sidecar(
         allow_registries=cfg.runtime.allow_registries,
         allow_domains=cfg.runtime.allow_domains,
         allow_oob=cfg.runtime.allow_oob,
+        excluded_paths=cfg.runtime.exclude_paths,
+        max_rps=cfg.runtime.max_rps,
     )
     state = await asyncio.to_thread(
         _create_and_start_sidecar_sync,
@@ -264,6 +315,7 @@ async def provision_egress_sidecar(
 __all__ = [
     "EGRESS_PROXY_PORT",
     "EgressSidecarClient",
+    "SharedExclusiveGate",
     "attach_container_to_network_sync",
     "provision_egress_sidecar",
     "teardown_gateway_state_sync",

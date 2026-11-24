@@ -26,10 +26,6 @@ DEFAULT_REGISTRY_DOMAINS: tuple[str, ...] = (
     "registry.yarnpkg.com",
     "proxy.golang.org",
     "sum.golang.org",
-    "storage.googleapis.com",
-    "github.com",
-    "*.github.com",
-    "*.githubusercontent.com",
     "deb.debian.org",
     "security.debian.org",
     "http.kali.org",
@@ -189,6 +185,8 @@ class EgressPolicy:
     allowed_host_ports: list[str] = field(default_factory=list)
     allowed_cidrs: list[str] = field(default_factory=list)
     denied_domains: list[str] = field(default_factory=list)
+    excluded_paths: list[str] = field(default_factory=list)
+    max_rps: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize policy cleanly to a JSON dictionary."""
@@ -198,6 +196,8 @@ class EgressPolicy:
             "allowed_host_ports": list(self.allowed_host_ports),
             "allowed_cidrs": list(self.allowed_cidrs),
             "denied_domains": list(self.denied_domains),
+            "excluded_paths": list(self.excluded_paths),
+            "max_rps": self.max_rps,
         }
 
     @classmethod
@@ -207,6 +207,12 @@ class EgressPolicy:
         mode: NetworkPolicyMode = (
             raw_mode if raw_mode in ("scoped", "offline", "open") else "scoped"  # type: ignore[assignment]
         )
+        raw_rps = raw.get("max_rps")
+        parsed_rps: float | None = None
+        if raw_rps is not None and raw_rps != "":
+            val = float(raw_rps)
+            if val > 0:
+                parsed_rps = val
         return cls(
             mode=mode,
             allowed_domains=[
@@ -229,6 +235,12 @@ class EgressPolicy:
                 for pat in (normalize_domain_pattern(x) for x in (raw.get("denied_domains") or ()))
                 if pat
             ],
+            excluded_paths=[
+                str(x).strip()
+                for x in (raw.get("excluded_paths") or ())
+                if str(x).strip()
+            ],
+            max_rps=parsed_rps,
         )
 
 
@@ -255,6 +267,35 @@ def _check_scoped_destination(norm_host: str, port: int, policy: EgressPolicy) -
             return True, f"allowed_domain:{allow_pat}"
 
     return False, f"domain_not_in_allowlist:{norm_host}"
+
+
+def check_request_path(method: str, raw_path: str, policy: EgressPolicy) -> tuple[bool, str]:
+    """Check HTTP *method* and *raw_path* against ``policy.excluded_paths``."""
+    if not policy.excluded_paths:
+        return True, "path_allowed"
+    norm_method = str(method or "GET").strip().upper()
+    norm_path = (urlsplit(str(raw_path or "/")).path or "/")
+    for raw_rule in policy.excluded_paths:
+        rule = str(raw_rule or "").strip()
+        if not rule:
+            continue
+        parts = rule.split(None, 1)
+        if len(parts) == 2 and parts[0].isalpha():
+            rule_method, rule_glob = parts[0].upper(), parts[1].strip()
+            if rule_method not in ("*", norm_method):
+                continue
+        else:
+            rule_glob = rule
+        if any(ch in rule_glob for ch in "*?["):
+            matched = fnmatch.fnmatchcase(norm_path, rule_glob)
+        else:
+            prefix = rule_glob.rstrip("/")
+            matched = norm_path == rule_glob or (
+                bool(prefix) and norm_path.startswith(prefix + "/")
+            )
+        if matched:
+            return False, f"excluded_path:{rule}"
+    return True, "path_allowed"
 
 
 def check_destination(host: str, port: int, policy: EgressPolicy) -> tuple[bool, str]:
@@ -385,12 +426,16 @@ def build_egress_policy_for_targets(
     allow_registries: bool = True,
     allow_domains: Iterable[str] = (),
     allow_oob: bool = False,
+    excluded_paths: Iterable[str] = (),
+    max_rps: float | None = None,
 ) -> EgressPolicy:
     """Derive a least-privilege outbound ``EgressPolicy`` from mission targets & flags."""
+    clean_excluded = [str(p).strip() for p in excluded_paths if str(p).strip()]
+    clean_rps = float(max_rps) if (max_rps is not None and float(max_rps) > 0) else None
     if mode == "offline":
         return offline_policy()
     if mode == "open":
-        return EgressPolicy(mode="open")
+        return EgressPolicy(mode="open", excluded_paths=clean_excluded, max_rps=clean_rps)
 
     domains: list[str] = []
     host_ports: list[str] = []
@@ -419,6 +464,8 @@ def build_egress_policy_for_targets(
         allowed_domains=domains,
         allowed_host_ports=host_ports,
         allowed_cidrs=cidrs,
+        excluded_paths=clean_excluded,
+        max_rps=clean_rps,
     )
 
 
@@ -429,6 +476,7 @@ __all__ = [
     "NetworkPolicyMode",
     "build_egress_policy_for_targets",
     "check_destination",
+    "check_request_path",
     "is_blocked_ip",
     "normalize_domain_pattern",
     "normalize_host",

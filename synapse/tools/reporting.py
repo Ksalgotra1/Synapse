@@ -86,8 +86,11 @@ def _locations_to_dicts(locations: Sequence[BaseModel] | None) -> list[dict[str,
     return validate_code_locations([loc.model_dump() for loc in locations])
 
 
-def _has_fix_after(locations: list[dict[str, Any]]) -> bool:
-    return any(str(loc.get("fix_after") or "").strip() for loc in locations)
+def _has_fix_hunks(locations: list[dict[str, Any]]) -> bool:
+    return any(
+        str(loc.get("fix_before") or "").strip() or str(loc.get("fix_after") or "").strip()
+        for loc in locations
+    )
 
 
 async def _verify_http_exchange_ids(
@@ -185,15 +188,33 @@ async def create_vulnerability_report(
     except (TypeError, ValueError) as exc:
         return _json_err(str(exc))
 
-    if _has_fix_after(validated_locs):
+    if _has_fix_hunks(validated_locs):
         return _json_err(
-            "File the finding first without fix_after; attach verified patches via "
+            "File the finding first without fix_before/fix_after; attach verified patches via "
             "update_vulnerability_report only after GATE approval."
         )
 
     verified_ids, warnings, id_error = await _verify_http_exchange_ids(ctx, http_exchange_ids)
     if id_error:
         return _json_err(id_error)
+
+    clean_ep = clean_optional(endpoint)
+    clean_method = clean_optional(method)
+    is_http_surface = bool(
+        clean_ep
+        or clean_method
+        or target.strip().lower().startswith(("http://", "https://"))
+    )
+    effective_confidence = confidence
+    unverified_http = False
+    if is_http_surface and not verified_ids:
+        unverified_http = True
+        if confidence == "high":
+            effective_confidence = "medium"
+        warnings.append(
+            "No Caido http_exchange_ids attached for HTTP finding; "
+            "confidence capped at 'medium'."
+        )
 
     score, severity, vector = compute_cvss31(cvss_breakdown)
     candidate: dict[str, Any] = {
@@ -211,15 +232,17 @@ async def create_vulnerability_report(
         "cvss_vector": vector,
         "cvss_breakdown": cvss_breakdown.model_dump(),
         "counterevidence": counterevidence.strip(),
-        "confidence": confidence,
+        "confidence": effective_confidence,
         "confidence_rationale": confidence_rationale.strip(),
         "severity_change_conditions": severity_change_conditions.strip(),
         "http_exchange_ids": verified_ids,
         "cwe": clean_optional(cwe),
-        "endpoint": clean_optional(endpoint),
-        "method": clean_optional(method),
+        "endpoint": clean_ep,
+        "method": clean_method,
         "code_locations": validated_locs,
     }
+    if unverified_http:
+        candidate["unverified_http_evidence"] = True
 
     state = _get_report_state(ctx)
     inner = ctx.context if isinstance(ctx.context, dict) else {}
@@ -227,27 +250,29 @@ async def create_vulnerability_report(
     disable_llm = bool(inner.get("disable_dedupe")) or (
         settings is not None and not getattr(settings.dedupe, "enabled", True)
     )
-    verdict = await check_duplicate_finding(
-        candidate,
-        state.list_findings(),
-        settings=settings,
-        disable_llm=disable_llm,
-        llm_judge=inner.get("dedupe_llm_judge"),
-    )
-    if verdict.warning:
-        warnings.append(verdict.warning)
-    if verdict.is_duplicate:
-        return _json_ok(
-            duplicate=True,
-            duplicate_of=verdict.duplicate_of,
-            confidence=verdict.confidence,
-            method=verdict.method,
-            reason=verdict.reason,
-            warnings=warnings,
-        )
-
     agent_id, agent_name, role = _actor_meta(ctx)
-    stored = state.add_finding(candidate, agent_id=agent_id, agent_name=agent_name, role=role)
+    async with state.filing_lock():
+        verdict = await check_duplicate_finding(
+            candidate,
+            state.list_findings(),
+            settings=settings,
+            disable_llm=disable_llm,
+            llm_judge=inner.get("dedupe_llm_judge"),
+            ledger=inner.get("ledger"),
+        )
+        if verdict.warning:
+            warnings.append(verdict.warning)
+        if verdict.is_duplicate:
+            return _json_ok(
+                duplicate=True,
+                duplicate_of=verdict.duplicate_of,
+                confidence=verdict.confidence,
+                method=verdict.method,
+                reason=verdict.reason,
+                warnings=warnings,
+            )
+
+        stored = state.add_finding(candidate, agent_id=agent_id, agent_name=agent_name, role=role)
     return _json_ok(
         duplicate=False,
         report_id=stored["report_id"],
@@ -346,17 +371,20 @@ async def create_dependency_report(
     }
 
     state = _get_report_state(ctx)
-    verdict = await check_duplicate_finding(candidate, state.list_findings(), disable_llm=True)
-    if verdict.is_duplicate:
-        return _json_ok(
-            duplicate=True,
-            duplicate_of=verdict.duplicate_of,
-            method=verdict.method,
-            reason=verdict.reason,
-        )
-
     agent_id, agent_name, role = _actor_meta(ctx)
-    stored = state.add_finding(candidate, agent_id=agent_id, agent_name=agent_name, role=role)
+    async with state.filing_lock():
+        verdict = await check_duplicate_finding(
+            candidate, state.list_findings(), disable_llm=True
+        )
+        if verdict.is_duplicate:
+            return _json_ok(
+                duplicate=True,
+                duplicate_of=verdict.duplicate_of,
+                method=verdict.method,
+                reason=verdict.reason,
+            )
+
+        stored = state.add_finding(candidate, agent_id=agent_id, agent_name=agent_name, role=role)
     return _json_ok(
         duplicate=False,
         report_id=stored["report_id"],
@@ -405,18 +433,18 @@ async def update_vulnerability_report(
             validated_locs = _locations_to_dicts(code_locations)
         except (TypeError, ValueError) as exc:
             return _json_err(str(exc))
-        if _has_fix_after(validated_locs):
+        if _has_fix_hunks(validated_locs):
             resolved_verif = clean_optional(fix_verification) or clean_optional(
                 existing.get("fix_verification")
             )
             if not resolved_verif:
                 return _json_err(
-                    "Attaching fix_after requires non-empty fix_verification detailing "
+                    "Attaching fix_before/fix_after requires non-empty fix_verification detailing "
                     "lint/test checks, replay output, diff SHA-256, and GATE reviewer ID."
                 )
             if not state.has_gate_approval(report_id.strip()):
                 return _json_err(
-                    f"Cannot attach fix_after to {report_id.strip()}: no approved GATE "
+                    f"Cannot attach fix hunks to {report_id.strip()}: no approved GATE "
                     "verdict recorded for this finding."
                 )
         patch["code_locations"] = validated_locs

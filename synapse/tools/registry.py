@@ -102,7 +102,10 @@ def build_mission_tools(
         return _dedupe_tools(tools)
 
     if role == "MEND":
-        tools.extend([get_report, list_reports, update_vulnerability_report])
+        # Break synapse.tools.registry <-> synapse.remediation.pipeline import cycle.
+        from synapse.remediation.verifier import record_mend_checks  # noqa: PLC0415
+
+        tools.extend([get_report, list_reports, update_vulnerability_report, record_mend_checks])
         tools.extend(NOTE_TOOLS)
         tools.extend(TODO_TOOLS)
         if not single_agent:

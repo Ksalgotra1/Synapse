@@ -39,9 +39,12 @@ from synapse.remediation import (
     remediate_finding,
     remediate_findings,
     resolve_workspace_subdir_for_finding,
+    run_harness_checks,
 )
 from synapse.report import ReportState, resolve_run_dir
 from synapse.report.sarif import _approved_fixes
+from synapse.runtime.egress_sidecar import SharedExclusiveGate
+from synapse.runtime.session_manager import build_package_cache_mounts
 from synapse.server.events import MissionEventBus
 
 
@@ -536,6 +539,24 @@ async def test_mend_gate_direct_approval_and_sarif_fix_attachment(tmp_path: Path
                     "git -C /tmp/synapse-scratch/vuln-0001 add a_test_idor.py"
                 )
                 return _tool_turn(f"m_{turn}", [("exec_command", {"cmd": patch_cmd})])
+            if turn == 2:
+                return _tool_turn(
+                    f"m_{turn}",
+                    [
+                        (
+                            "record_mend_checks",
+                            {
+                                "checks": [
+                                    {
+                                        "kind": "test",
+                                        "command": "python3 -c 'print(\"OK\")'",
+                                        "description": "verify patch",
+                                    }
+                                ]
+                            },
+                        )
+                    ],
+                )
             return _tool_turn(
                 f"m_{turn}",
                 [
@@ -631,7 +652,7 @@ async def test_mend_gate_bounded_retry_and_provenance_mutation_guards(
     _init_sample_git_repo(repo)
     sandbox = _LocalFsSandboxSession(ws_root, scratch_root)
 
-    # Scenario A: MEND leaves debug.log -> GATE withholds -> MEND removes it -> r2 approves
+    # Scenario A: MEND leaves debug.log -> precheck withholds -> MEND removes it -> GATE approves
     run_retry = tmp_path / "run_retry"
     state_retry = _seed_finding(run_retry, repo)
     gate_agent_names: list[str] = []
@@ -639,51 +660,68 @@ async def test_mend_gate_bounded_retry_and_provenance_mutation_guards(
 
     def _retry_handler(agent_name: str, turn: int, user_input: Any) -> list[Any]:
         if agent_name.startswith("MEND"):
-            if turn == 1:
-                return _tool_turn(
+            mend_actions = {
+                1: (
                     "mr_1",
-                    [
-                        (
-                            "exec_command",
-                            {
-                                "cmd": (
-                                    "echo 'def load_item(db, i, u): return db.get(i, u)' "
-                                    "> /tmp/synapse-scratch/vuln-0001/app.py && "
-                                    "touch /tmp/synapse-scratch/vuln-0001/debug.log"
-                                )
-                            },
+                    "exec_command",
+                    {
+                        "cmd": (
+                            "echo 'def load_item(db, i, u): return db.get(i, u)' "
+                            "> /tmp/synapse-scratch/vuln-0001/app.py && "
+                            "touch /tmp/synapse-scratch/vuln-0001/debug.log"
                         )
-                    ],
-                )
-            if turn == 2:
-                return _tool_turn("mr_2", [("agent_finish", {"summary": "v1 patch"})])
-            if turn == 3:
+                    },
+                ),
+                2: (
+                    "mr_2",
+                    "record_mend_checks",
+                    {
+                        "checks": [
+                            {
+                                "kind": "test",
+                                "command": "python3 -c 'print(\"OK\")'",
+                                "description": "check",
+                            }
+                        ]
+                    },
+                ),
+                3: ("mr_3", "agent_finish", {"summary": "v1 patch"}),
+                4: (
+                    "mr_4",
+                    "exec_command",
+                    {"cmd": "rm -f /tmp/synapse-scratch/vuln-0001/debug.log"},
+                ),
+                5: (
+                    "mr_5",
+                    "record_mend_checks",
+                    {
+                        "checks": [
+                            {
+                                "kind": "test",
+                                "command": "python3 -c 'print(\"OK\")'",
+                                "description": "re-check after cleanup",
+                            }
+                        ]
+                    },
+                ),
+            }
+            if turn == 4:
                 retry_inputs.append(str(user_input))
-                return _tool_turn(
-                    "mr_3",
-                    [("exec_command", {"cmd": "rm -f /tmp/synapse-scratch/vuln-0001/debug.log"})],
-                )
-            return _tool_turn("mr_4", [("agent_finish", {"summary": "cleaned debug.log"})])
+            cid, tool_n, args = mend_actions.get(
+                turn, ("mr_6", "agent_finish", {"summary": "cleaned debug.log"})
+            )
+            return _tool_turn(cid, [(tool_n, args)])
 
         gate_agent_names.append(agent_name)
         prompt_txt = str(user_input)
         sha_m = re.search(r"Authoritative diff_sha256:\s*([0-9a-f]{64})", prompt_txt)
         assert sha_m is not None
-        verdict = (
-            {
-                "decision": "withhold",
-                "diff_sha256": sha_m.group(1),
-                "reason": "Untracked debug.log left in scratch.",
-                "scope": "scratch hygiene",
-            }
-            if "Untracked Files in Scratch: debug.log" in prompt_txt
-            else {
-                "decision": "approve",
-                "diff_sha256": sha_m.group(1),
-                "reason": "Clean diff & ownership enforced.",
-                "scope": "load_item",
-            }
-        )
+        verdict = {
+            "decision": "approve",
+            "diff_sha256": sha_m.group(1),
+            "reason": "Clean diff & ownership enforced.",
+            "scope": "load_item",
+        }
         return _tool_turn(
             f"gr_{agent_name}_{turn}",
             [("agent_finish", {"summary": json.dumps(verdict)})],
@@ -702,8 +740,9 @@ async def test_mend_gate_bounded_retry_and_provenance_mutation_guards(
     assert res_retry.approved is True
     assert len(res_retry.attempts) == 2
     assert res_retry.attempts[0].decision == "withhold"
+    assert "debug.log" in res_retry.attempts[0].reason
     assert res_retry.attempts[1].decision == "approve"
-    assert len(set(gate_agent_names)) == 2
+    assert len(set(gate_agent_names)) == 1
     assert "debug.log" in retry_inputs[0]
 
     # Scenario B: Tampered GATE verdict SHA & exhausted retries stay strictly unapproved
@@ -712,13 +751,32 @@ async def test_mend_gate_bounded_retry_and_provenance_mutation_guards(
 
     def _tamper_handler(agent_name: str, turn: int, _inp: Any) -> list[Any]:
         if agent_name.startswith("MEND"):
-            if turn in (1, 3):
+            step = (turn - 1) % 3
+            if step == 0:
                 return _tool_turn(
                     f"mt_{turn}",
                     [
                         (
                             "exec_command",
                             {"cmd": "echo '# fixed' >> /tmp/synapse-scratch/vuln-0001/app.py"},
+                        )
+                    ],
+                )
+            if step == 1:
+                return _tool_turn(
+                    f"mt_{turn}",
+                    [
+                        (
+                            "record_mend_checks",
+                            {
+                                "checks": [
+                                    {
+                                        "kind": "test",
+                                        "command": "python3 -c 'print(\"OK\")'",
+                                        "description": "check",
+                                    }
+                                ]
+                            },
                         )
                     ],
                 )
@@ -766,7 +824,25 @@ async def test_mend_gate_bounded_retry_and_provenance_mutation_guards(
                         )
                     ],
                 )
-            return _tool_turn("mg_2", [("agent_finish", {"summary": "done"})])
+            if turn == 2:
+                return _tool_turn(
+                    "mg_2",
+                    [
+                        (
+                            "record_mend_checks",
+                            {
+                                "checks": [
+                                    {
+                                        "kind": "test",
+                                        "command": "python3 -c 'print(\"OK\")'",
+                                        "description": "check",
+                                    }
+                                ]
+                            },
+                        )
+                    ],
+                )
+            return _tool_turn("mg_3", [("agent_finish", {"summary": "done"})])
         if turn == 1:
             return _tool_turn(
                 f"gmut_{turn}",
@@ -824,7 +900,25 @@ async def test_closure_nudge_crash_isolation_and_per_finding_cost_delta(tmp_path
             if turn == 2:
                 fix_cmd = "echo '# fix' >> /tmp/synapse-scratch/vuln-0001/app.py"
                 return _tool_turn("mn_2", [("exec_command", {"cmd": fix_cmd})])
-            return _tool_turn("mn_3", [("agent_finish", {"summary": "done after nudge"})])
+            if turn == 3:
+                return _tool_turn(
+                    "mn_3",
+                    [
+                        (
+                            "record_mend_checks",
+                            {
+                                "checks": [
+                                    {
+                                        "kind": "test",
+                                        "command": "python3 -c 'print(\"OK\")'",
+                                        "description": "check",
+                                    }
+                                ]
+                            },
+                        )
+                    ],
+                )
+            return _tool_turn("mn_4", [("agent_finish", {"summary": "done after nudge"})])
         sha_m = re.search(r"Authoritative diff_sha256:\s*([0-9a-f]{64})", str(user_input))
         assert sha_m is not None
         verdict = {
@@ -930,3 +1024,323 @@ async def test_mend_prompt_includes_oldest_environment_notes_only(tmp_path: Path
     assert "<environment_context>" in prompt_txt
     assert "/tmp/iso-env/bin/python" in prompt_txt
     assert "SECRET_CROSS_FINDING_LEAK_MARKER" not in prompt_txt
+
+
+async def test_harness_checks_bounce_pass_and_metadata(tmp_path: Path) -> None:
+    ws_root = tmp_path / "workspace"
+    scratch_root = tmp_path / "scratch"
+    repo = ws_root / "demo"
+    _init_sample_git_repo(repo)
+    sandbox = _LocalFsSandboxSession(ws_root, scratch_root)
+    run_dir = tmp_path / "run_harness"
+    state = _seed_finding(run_dir, repo)
+    gate_prompts: list[str] = []
+
+    def _handler(agent_name: str, turn: int, user_input: Any) -> list[Any]:
+        if agent_name.startswith("MEND"):
+            if turn == 1:
+                return _tool_turn(
+                    "m1",
+                    [
+                        (
+                            "exec_command",
+                            {
+                                "cmd": (
+                                    "echo 'def load_item(db, item_id, uid):\n"
+                                    "    return db.get(item_id, uid)' "
+                                    "> /tmp/synapse-scratch/vuln-0001/app.py"
+                                )
+                            },
+                        )
+                    ],
+                )
+            if turn == 2:
+                return _tool_turn(
+                    "m2",
+                    [
+                        (
+                            "record_mend_checks",
+                            {
+                                "checks": [
+                                    {
+                                        "kind": "test",
+                                        "command": "python3 -c 'import sys; sys.exit(1)'",
+                                        "description": "failing initial check",
+                                    }
+                                ]
+                            },
+                        )
+                    ],
+                )
+            if turn == 3:
+                return _tool_turn("m3", [("agent_finish", {"summary": "attempt 1 ready"})])
+            if turn == 4:
+                assert "Harness verification checks failed" in str(user_input)
+                return _tool_turn(
+                    "m4",
+                    [
+                        (
+                            "record_mend_checks",
+                            {
+                                "checks": [
+                                    {
+                                        "kind": "test",
+                                        "command": "python3 -c 'print(\"HARNESS_CHECK_OK\")'",
+                                        "description": "passing verification",
+                                    }
+                                ]
+                            },
+                        )
+                    ],
+                )
+            return _tool_turn("m5", [("agent_finish", {"summary": "attempt 2 ready"})])
+
+        gate_prompts.append(str(user_input))
+        sha_m = re.search(r"Authoritative diff_sha256:\s*([0-9a-f]{64})", str(user_input))
+        assert sha_m is not None
+        verdict = {
+            "decision": "approve",
+            "diff_sha256": sha_m.group(1),
+            "reason": "Verified against harness checks.",
+            "scope": "load_item",
+        }
+        return _tool_turn("g1", [("agent_finish", {"summary": json.dumps(verdict)})])
+
+    res = await remediate_finding(
+        "vuln-0001",
+        report_state=state,
+        session_bundle={"session": sandbox},
+        settings=Settings(remediation=RemediationSettings(max_gate_retries=1)),
+        provider=_StaticProvider(_RoleTurnModel(_handler)),  # type: ignore[arg-type]
+        cleanup_scratch=False,
+    )
+    if state.event_bus is not None:
+        state.event_bus.close()
+
+    assert res.approved is True
+    assert len(res.attempts) == 2
+    assert res.attempts[0].gate_agent_id == "gate-harness-vuln-0001"
+    assert len(gate_prompts) == 1
+    assert "<harness_verified_checks>" in gate_prompts[0]
+    assert "HARNESS_CHECK_OK" in gate_prompts[0]
+    assert (scratch_root / "vuln-0001" / ".git" / "synapse-attempt-1.patch").is_file()
+    meta = json.loads(Path(str(res.metadata_path)).read_text(encoding="utf-8"))
+    assert meta["verification_checks"]["all_passed"] is True
+    assert meta["verification_checks"]["executed_count"] == 1
+
+
+async def test_run_harness_checks_detects_scratch_mutation_and_empty_regression(
+    tmp_path: Path,
+) -> None:
+    ws_root = tmp_path / "ws_mut"
+    scratch_root = tmp_path / "scratch_mut"
+    repo = ws_root / "demo"
+    _init_sample_git_repo(repo)
+    sandbox = _LocalFsSandboxSession(ws_root, scratch_root)
+    info = await prepare_scratch_workspace(
+        sandbox,
+        report_id="vuln-0001",
+        workspace_subdir="demo",
+    )
+    pre = await capture_scratch_diff(sandbox, info)
+    report = await run_harness_checks(
+        sandbox,
+        info,
+        [{"kind": "test", "command": "echo '# mutated' >> app.py", "description": "mutator"}],
+        pre_diff_sha256=pre.diff_sha256,
+    )
+    assert report.diff_unchanged is False
+    assert report.all_passed is False
+    assert report.diff_error and "mutated scratch files" in report.diff_error
+
+    run_dir = tmp_path / "run_empty_reg"
+    state = _seed_finding(run_dir, repo)
+    sandbox2 = _LocalFsSandboxSession(ws_root, tmp_path / "scratch_empty")
+
+    def _empty_reg_handler(agent_name: str, turn: int, user_input: Any) -> list[Any]:
+        if agent_name.startswith("MEND"):
+            if turn == 1:
+                return _tool_turn(
+                    "m1",
+                    [
+                        (
+                            "exec_command",
+                            {"cmd": "echo '# cand' >> /tmp/synapse-scratch/vuln-0001/app.py"},
+                        )
+                    ],
+                )
+            if turn == 2:
+                return _tool_turn(
+                    "m2",
+                    [
+                        (
+                            "record_mend_checks",
+                            {
+                                "checks": [
+                                    {
+                                        "kind": "test",
+                                        "command": "python3 -c 'print(\"OK\")'",
+                                        "description": "check",
+                                    }
+                                ]
+                            },
+                        )
+                    ],
+                )
+            if turn == 3:
+                return _tool_turn("m3", [("agent_finish", {"summary": "v1"})])
+            if turn == 4:
+                return _tool_turn(
+                    "m4",
+                    [
+                        (
+                            "exec_command",
+                            {"cmd": "git -C /tmp/synapse-scratch/vuln-0001 checkout -- app.py"},
+                        )
+                    ],
+                )
+            return _tool_turn("m5", [("agent_finish", {"summary": "accidentally reverted"})])
+        sha_m = re.search(r"Authoritative diff_sha256:\s*([0-9a-f]{64})", str(user_input))
+        assert sha_m is not None
+        verdict = {
+            "decision": "withhold",
+            "diff_sha256": sha_m.group(1),
+            "reason": "Need stronger fix",
+            "scope": "app.py",
+        }
+        return _tool_turn("g1", [("agent_finish", {"summary": json.dumps(verdict)})])
+
+    res2 = await remediate_finding(
+        "vuln-0001",
+        report_state=state,
+        session_bundle={"session": sandbox2},
+        settings=Settings(remediation=RemediationSettings(max_gate_retries=1)),
+        provider=_StaticProvider(_RoleTurnModel(_empty_reg_handler)),  # type: ignore[arg-type]
+    )
+    if state.event_bus is not None:
+        state.event_bus.close()
+    assert res2.approved is False
+    assert "Empty-diff regression" in res2.reason
+
+
+async def test_package_cache_mounts_and_shared_exclusive_gate(tmp_path: Path) -> None:
+    mounts = build_package_cache_mounts(tmp_path / "pkg-cache")
+    containers = {m["target"] for m in mounts}
+    assert "/home/pentester/.cache/uv" in containers
+    assert "/home/pentester/.cache/pip" in containers
+    assert "/home/pentester/.npm" in containers
+    assert "/home/pentester/go/pkg/mod" in containers
+
+    gate = SharedExclusiveGate()
+    trace: list[str] = []
+    both_shared = asyncio.Event()
+    active_shared = 0
+
+    async def _reader(tag: str) -> None:
+        nonlocal active_shared
+        async with gate.shared():
+            active_shared += 1
+            trace.append(f"enter-{tag}")
+            if active_shared == 2:
+                both_shared.set()
+            await both_shared.wait()
+            active_shared -= 1
+            trace.append(f"exit-{tag}")
+
+    async def _writer() -> None:
+        await asyncio.sleep(0.01)
+        async with gate.exclusive():
+            assert active_shared == 0
+            trace.append("exclusive")
+
+    await asyncio.gather(_reader("r1"), _reader("r2"), _writer())
+    assert trace[-1] == "exclusive"
+
+
+async def test_require_harness_checks_and_non_cache_untracked_blocking(tmp_path: Path) -> None:
+    from synapse.remediation.pipeline import _verify_gate_provenance
+    from synapse.remediation.scratch import DiffCaptureResult
+    from synapse.remediation.verifier import run_harness_checks
+
+    ws_root = tmp_path / "workspace"
+    scratch_root = tmp_path / "scratch"
+    repo = ws_root / "demo"
+    _init_sample_git_repo(repo)
+    sandbox = _LocalFsSandboxSession(ws_root, scratch_root)
+    run_dir = tmp_path / "run_req"
+    state = _seed_finding(run_dir, repo)
+
+    def _no_checks_mend(agent_name: str, turn: int, _inp: Any) -> list[Any]:
+        if agent_name.startswith("MEND"):
+            if turn == 1:
+                return _tool_turn(
+                    "nc1",
+                    [
+                        (
+                            "exec_command",
+                            {"cmd": "echo '# fix' >> /tmp/synapse-scratch/vuln-0001/app.py"},
+                        )
+                    ],
+                )
+            return _tool_turn("nc2", [("agent_finish", {"summary": "done without checks"})])
+        return _tool_turn("ng1", [("agent_finish", {"summary": "{}"})])
+
+    res = await remediate_finding(
+        "vuln-0001",
+        report_state=state,
+        session_bundle={"session": sandbox},
+        settings=Settings(
+            remediation=RemediationSettings(max_gate_retries=0, require_harness_checks=True)
+        ),
+        provider=_StaticProvider(_RoleTurnModel(_no_checks_mend)),  # type: ignore[arg-type]
+    )
+    if state.event_bus is not None:
+        state.event_bus.close()
+    assert res.approved is False
+    assert res.decision == "withhold"
+    assert "record_mend_checks" in res.reason
+
+    # Harness check creating a non-cache untracked file fails diff immutability.
+    scratch_info = await prepare_scratch_workspace(
+        sandbox, report_id="vuln-0002", workspace_subdir="demo"
+    )
+    baseline = await capture_scratch_diff(sandbox, scratch_info)
+    har_report = await run_harness_checks(
+        sandbox,
+        scratch_info,
+        [{"kind": "test", "command": "touch leftover.txt", "description": "dirty untracked"}],
+        pre_diff_sha256=baseline.diff_sha256,
+    )
+    assert har_report.diff_unchanged is False
+    assert har_report.all_passed is False
+    assert har_report.diff_error and "untracked non-cache" in har_report.diff_error
+
+    # Provenance verification also blocks approve if post_capture has non-cache untracked files.
+    clean_cap = DiffCaptureResult(
+        unified_diff="diff",
+        diff_bytes=b"diff",
+        diff_sha256="a" * 64,
+        changed_files=["app.py"],
+        untracked_files=["__pycache__/app.cpython-313.pyc"],
+        tag_intact=True,
+        workspace_dirty_delta=[],
+        hygiene_warnings=[],
+    )
+    dirty_post = DiffCaptureResult(
+        unified_diff="diff",
+        diff_bytes=b"diff",
+        diff_sha256="a" * 64,
+        changed_files=["app.py"],
+        untracked_files=["untracked_test.py"],
+        tag_intact=True,
+        workspace_dirty_delta=[],
+        hygiene_warnings=[],
+    )
+    decision, err = _verify_gate_provenance(
+        raw_decision="approve",
+        gate_sha="a" * 64,
+        pre_capture=clean_cap,
+        post_capture=dirty_post,
+    )
+    assert decision == "withhold"
+    assert err and "untracked non-cache" in err

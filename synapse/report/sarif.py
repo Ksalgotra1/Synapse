@@ -85,12 +85,12 @@ def _fallback_location(finding: Mapping[str, Any]) -> dict[str, Any]:
 def _approved_fixes(finding: Mapping[str, Any]) -> list[dict[str, Any]]:
     if not finding.get("gate_approved"):
         return []
-    artifact_changes: list[dict[str, Any]] = []
+    replacements_by_uri: dict[str, list[dict[str, Any]]] = {}
     fix_entries = finding.get("fix_locations") or finding.get("code_locations") or ()
+    if any(isinstance(loc, Mapping) and loc.get("fix_truncated") for loc in fix_entries):
+        return []
     for loc in fix_entries:
         if not isinstance(loc, Mapping):
-            continue
-        if loc.get("fix_truncated"):
             continue
         fix_after = str(loc.get("fix_after") or "")
         fix_before = str(loc.get("fix_before") or "")
@@ -113,17 +113,20 @@ def _approved_fixes(finding: Mapping[str, Any]) -> list[dict[str, Any]]:
             }
         else:
             replacement = {
-                "deletedRegion": {"startLine": start, "endLine": end},
+                "deletedRegion": {"startLine": start, "startColumn": 1, "endLine": end},
                 "insertedContent": {"text": fix_after},
             }
-        artifact_changes.append(
-            {
-                "artifactLocation": {"uri": _artifact_uri(str(loc.get("file") or ""))},
-                "replacements": [replacement],
-            }
-        )
-    if not artifact_changes:
+        uri = _artifact_uri(str(loc.get("file") or ""))
+        replacements_by_uri.setdefault(uri, []).append(replacement)
+    if not replacements_by_uri:
         return []
+    artifact_changes = [
+        {
+            "artifactLocation": {"uri": uri},
+            "replacements": replacements,
+        }
+        for uri, replacements in replacements_by_uri.items()
+    ]
     desc = str(finding.get("fix_verification") or "GATE-verified remediation patch.")
     return [{"description": {"text": desc}, "artifactChanges": artifact_changes}]
 

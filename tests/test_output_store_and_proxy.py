@@ -440,3 +440,34 @@ async def test_serialized_caido_call_prevents_concurrent_transport_overlap() -> 
     )
     assert res == [1, 1, 1, 1]
     assert max_active == 1
+
+
+def test_caido_api_excluded_paths_rate_pacer_and_redos_guard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import pytest as pytest_mod
+
+    monkeypatch.setenv("SYNAPSE_EXCLUDED_PATHS_JSON", '["/admin", "DELETE /items/*"]')
+    monkeypatch.setenv("SYNAPSE_MAX_RPS", "5")
+    client = caido_api.make_http_client(verify=False)
+    try:
+        with pytest_mod.raises(PermissionError, match="excluded_paths"):
+            client.get("http://127.0.0.1:9999/admin/users")
+        with pytest_mod.raises(PermissionError, match="excluded_paths"):
+            client.delete("http://127.0.0.1:9999/items/42")
+    finally:
+        client.close()
+
+    assert caido_api.check_excluded_path("GET", "http://127.0.0.1:9999/items/42")[0] is True
+    pacer = caido_api._HostRatePacer()
+    assert pacer._reserve_delay("http://app.local/a", 10.0) == 0.0
+    assert pacer._reserve_delay("http://app.local/b", 10.0) > 0.0
+
+    bad_nested = proxy_tools._format_search_hits("a" * 30 + "!", "(a+)+b")
+    assert bad_nested["success"] is False
+    assert "nested quantifiers" in bad_nested["error"]
+    too_long = proxy_tools._format_search_hits("abc", "a" * 300)
+    assert too_long["success"] is False
+    ok_hits = proxy_tools._format_search_hits("hello world token=123", r"token=\d+")
+    assert ok_hits["success"] is True
+    assert ok_hits["hits"][0]["match"] == "token=123"

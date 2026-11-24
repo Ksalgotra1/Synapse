@@ -87,6 +87,19 @@ def extract_gate_verdict_json(raw: str) -> dict[str, Any] | None:
 _extract_gate_verdict_json = extract_gate_verdict_json
 
 
+def _validate_child_role(role: str) -> tuple[str | None, str | None]:
+    norm_role = str(role).strip().upper()
+    if norm_role == "CORE":
+        return None, (
+            "Only one root CORE orchestrator exists per mission; spawn BREACH specialists."
+        )
+    if norm_role in ("MEND", "GATE"):
+        return None, f"{norm_role} agents may only be launched by the remediation pipeline."
+    if norm_role != "BREACH":
+        return None, f"Unsupported child role {role!r}."
+    return norm_role, None
+
+
 @function_tool
 async def create_agent(
     ctx: RunContextWrapper[Any],
@@ -116,23 +129,9 @@ async def create_agent(
             ensure_ascii=False,
         )
 
-    norm_role = str(role).strip().upper()
-    if norm_role == "CORE":
-        return json.dumps(
-            {
-                "success": False,
-                "error": (
-                    "Only one root CORE orchestrator exists per mission; "
-                    "spawn BREACH, MEND, or GATE."
-                ),
-            },
-            ensure_ascii=False,
-        )
-    if norm_role not in ("BREACH", "MEND", "GATE"):
-        return json.dumps(
-            {"success": False, "error": f"Unsupported child role {role!r}."},
-            ensure_ascii=False,
-        )
+    norm_role, role_error = _validate_child_role(role)
+    if role_error or norm_role is None:
+        return json.dumps({"success": False, "error": role_error}, ensure_ascii=False)
 
     cross_role = caller_role.strip().upper() != norm_role
     force_isolate = norm_role in ("MEND", "GATE") or cross_role
@@ -310,7 +309,7 @@ def _record_gate_verdict_to_state(
     report_state: ReportState | None,
     bound_report_id: str | None,
 ) -> None:
-    if report_state is None or not inner.get("auto_record_gate_verdict", True):
+    if report_state is None or not inner.get("auto_record_gate_verdict", False):
         return
     target_report = clean_optional(verdict.get("report_id")) or bound_report_id
     if not target_report:
@@ -531,8 +530,7 @@ def finish_scan(ctx: RunContextWrapper[Any], executive_summary: str) -> str:
     seen_ids = inner.get("_last_reports_seen_ids")
     if (
         report_ids
-        and seen_ids is not None
-        and seen_ids != report_ids
+        and (seen_ids is None or seen_ids != report_ids)
         and not inner.get("_finish_stale_rejected_once")
     ):
         if isinstance(ctx.context, dict):

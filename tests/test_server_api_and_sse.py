@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 import fastapi.routing
 import fastapi.sse
 import httpx
+import pytest
 from agents.items import ModelResponse
 from agents.models.interface import Model, ModelProvider
 from agents.usage import Usage
@@ -25,7 +26,8 @@ from openai.types.responses import (
 )
 
 from synapse.config.settings import GitHubSettings, ServerSettings, Settings
-from synapse.server.app import create_app
+from synapse.server.app import create_app, run_server
+from synapse.server.events import MissionEventBus
 from synapse.server.manager import MissionManager
 from tests.test_remediation_pipeline import _LocalFsSandboxSession
 
@@ -392,6 +394,22 @@ def _make_full_lifecycle_provider(target_repo: Path) -> _RoleRoutingProvider:
                     )
                     for item in _tool_turn(
                         "m_edit", "exec_command", {"cmd": cmd}, resp_id="r_m1"
+                    ):
+                        yield item
+                elif mturn == 2:
+                    for item in _tool_turn(
+                        "m_chk",
+                        "record_mend_checks",
+                        {
+                            "checks": [
+                                {
+                                    "kind": "test",
+                                    "command": "python3 -c 'print(\"OK\")'",
+                                    "description": "handler check",
+                                }
+                            ]
+                        },
+                        resp_id="r_m_chk",
                     ):
                         yield item
                 else:
@@ -1058,3 +1076,172 @@ async def test_async_remediation_202_security_md_policy_block_and_wait_wakeup(
             await asyncio.sleep(0.02)
         assert done["status"] == "completed"
     await mgr2.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_cors_defaults_fail_closed_bind_stale_reconcile_and_bounded_event_ring(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    srv_cfg = ServerSettings()
+    assert "*" not in srv_cfg.cors_origins
+    assert "http://127.0.0.1:3000" in srv_cfg.cors_origins
+
+    with pytest.raises(ValueError, match="Refusing to bind"):
+        run_server(host="0.0.0.0", settings=Settings())
+
+    called: list[str] = []
+    monkeypatch.setattr(
+        "synapse.server.app.uvicorn.run",
+        lambda _app, *, host, port, **_kwargs: called.append(f"{host}:{port}"),
+    )
+    run_server(host="0.0.0.0", allow_unauthenticated=True, settings=Settings())
+    assert called == ["0.0.0.0:8000"]
+
+    # Bounded MissionEventBus ring preserves full replay & live subscribe from disk
+    bus_dir = tmp_path / "bus_ring"
+    bus = MissionEventBus(bus_dir, run_id="ring", max_history=3)
+    for idx in range(6):
+        bus.emit("mission_status", agent_id="a1", agent_name="A1", role="CORE", data={"i": idx})
+    assert len(bus._history) == 3
+    all_replayed = bus.replay_since(0)
+    assert [ev.id for ev in all_replayed] == [1, 2, 3, 4, 5, 6]
+    tail_replayed = bus.replay_since(4)
+    assert [ev.id for ev in tail_replayed] == [5, 6]
+    bus.close()
+    sub_events = [ev.id async for ev in bus.subscribe(since_id=0)]
+    assert sub_events == [1, 2, 3, 4, 5, 6]
+
+    # Reconcile stale runs and reap orphaned runtime metadata
+    runs_root = tmp_path / "runs_stale"
+    stale_dir = runs_root / "stale-001"
+    (stale_dir / "state").mkdir(parents=True)
+    (stale_dir / "run.json").write_text(
+        json.dumps({"run_id": "stale-001", "status": "running"}),
+        encoding="utf-8",
+    )
+    (stale_dir / "state" / "runtime.json").write_text(
+        json.dumps({"scan_id": "stale-001", "status": "active", "container_id": "dead-ctr"}),
+        encoding="utf-8",
+    )
+    reaped_payloads: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        "synapse.server.manager.session_manager.reap_runtime_metadata",
+        lambda payload: reaped_payloads.append(dict(payload)) or True,
+    )
+    mgr = MissionManager(settings=Settings(), runs_root=runs_root)
+    reconciled = await mgr.reconcile_stale_runs(reap_orphans=True)
+    assert reconciled == ["stale-001"]
+    assert json.loads((stale_dir / "run.json").read_text())["status"] == "interrupted"
+    assert json.loads((stale_dir / "state" / "runtime.json").read_text())["status"] == (
+        "orphaned_reaped"
+    )
+    assert reaped_payloads and reaped_payloads[0]["container_id"] == "dead-ctr"
+
+
+@pytest.mark.asyncio
+async def test_server_http_lockdown_redaction_and_loopback_auto_token(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import stat
+
+    from fastapi.middleware.cors import CORSMiddleware
+
+    from synapse.config.settings import RuntimeSettings
+    from synapse.server.schemas import CreateMissionRequest
+
+    for forbidden in ("mcp_config", "enable_raw_sockets", "docker_network"):
+        assert forbidden not in CreateMissionRequest.model_fields
+
+    # 1. Monotonic runtime policy ceiling & workspace-root containment.
+    allowed_root = tmp_path / "allowed"
+    allowed_root.mkdir()
+    outside_repo = tmp_path / "outside"
+    outside_repo.mkdir()
+    locked_cfg = Settings(
+        runtime=RuntimeSettings(
+            network_policy="scoped",
+            allow_registries=False,
+            allow_oob=False,
+            max_rps=5.0,
+            child_max_turns=20,
+        ),
+        server=ServerSettings(
+            enforce_workspace_roots=True,
+            allowed_workspace_roots=[str(allowed_root)],
+        ),
+    )
+    mgr = MissionManager(settings=locked_cfg, runs_root=tmp_path / "runs")
+    app = create_app(manager=mgr, runs_root=tmp_path / "runs", settings=locked_cfg)
+    cors_mw = [m for m in app.user_middleware if m.cls is CORSMiddleware]
+    assert cors_mw and cors_mw[0].kwargs.get("allow_credentials") is False
+
+    tightened = mgr._effective_settings(
+        None,
+        CreateMissionRequest(
+            targets=["https://example.com"],
+            network_policy="offline",
+            max_rps=20.0,
+            child_max_turns=99,
+        ),
+    )
+    assert tightened.runtime.network_policy == "offline"
+    assert tightened.runtime.max_rps == 5.0
+    assert tightened.runtime.child_max_turns == 20
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        for body in (
+            {"targets": ["https://example.com"], "network_policy": "open"},
+            {"targets": ["https://example.com"], "allow_registries": True},
+            {"targets": ["https://example.com"], "allow_oob": True},
+            {"targets": ["https://example.com"], "allow_domains": ["evil.example"]},
+            {"targets": [str(outside_repo)]},
+        ):
+            bad_res = await client.post("/api/missions", json=body)
+            assert bad_res.status_code == 403, (body, bad_res.text)
+
+    # 2. Loopback run_server auto-generates an ephemeral bearer token when unconfigured.
+    captured_apps: list[Any] = []
+
+    def _capture_uvicorn(asgi_app: Any, **_kwargs: Any) -> None:
+        captured_apps.append(asgi_app)
+
+    monkeypatch.setattr("synapse.server.app.uvicorn.run", _capture_uvicorn)
+    run_server(
+        host="127.0.0.1",
+        settings=Settings(server=ServerSettings(runs_dir=str(tmp_path / "s"))),
+    )
+    assert len(captured_apps) == 1
+    loopback_transport = httpx.ASGITransport(app=captured_apps[0])
+    async with httpx.AsyncClient(transport=loopback_transport, base_url="http://test") as client:
+        unauth = await client.get("/api/missions")
+        assert unauth.status_code == 401
+
+    # 3. Bounded queue drops oldest + secret redaction + 0o600 events.jsonl.
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-live-secret-xyz987654321")
+    bus_dir = tmp_path / "sec_bus"
+    bus = MissionEventBus(bus_dir, run_id="sec", subscriber_queue_size=2)
+    loop = asyncio.get_running_loop()
+    slow_q: asyncio.Queue[Any] = asyncio.Queue(maxsize=2)
+    bus._subscribers.add((loop, slow_q))
+    for i in range(5):
+        bus.emit(
+            "tool_output",
+            agent_id="b1",
+            agent_name="B1",
+            role="BREACH",
+            data={
+                "token": f"ghp_secretTokenValue123456789_{i}",
+                "env_key": "sk-live-secret-xyz987654321",
+            },
+        )
+    await asyncio.sleep(0)
+    assert slow_q.qsize() == 2
+    bus.close()
+    raw_events = bus.events_path.read_text(encoding="utf-8")
+    assert "sk-live-secret-xyz987654321" not in raw_events
+    assert "ghp_secretTokenValue" not in raw_events
+    assert "[REDACTED]" in raw_events
+    assert stat.S_IMODE(bus.events_path.stat().st_mode) == 0o600

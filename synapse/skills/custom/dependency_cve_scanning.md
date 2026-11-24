@@ -240,7 +240,7 @@ findings and rejects empty PoC fields):
   dependency-report card; do not leave them only in free-text):
   - `package_name` — `PkgName` (required).
   - `installed_version` — `InstalledVersion` (required).
-  - `package_ecosystem` — normalized ecosystem from `.Results[].Type` (lowercased,
+  - `ecosystem` — normalized ecosystem from `.Results[].Type` (lowercased,
     e.g. `npm`, `pypi`, `go`, `maven`, `rubygems`, `cargo`) (required).
   - `fixed_version` — `FixedVersion` (leave empty only if no fix is published).
   - `manifest_path` — the repo-relative `Target` lockfile/manifest path

@@ -78,8 +78,10 @@ class ThreatModelStore:
         with self._lock:
             existing = self._models.get(key)
             cleared_amendments = len(existing.get("amendments") or []) if existing else 0
+            next_revision = int((existing or {}).get("revision") or 0) + 1
             entry: dict[str, Any] = {
                 "target": key,
+                "revision": next_revision,
                 "content": body,
                 "created_at": (existing or {}).get("created_at") or now,
                 "updated_at": now,
@@ -123,6 +125,7 @@ class ThreatModelStore:
             if existing is None:
                 existing = {
                     "target": key,
+                    "revision": 1,
                     "content": "",
                     "created_at": now,
                     "updated_at": now,

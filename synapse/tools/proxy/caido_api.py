@@ -3,18 +3,20 @@
 from __future__ import annotations
 
 import asyncio
+import fnmatch
 import json
 import logging
 import os
+import threading
 import time
 import urllib.request
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
-from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
+from urllib.parse import parse_qs, urlencode, urlparse, urlsplit, urlunparse
 
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Sequence
 
     import httpx
     from caido_sdk_client import Client
@@ -81,6 +83,108 @@ def _login_as_guest() -> str:
     return str(payload["data"]["loginAsGuest"]["token"]["accessToken"])
 
 
+def _env_excluded_paths() -> list[str]:
+    raw = os.environ.get("SYNAPSE_EXCLUDED_PATHS_JSON", "").strip()
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return []
+    if not isinstance(parsed, list):
+        return []
+    return [str(item).strip() for item in parsed if str(item).strip()]
+
+
+def _env_max_rps() -> float | None:
+    raw = os.environ.get("SYNAPSE_MAX_RPS", "").strip()
+    if not raw:
+        return None
+    try:
+        val = float(raw)
+    except ValueError:
+        return None
+    return val if val > 0 else None
+
+
+def check_excluded_path(
+    method: str,
+    raw_url_or_path: str,
+    excluded_paths: Sequence[str] | None = None,
+) -> tuple[bool, str]:
+    """Check *method* and *raw_url_or_path* against configured excluded path patterns."""
+    rules = list(excluded_paths) if excluded_paths is not None else _env_excluded_paths()
+    if not rules:
+        return True, "path_allowed"
+    norm_method = str(method or "GET").strip().upper()
+    norm_path = urlsplit(str(raw_url_or_path or "/")).path or "/"
+    for raw_rule in rules:
+        rule = str(raw_rule or "").strip()
+        if not rule:
+            continue
+        parts = rule.split(None, 1)
+        if len(parts) == 2 and parts[0].isalpha():
+            rule_method, rule_glob = parts[0].upper(), parts[1].strip()
+            if rule_method not in ("*", norm_method):
+                continue
+        else:
+            rule_glob = rule
+        if any(ch in rule_glob for ch in "*?["):
+            matched = fnmatch.fnmatchcase(norm_path, rule_glob)
+        else:
+            prefix = rule_glob.rstrip("/")
+            matched = norm_path == rule_glob or (
+                bool(prefix) and norm_path.startswith(prefix + "/")
+            )
+        if matched:
+            return False, f"excluded_path:{rule}"
+    return True, "path_allowed"
+
+
+class _HostRatePacer:
+    """Thread-safe per-(host, port) minimum-interval pacer for sync/async HTTP clients."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._next_allowed: dict[tuple[str, int], float] = {}
+
+    def _reserve_delay(self, url: str, max_rps: float | None) -> float:
+        if max_rps is None or max_rps <= 0:
+            return 0.0
+        parsed = urlsplit(str(url or ""))
+        host = (parsed.hostname or "").lower()
+        if not host:
+            return 0.0
+        default_port = 443 if parsed.scheme.lower() == "https" else 80
+        port = int(parsed.port or default_port)
+        interval = 1.0 / float(max_rps)
+        key = (host, port)
+        with self._lock:
+            now = time.monotonic()
+            scheduled = max(now, self._next_allowed.get(key, now))
+            self._next_allowed[key] = scheduled + interval
+            return max(0.0, scheduled - now)
+
+    def acquire_sync(self, url: str, max_rps: float | None) -> None:
+        delay = self._reserve_delay(url, max_rps)
+        if delay > 0:
+            time.sleep(delay)
+
+    async def acquire_async(self, url: str, max_rps: float | None) -> None:
+        delay = self._reserve_delay(url, max_rps)
+        if delay > 0:
+            await asyncio.sleep(delay)
+
+
+_HOST_PACER = _HostRatePacer()
+
+
+async def pace_request_async(url: str, max_rps: float | None = None) -> None:
+    """Await any per-host pacing delay required by *max_rps* or ``SYNAPSE_MAX_RPS``."""
+    effective_rps = max_rps if (max_rps is not None and max_rps > 0) else _env_max_rps()
+    await _HOST_PACER.acquire_async(url, effective_rps)
+
+
 def make_http_client(
     *,
     timeout: float = 15.0,
@@ -95,12 +199,23 @@ def make_http_client(
     resolved_verify: str | bool = (
         verify if verify is not None else (ca_path if Path(ca_path).exists() else True)
     )
+    user_hooks = dict(kwargs.pop("event_hooks", None) or {})
+    request_hooks = list(user_hooks.get("request") or ())
+
+    def _guardrail_request_hook(request: httpx_mod.Request) -> None:
+        allowed, reason = check_excluded_path(request.method, str(request.url))
+        if not allowed:
+            raise PermissionError(f"Blocked by mission excluded_paths guardrail: {reason}")
+        _HOST_PACER.acquire_sync(str(request.url), _env_max_rps())
+
+    user_hooks["request"] = [_guardrail_request_hook, *request_hooks]
     return httpx_mod.Client(
         proxy=caido_url(),
         trust_env=False,
         verify=resolved_verify,
         timeout=timeout,
         follow_redirects=follow_redirects,
+        event_hooks=user_hooks,
         **kwargs,
     )
 
@@ -531,6 +646,10 @@ async def repeat_request(
         components = parse_raw_request(raw_str)
         full_url = full_url_from_components(original, components, mods)
         modified = apply_modifications(components, mods, full_url)
+        allowed, reason = check_excluded_path(str(modified["method"]), str(modified["url"]))
+        if not allowed:
+            raise PermissionError(f"Blocked by mission excluded_paths guardrail: {reason}")
+        await pace_request_async(str(modified["url"]))
         connection, raw = build_raw_request(
             method=modified["method"],
             url=modified["url"],

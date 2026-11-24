@@ -119,15 +119,19 @@ def _prepare_targets_sync(
     scope_mode: str,
     diff_base: str | None,
     clone_fn: Any = None,
+    repo_tokens: Mapping[str, str | None] | None = None,
 ) -> tuple[list[dict[str, Any]], str | None]:
     resolved_clone = clone_fn or clone_repository
+    token_map = repo_tokens or {}
     for target in targets_info:
         details = target["details"]
         if target["type"] == "repository":
+            repo_url = str(details["target_repo"])
+            token = token_map.get(repo_url, cfg.github.token)
             details["cloned_repo_path"] = resolved_clone(
-                details["target_repo"],
+                repo_url,
                 run_id,
-                token=cfg.github.token,
+                token=token,
             )
         elif target["type"] == "api_spec" and details.get("source") == "postman_api":
             uid = details["collection_uid"]
@@ -168,6 +172,12 @@ async def prepare_mission_targets(
     """Async target classification, remote repo cloning, API spec staging, & diff detection."""
     targets_info = classify_targets(raw_targets, cfg=cfg)
     resolved_run_id = run_id or generate_run_name(targets_info)
+    repo_tokens: dict[str, str | None] = {}
+    for target in targets_info:
+        if target.get("type") == "repository":
+            repo_url = str((target.get("details") or {}).get("target_repo") or "")
+            if repo_url and repo_url not in repo_tokens:
+                repo_tokens[repo_url] = await resolve_token_for_repo_url(repo_url, cfg=cfg)
     local_sources, diff_text = await asyncio.to_thread(
         _prepare_targets_sync,
         targets_info,
@@ -176,6 +186,7 @@ async def prepare_mission_targets(
         scope_mode=scope_mode,
         diff_base=diff_base,
         clone_fn=clone_fn,
+        repo_tokens=repo_tokens,
     )
     return PreparedMissionTargets(
         run_id=resolved_run_id,

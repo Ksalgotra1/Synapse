@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hmac
 import logging
+import secrets
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Annotated, Any
 
@@ -37,7 +38,7 @@ from synapse.server.schemas import (
 
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterable, AsyncIterator
+    from collections.abc import AsyncIterable, AsyncIterator, Sequence
     from pathlib import Path
 
     from synapse.config.settings import Settings
@@ -362,6 +363,7 @@ def create_app(
     settings: Settings | None = None,
     runs_root: Path | str | None = None,
     manager: MissionManager | None = None,
+    reap_orphans_on_startup: bool = False,
 ) -> FastAPI:
     """Build and configure the FastAPI REST + native ``fastapi.sse`` control plane."""
     cfg = settings or load_settings()
@@ -370,6 +372,7 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        await mgr.reconcile_stale_runs(reap_orphans=reap_orphans_on_startup)
         try:
             yield
         finally:
@@ -387,7 +390,7 @@ def create_app(
     app.add_middleware(
         CORSMiddleware,
         allow_origins=origins,
-        allow_credentials=(origins != ["*"]),
+        allow_credentials=False,
         allow_methods=["*"],
         allow_headers=["*"],
     )
@@ -402,23 +405,48 @@ def run_server(
     port: int | None = None,
     runs_dir: Path | str | None = None,
     api_key: str | None = None,
+    allow_unauthenticated: bool = False,
+    allowed_workspace_roots: Sequence[str] | None = None,
     settings: Settings | None = None,
 ) -> None:
     """Start Uvicorn serving the SYNAPSE FastAPI control plane."""
     cfg = settings or load_settings()
+    server_updates: dict[str, Any] = {"enforce_workspace_roots": True}
     if api_key:
-        cfg = cfg.model_copy(
-            update={"server": cfg.server.model_copy(update={"api_key": api_key})}
+        server_updates["api_key"] = api_key
+    if allowed_workspace_roots:
+        server_updates["allowed_workspace_roots"] = list(
+            dict.fromkeys([*cfg.server.allowed_workspace_roots, *allowed_workspace_roots])
         )
+    cfg = cfg.model_copy(update={"server": cfg.server.model_copy(update=server_updates)})
+
     resolved_host = (host or cfg.server.host).strip()
     resolved_port = int(port if port is not None else cfg.server.port)
+    effective_allow_unauth = bool(allow_unauthenticated or cfg.server.allow_unauthenticated)
     if resolved_host not in _LOOPBACK_HOSTS and not (cfg.server.api_key or "").strip():
+        if not effective_allow_unauth:
+            raise ValueError(
+                f"Refusing to bind SYNAPSE server on non-loopback host {resolved_host!r} "
+                "without an API key. Provide --api-key / SYNAPSE_SERVER_API_KEY, or pass "
+                "--allow-unauthenticated (SYNAPSE_SERVER_ALLOW_UNAUTHENTICATED=true)."
+            )
         logger.warning(
-            "Binding SYNAPSE server on non-loopback host %s without SYNAPSE_SERVER_API_KEY; "
-            "set --api-key or SYNAPSE_SERVER_API_KEY to protect endpoints.",
+            "Binding SYNAPSE server on non-loopback host %s without authentication because "
+            "allow_unauthenticated=True.",
             resolved_host,
         )
-    app = create_app(settings=cfg, runs_root=runs_dir)
+    elif not (cfg.server.api_key or "").strip() and not effective_allow_unauth:
+        ephemeral_key = secrets.token_urlsafe(32)
+        cfg = cfg.model_copy(
+            update={"server": cfg.server.model_copy(update={"api_key": ephemeral_key})}
+        )
+        logger.warning(
+            "No SYNAPSE server API key configured for loopback bind %s; "
+            "generated ephemeral bearer token for this session: %s",
+            resolved_host,
+            ephemeral_key,
+        )
+    app = create_app(settings=cfg, runs_root=runs_dir, reap_orphans_on_startup=True)
     uvicorn.run(app, host=resolved_host, port=resolved_port, log_level="info")
 
 

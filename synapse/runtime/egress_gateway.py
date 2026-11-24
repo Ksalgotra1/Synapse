@@ -14,6 +14,7 @@ import signal
 import socket
 import subprocess
 import threading
+import time
 from collections import deque
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -25,6 +26,7 @@ if __package__:
     from synapse.runtime.egress_policy import (
         EgressPolicy,
         check_destination,
+        check_request_path,
         is_blocked_ip,
         normalize_host,
     )
@@ -32,6 +34,7 @@ else:
     from egress_policy import (  # type: ignore[import-not-found, no-redef]
         EgressPolicy,
         check_destination,
+        check_request_path,
         is_blocked_ip,
         normalize_host,
     )
@@ -170,11 +173,29 @@ def _host_header_hostname(header_lines: list[str]) -> str | None:
     return None
 
 
+def _is_websocket_upgrade(header_lines: list[str]) -> bool:
+    has_upgrade_tok = False
+    has_ws = False
+    for line in header_lines:
+        name, sep, value = line.partition(":")
+        if not sep:
+            continue
+        low_name = name.strip().lower()
+        low_val = value.strip().lower()
+        if low_name == "connection" and "upgrade" in low_val:
+            has_upgrade_tok = True
+        elif low_name == "upgrade" and "websocket" in low_val:
+            has_ws = True
+    return has_upgrade_tok and has_ws
+
+
 def _rebuild_http_request(
     method: str,
     path_with_query: str,
     version: str,
     header_lines: list[str],
+    *,
+    websocket_upgrade: bool = False,
 ) -> bytes:
     out_lines = [f"{method} {path_with_query} {version}"]
     for line in header_lines:
@@ -182,17 +203,36 @@ def _rebuild_http_request(
         if not sep:
             continue
         low = name.strip().lower()
-        if low in (
-            "proxy-connection",
-            "proxy-authenticate",
-            "proxy-authorization",
-            "connection",
-            "keep-alive",
-        ):
+        if low in ("proxy-connection", "proxy-authenticate", "proxy-authorization", "keep-alive"):
+            continue
+        if low == "connection" and not websocket_upgrade:
             continue
         out_lines.append(line)
-    out_lines.append("Connection: close")
+    if not websocket_upgrade:
+        out_lines.append("Connection: close")
     return ("\r\n".join(out_lines) + "\r\n\r\n").encode("latin-1")
+
+
+class _HostRateLimiter:
+    """Async per-(host, port) pacer enforcing optional ``policy.max_rps``."""
+
+    def __init__(self) -> None:
+        self._locks: dict[tuple[str, int], asyncio.Lock] = {}
+        self._next_allowed: dict[tuple[str, int], float] = {}
+
+    async def acquire(self, host: str, port: int, max_rps: float | None) -> None:
+        if max_rps is None or max_rps <= 0:
+            return
+        key = (normalize_host(host), port)
+        lock = self._locks.setdefault(key, asyncio.Lock())
+        interval = 1.0 / float(max_rps)
+        async with lock:
+            now = time.monotonic()
+            ready_at = self._next_allowed.get(key, now)
+            if ready_at > now:
+                await asyncio.sleep(ready_at - now)
+                now = time.monotonic()
+            self._next_allowed[key] = now + interval
 
 
 async def resolve_and_validate_ip(
@@ -300,6 +340,7 @@ class EgressGatewayServer:
         self._blocked: deque[BlockedEgressRecord] = deque(maxlen=500)
         self._seq = 0
         self._servers: list[asyncio.Server] = []
+        self._rate_limiter = _HostRateLimiter()
 
     @property
     def policy(self) -> EgressPolicy:
@@ -361,6 +402,7 @@ class EgressGatewayServer:
     ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter] | None:
         try:
             fam, ip_str = await resolve_and_validate_ip(host, port, policy)
+            await self._rate_limiter.acquire(host, port, policy.max_rps)
             return await asyncio.wait_for(
                 asyncio.open_connection(ip_str, port, family=fam),
                 timeout=self.connect_timeout,
@@ -425,6 +467,13 @@ class EgressGatewayServer:
             await self._send_http_error(writer, 403, "SYNAPSE egress blocked: Host mismatch")
             return
 
+        path_allowed, path_reason = check_request_path(method, sp.path or "/", policy)
+        if not path_allowed:
+            blocked_exc = EgressBlockedError(host, port, path_reason)
+            self._record_blocked(method, blocked_exc)
+            await self._send_http_error(writer, 403, f"SYNAPSE egress blocked: {path_reason}")
+            return
+
         upstream = await self._open_validated_upstream(
             method=method,
             host=host,
@@ -438,7 +487,14 @@ class EgressGatewayServer:
         rel_path = sp.path or "/"
         if sp.query:
             rel_path += f"?{sp.query}"
-        outbound_head = _rebuild_http_request(method, rel_path, version, header_lines)
+        ws_upgrade = _is_websocket_upgrade(header_lines)
+        outbound_head = _rebuild_http_request(
+            method,
+            rel_path,
+            version,
+            header_lines,
+            websocket_upgrade=ws_upgrade,
+        )
         up_w.write(outbound_head + body_prefix)
         await up_w.drain()
         await _relay_bidirectional(
@@ -446,7 +502,7 @@ class EgressGatewayServer:
             writer,
             up_r,
             up_w,
-            stop_on_upstream_eof=True,
+            stop_on_upstream_eof=(not ws_upgrade),
         )
 
     async def _handle_proxy_client(
