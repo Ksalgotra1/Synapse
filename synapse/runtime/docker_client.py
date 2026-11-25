@@ -243,17 +243,16 @@ class SynapseDockerSandboxClient(DockerSandboxClient):
         if self.synapse_container_name:
             create_kwargs["name"] = self.synapse_container_name
 
-        if not raw_sockets:
-            create_kwargs["cap_drop"] = ["ALL"]
-            sec_opts = list(create_kwargs.get("security_opt") or [])
-            if "no-new-privileges:true" not in sec_opts:
-                sec_opts.append("no-new-privileges:true")
-            create_kwargs["security_opt"] = sec_opts
-            create_kwargs.setdefault("pids_limit", self.synapse_pids_limit)
-            if sys.platform == "linux" and os.getuid() != 1000:
-                create_kwargs["user"] = f"{os.getuid()}:{os.getgid()}"
-                create_kwargs["group_add"] = ["0"]
-        else:
+        create_kwargs["cap_drop"] = ["ALL"]
+        sec_opts = list(create_kwargs.get("security_opt") or [])
+        if "no-new-privileges:true" not in sec_opts:
+            sec_opts.append("no-new-privileges:true")
+        create_kwargs["security_opt"] = sec_opts
+        create_kwargs.setdefault("pids_limit", self.synapse_pids_limit)
+        if sys.platform == "linux" and os.getuid() != 1000:
+            create_kwargs["user"] = f"{os.getuid()}:{os.getgid()}"
+            create_kwargs["group_add"] = ["0"]
+        if raw_sockets:
             _append_network_caps(create_kwargs)
 
         if self.synapse_internal_network:

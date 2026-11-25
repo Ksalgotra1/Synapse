@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import fnmatch
 import ipaddress
+import posixpath
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 
 if TYPE_CHECKING:
@@ -269,12 +270,33 @@ def _check_scoped_destination(norm_host: str, port: int, policy: EgressPolicy) -
     return False, f"domain_not_in_allowlist:{norm_host}"
 
 
+_URL_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*://")
+
+
+def _normalize_http_path(raw_path: str) -> str:
+    raw = str(raw_path or "/").strip() or "/"
+    if _URL_SCHEME_RE.match(raw):
+        path = urlsplit(raw).path or "/"
+    else:
+        path = raw.split("#", 1)[0].split("?", 1)[0] or "/"
+    for _ in range(2):
+        decoded = unquote(path)
+        if decoded == path:
+            break
+        path = decoded
+    collapsed = re.sub(r"/+", "/", path.replace("\\", "/"))
+    norm = posixpath.normpath(collapsed)
+    if norm in ("", ".", "/"):
+        return "/"
+    return "/" + norm.lstrip("/")
+
+
 def check_request_path(method: str, raw_path: str, policy: EgressPolicy) -> tuple[bool, str]:
     """Check HTTP *method* and *raw_path* against ``policy.excluded_paths``."""
     if not policy.excluded_paths:
         return True, "path_allowed"
     norm_method = str(method or "GET").strip().upper()
-    norm_path = (urlsplit(str(raw_path or "/")).path or "/")
+    norm_path = _normalize_http_path(raw_path)
     for raw_rule in policy.excluded_paths:
         rule = str(raw_rule or "").strip()
         if not rule:
@@ -289,8 +311,9 @@ def check_request_path(method: str, raw_path: str, policy: EgressPolicy) -> tupl
         if any(ch in rule_glob for ch in "*?["):
             matched = fnmatch.fnmatchcase(norm_path, rule_glob)
         else:
-            prefix = rule_glob.rstrip("/")
-            matched = norm_path == rule_glob or (
+            norm_rule = _normalize_http_path(rule_glob)
+            prefix = norm_rule.rstrip("/")
+            matched = norm_path == norm_rule or (
                 bool(prefix) and norm_path.startswith(prefix + "/")
             )
         if matched:

@@ -25,13 +25,17 @@ def append_secret_line(path: Path, line: str) -> None:
     """Append *line* to *path*, creating the file with owner-only ``0o600`` mode."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, SECRET_FILE_MODE)
+    fd_owned = True
     try:
         ensure_secret_file_mode(path)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle = os.fdopen(fd, "w", encoding="utf-8")
+        fd_owned = False
+        with handle:
             handle.write(line)
     except BaseException:
-        with contextlib.suppress(OSError):
-            os.close(fd)
+        if fd_owned:
+            with contextlib.suppress(OSError):
+                os.close(fd)
         raise
 
 

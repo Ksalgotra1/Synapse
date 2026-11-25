@@ -7,12 +7,15 @@ import fnmatch
 import json
 import logging
 import os
+import posixpath
+import re
 import threading
 import time
 import urllib.request
+import weakref
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
-from urllib.parse import parse_qs, urlencode, urlparse, urlsplit, urlunparse
+from urllib.parse import parse_qs, unquote, urlencode, urlparse, urlsplit, urlunparse
 
 
 if TYPE_CHECKING:
@@ -41,8 +44,26 @@ SitemapDepth = Literal["DIRECT", "ALL"]
 _SITEMAP_PAGE_SIZE = 30
 
 _DEFAULT_CAIDO_URL = "http://127.0.0.1:48080"
-_CLIENT_CACHE: dict[str, Client] = {}
-_CLIENT_LOCK = asyncio.Lock()
+_LOOP_LOCKS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = (
+    weakref.WeakKeyDictionary()
+)
+_LOOP_CLIENTS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, Client]] = (
+    weakref.WeakKeyDictionary()
+)
+_URL_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*://")
+
+
+def _loop_lock_and_cache() -> tuple[asyncio.Lock, dict[str, Client]]:
+    loop = asyncio.get_running_loop()
+    lock = _LOOP_LOCKS.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _LOOP_LOCKS[loop] = lock
+    cache = _LOOP_CLIENTS.get(loop)
+    if cache is None:
+        cache = {}
+        _LOOP_CLIENTS[loop] = cache
+    return lock, cache
 _REQ_FIELD_MAP: dict[SortBy, tuple[str, str]] = {
     "timestamp": ("req", "created_at"),
     "host": ("req", "host"),
@@ -107,6 +128,24 @@ def _env_max_rps() -> float | None:
     return val if val > 0 else None
 
 
+def _normalize_http_path(raw_url_or_path: str) -> str:
+    raw = str(raw_url_or_path or "/").strip() or "/"
+    if _URL_SCHEME_RE.match(raw):
+        path = urlsplit(raw).path or "/"
+    else:
+        path = raw.split("#", 1)[0].split("?", 1)[0] or "/"
+    for _ in range(2):
+        decoded = unquote(path)
+        if decoded == path:
+            break
+        path = decoded
+    collapsed = re.sub(r"/+", "/", path.replace("\\", "/"))
+    norm = posixpath.normpath(collapsed)
+    if norm in ("", ".", "/"):
+        return "/"
+    return "/" + norm.lstrip("/")
+
+
 def check_excluded_path(
     method: str,
     raw_url_or_path: str,
@@ -117,7 +156,7 @@ def check_excluded_path(
     if not rules:
         return True, "path_allowed"
     norm_method = str(method or "GET").strip().upper()
-    norm_path = urlsplit(str(raw_url_or_path or "/")).path or "/"
+    norm_path = _normalize_http_path(raw_url_or_path)
     for raw_rule in rules:
         rule = str(raw_rule or "").strip()
         if not rule:
@@ -132,8 +171,9 @@ def check_excluded_path(
         if any(ch in rule_glob for ch in "*?["):
             matched = fnmatch.fnmatchcase(norm_path, rule_glob)
         else:
-            prefix = rule_glob.rstrip("/")
-            matched = norm_path == rule_glob or (
+            norm_rule = _normalize_http_path(rule_glob)
+            prefix = norm_rule.rstrip("/")
+            matched = norm_path == norm_rule or (
                 bool(prefix) and norm_path.startswith(prefix + "/")
             )
         if matched:
@@ -230,28 +270,31 @@ async def _new_client() -> Client:
 
 
 async def get_client() -> Client:
-    """Return the cached Caido SDK client, creating one under lock if absent."""
-    async with _CLIENT_LOCK:
-        client = _CLIENT_CACHE.get("default")
+    """Return the cached Caido SDK client for the active loop, creating one under lock if absent."""
+    lock, cache = _loop_lock_and_cache()
+    async with lock:
+        client = cache.get("default")
         if client is None:
             client = await _new_client()
-            _CLIENT_CACHE["default"] = client
+            cache["default"] = client
         return client
 
 
 async def call_with_client[T](fn: Callable[[Client], Awaitable[T]]) -> T:
-    """Serialize *fn* over the shared Caido GraphQL transport lock."""
-    async with _CLIENT_LOCK:
-        client = _CLIENT_CACHE.get("default")
+    """Serialize *fn* over the per-loop Caido GraphQL transport lock."""
+    lock, cache = _loop_lock_and_cache()
+    async with lock:
+        client = cache.get("default")
         if client is None:
             client = await _new_client()
-            _CLIENT_CACHE["default"] = client
+            cache["default"] = client
         return await fn(client)
 
 
 async def close_client() -> None:
-    async with _CLIENT_LOCK:
-        client = _CLIENT_CACHE.pop("default", None)
+    lock, cache = _loop_lock_and_cache()
+    async with lock:
+        client = cache.pop("default", None)
     if client is not None:
         await client.aclose()
 
@@ -477,6 +520,12 @@ async def _poll_replay_session_entry(session: Any) -> Any:
         await asyncio.sleep(_REPLAY_POLL_INTERVAL_SECONDS)
 
 
+def _extract_entry_request_id(entry: Any) -> str | None:
+    req = getattr(entry, "request", None)
+    req_id = getattr(req, "id", None) if req is not None else None
+    return str(req_id) if req_id not in (None, "") else None
+
+
 def _replay_result_from_entry(session_id: str, entry: Any, started: float) -> dict[str, Any]:
     elapsed_ms = int((time.time() - started) * 1000)
     response = getattr(entry, "response", None)
@@ -484,6 +533,7 @@ def _replay_result_from_entry(session_id: str, entry: Any, started: float) -> di
     entry_error = getattr(entry, "error", None)
     return {
         "session_id": session_id,
+        "request_id": _extract_entry_request_id(entry),
         "status": "ERROR" if entry_error else "DONE",
         "error": entry_error,
         "elapsed_ms": elapsed_ms,
@@ -522,6 +572,7 @@ async def replay_send_raw(
             elapsed_ms = int((time.time() - started) * 1000)
             return {
                 "session_id": session_id,
+                "request_id": None,
                 "status": "ERROR",
                 "error": (
                     f"Caido replay dispatch did not complete within "
@@ -533,10 +584,12 @@ async def replay_send_raw(
         if send_task in done:
             result = send_task.result()
             elapsed_ms = int((time.time() - started) * 1000)
-            response = getattr(result.entry, "response", None)
+            entry = getattr(result, "entry", None)
+            response = getattr(entry, "response", None) if entry is not None else None
             response_raw = getattr(response, "raw", None) if response is not None else None
             return {
                 "session_id": session_id,
+                "request_id": _extract_entry_request_id(entry),
                 "status": _normalize_replay_status(result.status),
                 "error": result.error,
                 "elapsed_ms": elapsed_ms,

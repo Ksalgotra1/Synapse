@@ -179,6 +179,7 @@ class ReportState:
         self.run_json_path = self.run_dir / "run.json"
         self.report_md_path = self.run_dir / "penetration_test_report.md"
         self.sarif_path = self.run_dir / "results.sarif"
+        self.patches_dir = self.run_dir / "patches"
         self.gate_verdicts_path = self.run_dir / "state" / "gate_verdicts.json"
         self.pr_records_path = self.run_dir / "state" / "pr_records.json"
 
@@ -566,16 +567,38 @@ class ReportState:
             self._gate_verdicts[report_id] = verdict
             atomic_write_json(self.gate_verdicts_path, self._gate_verdicts)
             if decision == "withhold":
+                stale_finding_keys = (
+                    "diff_sha256",
+                    "patch_path",
+                    "fix_locations",
+                    "fix_verification",
+                    "fix_pr_body",
+                )
                 target = next((f for f in self._findings if f.get("report_id") == report_id), None)
+                has_code_fix_hunks = bool(
+                    target is not None
+                    and any(
+                        isinstance(loc, dict) and ("fix_before" in loc or "fix_after" in loc)
+                        for loc in (target.get("code_locations") or ())
+                    )
+                )
                 if target is not None and (
                     target.get("gate_approved")
-                    or any(k in target for k in ("diff_sha256", "patch_path", "fix_locations"))
+                    or any(k in target for k in stale_finding_keys)
+                    or has_code_fix_hunks
                 ):
                     target["gate_approved"] = False
-                    for stale_key in ("diff_sha256", "patch_path", "fix_locations"):
+                    for stale_key in stale_finding_keys:
                         target.pop(stale_key, None)
+                    for loc in target.get("code_locations") or ():
+                        if isinstance(loc, dict):
+                            loc.pop("fix_before", None)
+                            loc.pop("fix_after", None)
                     target["updated_at"] = datetime.now(UTC).isoformat()
                     self._persist_findings_locked()
+                if report_id and Path(report_id).name == report_id and report_id not in (".", ".."):
+                    (self.patches_dir / f"{report_id}.patch").unlink(missing_ok=True)
+                    (self.patches_dir / f"{report_id}.json").unlink(missing_ok=True)
         self._emit(
             "gate_verdict",
             agent_id=reviewer_agent_id,

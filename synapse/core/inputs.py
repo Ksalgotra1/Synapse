@@ -174,6 +174,8 @@ def build_child_task_input(
     workspace_mounts: Sequence[Mapping[str, Any]] = (),
     report_id: str | None = None,
     inherited_context: bool = False,
+    excluded_paths: Sequence[str] = (),
+    max_rps: float | None = None,
 ) -> str:
     """Render a compact, structured delegated task packet for a child subagent."""
     target_lines: list[str] = []
@@ -204,6 +206,8 @@ def build_child_task_input(
             ro = " (read-only)" if mount.get("read_only") else ""
             mount_lines.append(f"  - {container_path}{ro}")
 
+    clean_excludes = [str(p).strip() for p in excluded_paths if str(p).strip()]
+
     parts = [
         "<delegated_task>",
         f"Delegated By: {parent_name}",
@@ -216,6 +220,13 @@ def build_child_task_input(
         parts.append("In-Scope Targets:\n" + "\n".join(target_lines))
     if mount_lines:
         parts.append("Mounted Workspaces:\n" + "\n".join(mount_lines))
+    if clean_excludes:
+        parts.append(
+            "Excluded Paths (DO NOT CALL):\n"
+            + "\n".join(f"  - {pat}" for pat in clean_excludes)
+        )
+    if max_rps is not None and max_rps > 0:
+        parts.append(f"Max Request Rate: {max_rps:g} req/s per host")
     parts.append("</delegated_task>")
     parts.append("")
     parts.append(task.strip())

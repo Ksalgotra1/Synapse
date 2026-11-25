@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import functools
 import os
 import re
 from collections.abc import Mapping, Sequence
@@ -24,12 +25,17 @@ _SECRET_ENV_KEYS: tuple[str, ...] = (
     "LLM_API_KEY",
     "SYNAPSE_LLM_API_KEYS",
     "LLM_API_KEYS",
+    "DEDUPE_LLM_API_KEY",
     "GITHUB_TOKEN",
     "GH_TOKEN",
+    "GITHUB_APP_PRIVATE_KEY",
     "SYNAPSE_SERVER_API_KEY",
+    "SYNAPSE_EGRESS_TOKEN",
     "EXA_API_KEY",
     "PERPLEXITY_API_KEY",
     "POSTMAN_API_KEY",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
 )
 
 _AUTH_HEADER_RE = re.compile(
@@ -53,8 +59,11 @@ _KNOWN_TOKEN_RES: tuple[re.Pattern[str], ...] = (
 )
 
 
-def collect_runtime_secrets(extra: Sequence[str] = ()) -> tuple[str, ...]:
-    """Collect active runtime secret strings (and Basic-auth encodings) from env + *extra*."""
+@functools.lru_cache(maxsize=16)
+def _collect_secrets_cached(
+    env_values: tuple[str, ...],
+    extra_values: tuple[str, ...],
+) -> tuple[str, ...]:
     collected: list[str] = []
     seen: set[str] = set()
 
@@ -70,8 +79,7 @@ def collect_runtime_secrets(extra: Sequence[str] = ()) -> tuple[str, ...]:
                 seen.add(basic)
                 collected.append(basic)
 
-    for env_key in _SECRET_ENV_KEYS:
-        raw_val = os.environ.get(env_key, "")
+    for env_key, raw_val in zip(_SECRET_ENV_KEYS, env_values, strict=True):
         if not raw_val:
             continue
         if env_key.endswith("_KEYS") and "," in raw_val:
@@ -80,9 +88,16 @@ def collect_runtime_secrets(extra: Sequence[str] = ()) -> tuple[str, ...]:
         else:
             _add(raw_val)
 
-    for item in extra:
+    for item in extra_values:
         _add(item)
     return tuple(collected)
+
+
+def collect_runtime_secrets(extra: Sequence[str] = ()) -> tuple[str, ...]:
+    """Collect active runtime secret strings (and Basic-auth encodings) from env + *extra*."""
+    env_values = tuple(os.environ.get(env_key, "") for env_key in _SECRET_ENV_KEYS)
+    extra_values = tuple(str(item or "") for item in extra)
+    return _collect_secrets_cached(env_values, extra_values)
 
 
 def redact_text(text: str, extra_secrets: Sequence[str] = ()) -> str:

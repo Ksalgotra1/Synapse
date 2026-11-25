@@ -39,7 +39,7 @@ Note for `https://` targets: raw TLS-tunneling CLI tools (`sqlmap`, `ffuf`, head
 {% for conn in mcp_connections %}
 - `{{ conn.get("name", "unknown") }}`{% if conn.get("purpose") %}: {{ conn.get("purpose") }}{% endif %}
 {% endfor %}
-Discover tools cleanly via `list_mcps` / `search_mcp_tools` before calling; prefer authoritative infrastructure data over guessing.
+Tools from the connected MCP servers above are registered directly in your tool list; inspect their descriptions and prefer authoritative infrastructure data over guessing.
 {% endif %}
 
 {% if instruction %}

@@ -605,6 +605,8 @@ class AgentCoordinator:
             workspace_mounts=self.workspace_mounts,
             report_id=report_id,
             inherited_context=(cloned_count > 0),
+            excluded_paths=self.settings.runtime.exclude_paths,
+            max_rps=self.settings.runtime.max_rps,
         )
         if self.event_bus is not None:
             self.event_bus.emit(

@@ -888,9 +888,14 @@ def test_task_input_renders_diff_mcp_excluded_and_child_workspace_fields() -> No
                 "workspace_subdir": "api",
             }
         ],
+        excluded_paths=["/logout", "DELETE /items/*"],
+        max_rps=4.5,
     )
     assert "http://127.0.0.1:5000" in child_txt
     assert "(workspace: /workspace/api)" in child_txt
+    assert "Excluded Paths (DO NOT CALL):" in child_txt
+    assert "  - /logout" in child_txt
+    assert "Max Request Rate: 4.5 req/s per host" in child_txt
 
 
 @pytest.mark.asyncio
@@ -961,14 +966,14 @@ async def test_stop_agent_ancestor_guard_finish_scan_reconcile_and_cumulative_tu
     from synapse.core.execution import AgentRunContext, run_agent_loop
     from synapse.core.hooks import LLM_TURN_KEY
     from synapse.report.state import ReportState
-    from synapse.tools.agents_graph import finish_scan
+    from synapse.tools.agents_graph import finish_scan, stop_agent
     from synapse.tools.reporting import list_reports
 
     run_dir = tmp_path / "run-guards"
     coord = AgentCoordinator(
         run_id="guards",
         run_dir=run_dir,
-        settings=Settings(),
+        settings=Settings(runtime=RuntimeSettings(exclude_paths=["/logout"], max_rps=3.5)),
         session_bundle={"session": _InMemorySandboxSession(tmp_path)},
         provider=_FakeProvider(
             _ScriptedRouterModel(
@@ -984,8 +989,22 @@ async def test_stop_agent_ancestor_guard_finish_scan_reconcile_and_cumulative_tu
     try:
         b1 = await coord.spawn_child(parent_id="core-root", name="B1", task="t1", role="BREACH")
         b2 = await coord.spawn_child(parent_id="core-root", name="B2", task="t2", role="BREACH")
+        await asyncio.sleep(0.05)
+        b1_items = await coord._sessions[b1.agent_id].get_items()
+        assert any("/logout" in str(it) and "3.5 req/s" in str(it) for it in b1_items)
         with pytest.raises(PermissionError, match="ancestor"):
             await coord.stop_agent(requester_id=b1.agent_id, target_agent_id=b2.agent_id)
+        stop_ctx: ToolContext[Any] = ToolContext(
+            context={"role": "BREACH", "agent_id": b1.agent_id, "coordinator": coord},
+            tool_name="stop_agent",
+            tool_call_id="sa_perm",
+            tool_arguments=json.dumps({"agent_id": b2.agent_id}),
+        )
+        stop_err = json.loads(
+            await stop_agent.on_invoke_tool(stop_ctx, json.dumps({"agent_id": b2.agent_id}))
+        )
+        assert stop_err["success"] is False
+        assert "ancestor" in stop_err["error"]
         stopped = await coord.stop_agent(requester_id="core-root", target_agent_id=b2.agent_id)
         assert b2.agent_id in stopped
     finally:

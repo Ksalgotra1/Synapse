@@ -430,6 +430,8 @@ def _format_replay_tool_result(replay: dict[str, Any]) -> str:
         "elapsed_ms": replay["elapsed_ms"],
         "response": response,
     }
+    if replay.get("request_id"):
+        payload["request_id"] = replay["request_id"]
     if replay.get("error"):
         payload["error"] = replay["error"]
     return json.dumps(payload, ensure_ascii=False, default=str)

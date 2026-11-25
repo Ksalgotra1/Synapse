@@ -1245,3 +1245,82 @@ async def test_server_http_lockdown_redaction_and_loopback_auto_token(
     assert "ghp_secretTokenValue" not in raw_events
     assert "[REDACTED]" in raw_events
     assert stat.S_IMODE(bus.events_path.stat().st_mode) == 0o600
+
+
+@pytest.mark.asyncio
+async def test_warm_auto_remediate_acquires_lock_and_reuses_live_report_state(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import synapse.server.manager as mgr_mod
+    from synapse.core.mission_handle import LiveMissionHandle
+    from synapse.llm.request_log import TokenCostLedger
+    from synapse.remediation.pipeline import RemediationResult
+    from synapse.report.state import ReportState
+    from synapse.server.manager import ManagedMission
+    from synapse.server.schemas import CreateMissionRequest
+
+    run_dir = tmp_path / "runs" / "warm-lock"
+    bus = MissionEventBus(run_dir, run_id="warm-lock")
+    repo = tmp_path / "repo"
+    _init_git_repo(repo, "app.py", "x = 1\n")
+    rstate = ReportState(
+        run_dir,
+        run_id="warm-lock",
+        event_bus=bus,
+        workspace_mounts=[{"workspace_subdir": "repo", "host_source_path": str(repo)}],
+    )
+    added = rstate.add_finding(
+        {"title": "Bug", "report_type": "vulnerability", "severity": "medium"},
+        agent_id="b1",
+        agent_name="B1",
+        role="BREACH",
+    )
+    mgr = MissionManager(settings=Settings(), runs_root=tmp_path / "runs")
+    handle = LiveMissionHandle(
+        run_id="warm-lock",
+        run_dir=run_dir,
+        event_bus=bus,
+        ledger=TokenCostLedger(),
+        report_state=rstate,
+    )
+    managed = ManagedMission(
+        mission_id="warm-lock",
+        run_dir=run_dir,
+        bus=bus,
+        handle=handle,
+        active=True,
+    )
+
+    seen: list[tuple[bool, bool]] = []
+
+    async def _fake_rem(report_id: str, **kwargs: Any) -> RemediationResult:
+        lock = mgr._remediation_locks["warm-lock"]
+        seen.append((lock.locked(), kwargs["report_state"] is rstate))
+        return RemediationResult(
+            report_id=report_id,
+            approved=False,
+            decision="withhold",
+            diff_sha256="",
+            patch_path=None,
+            metadata_path=None,
+            attempts=[],
+            reason="done",
+            scope="app.py",
+            reviewer_agent_id=None,
+            cost_usd=0.0,
+        )
+
+    monkeypatch.setattr(mgr_mod, "remediate_finding", _fake_rem)
+    try:
+        await mgr._run_warm_auto_remediate(
+            managed=managed,
+            req=CreateMissionRequest(targets=[str(repo)], auto_pr=False),
+            cfg=Settings(),
+            session_bundle={},
+        )
+    finally:
+        bus.close()
+
+    assert seen == [(True, True)]
+    assert added["report_id"] == "vuln-0001"

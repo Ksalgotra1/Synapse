@@ -22,6 +22,51 @@ if TYPE_CHECKING:
     from agents.tool_context import ToolContext
 
 
+_MAX_DYNAMIC_SKILLS = 5
+
+
+def _check_dynamic_skill_cap(
+    inner: dict[str, Any],
+    loaded: set[str],
+    validated: list[str],
+) -> str | None:
+    raw_preloaded = inner.get("preloaded_skills")
+    preloaded_set = (
+        {s for s in raw_preloaded if isinstance(s, str)}
+        if isinstance(raw_preloaded, list | tuple | set)
+        else set()
+    )
+    dynamic_loaded = {s for s in loaded if "::" not in s and s not in preloaded_set}
+    new_skills = [c for c in validated if c not in loaded]
+    if len(dynamic_loaded) + len(new_skills) > _MAX_DYNAMIC_SKILLS:
+        remaining = max(0, _MAX_DYNAMIC_SKILLS - len(dynamic_loaded))
+        return json.dumps(
+            {
+                "success": False,
+                "error": (
+                    f"Cumulative dynamic skill limit ({_MAX_DYNAMIC_SKILLS}) exceeded: "
+                    f"{len(dynamic_loaded)} already loaded, requested {len(new_skills)} new "
+                    f"({remaining} slots remaining)."
+                ),
+            },
+            ensure_ascii=False,
+        )
+    return None
+
+
+def _record_loaded_skills_to_coordinator(inner: dict[str, Any], loaded: set[str]) -> None:
+    coordinator = inner.get("coordinator")
+    agent_id = inner.get("agent_id")
+    loaded_skill_names = sorted(s for s in loaded if "::" not in s)
+    if (
+        loaded_skill_names
+        and coordinator is not None
+        and agent_id
+        and hasattr(coordinator, "record_loaded_skills")
+    ):
+        coordinator.record_loaded_skills(str(agent_id), loaded_skill_names)
+
+
 def _extract_role(inner: dict[str, Any]) -> RoleType:
     raw_role = str(inner.get("role") or "BREACH").upper()
     return cast(
@@ -123,6 +168,10 @@ def load_skill(
             ensure_ascii=False,
         )
 
+    cap_err = _check_dynamic_skill_cap(inner, loaded, validated)
+    if cap_err is not None:
+        return cap_err
+
     catalog = discover_skills()
     results: list[dict[str, Any]] = []
     for canonical in validated:
@@ -155,16 +204,7 @@ def load_skill(
         results.append(entry)
 
     payload: dict[str, Any] = {"success": True, "role": role, "results": results}
-    coordinator = inner.get("coordinator")
-    agent_id = inner.get("agent_id")
-    loaded_skill_names = sorted(s for s in loaded if "::" not in s)
-    if (
-        loaded_skill_names
-        and coordinator is not None
-        and agent_id
-        and hasattr(coordinator, "record_loaded_skills")
-    ):
-        coordinator.record_loaded_skills(str(agent_id), loaded_skill_names)
+    _record_loaded_skills_to_coordinator(inner, loaded)
     if len(results) == 1:
         single = results[0]
         payload["skill"] = single["skill"]

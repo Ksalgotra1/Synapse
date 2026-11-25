@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import math
 import shutil
 import sys
 import tempfile
@@ -272,8 +273,11 @@ async def run_remediate_command(args: argparse.Namespace, console: Console) -> i
         cfg = cfg.model_copy(update={"llm": cfg.llm.model_copy(update={"model": args.model})})
     max_budget = getattr(args, "max_budget", None)
     if max_budget is not None:
+        val = float(max_budget)
+        if not math.isfinite(val) or val <= 0:
+            raise ValueError("--max-budget must be a finite number greater than 0.")
         cfg = cfg.model_copy(
-            update={"llm": cfg.llm.model_copy(update={"max_budget_usd": float(max_budget)})}
+            update={"llm": cfg.llm.model_copy(update={"max_budget_usd": val})}
         )
     net_policy = getattr(args, "network_policy", None)
     if net_policy is not None:

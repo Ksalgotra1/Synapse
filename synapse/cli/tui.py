@@ -1141,16 +1141,23 @@ class SynapseTUIApp(App[int]):
             node = getattr(edge, "node", None)
             if node is None:
                 continue
+            req = getattr(node, "request", None) or node
             resp = getattr(node, "response", None)
             code = str(getattr(resp, "status_code", "-") or "-") if resp is not None else "-"
+            created_at = getattr(req, "created_at", None)
+            ts_str = (
+                created_at.isoformat()
+                if created_at is not None and hasattr(created_at, "isoformat")
+                else str(created_at or "")
+            )
             rows.append(
                 CaidoRow(
-                    request_id=str(getattr(node, "id", "-")),
-                    method=str(getattr(node, "method", "GET")),
-                    path=str(getattr(node, "path", "/")),
+                    request_id=str(getattr(req, "id", "-")),
+                    method=str(getattr(req, "method", "GET")),
+                    path=str(getattr(req, "path", "/")),
                     status_code=code,
                     source="caido-live",
-                    timestamp="",
+                    timestamp=ts_str,
                 )
             )
         self.state_store.live_caido_rows = rows

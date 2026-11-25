@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Self
 
 import pytest
 from agents.tool_context import ToolContext
@@ -656,3 +656,176 @@ async def test_http_confidence_cap_dedupe_accounting_and_sarif_grouping(
     assert snap.input_tokens == 120
     assert snap.output_tokens == 30
     assert snap.reasoning_tokens == 10
+
+
+@pytest.mark.asyncio
+async def test_section1_reporting_cap_sarif_fingerprint_withhold_and_secrets(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+
+    from synapse.utils.redaction import redact_text
+    from synapse.utils.secret_files import append_secret_line
+
+    # 1. update_vulnerability_report enforces HTTP confidence cap and clears flag once attached.
+    bus = MissionEventBus(tmp_path / "run_upd_cap", run_id="upd-cap")
+    try:
+        state = ReportState(tmp_path / "run_upd_cap", run_id="upd-cap", event_bus=bus)
+        added = state.add_finding(
+            {
+                "title": "SQLi on /users",
+                "report_type": "vulnerability",
+                "severity": "high",
+                "cvss_score": 7.5,
+                "endpoint": "/users",
+                "method": "GET",
+                "confidence": "medium",
+                "unverified_http_evidence": True,
+                "code_locations": [{"file": "app.py", "start_line": 10}],
+            },
+            agent_id="b1",
+            agent_name="B1",
+            role="BREACH",
+        )
+        rid = added["report_id"]
+
+        no_id_args = json.dumps({"report_id": rid, "confidence": "high"})
+        ctx_no_id: ToolContext[Any] = ToolContext(
+            context={"report_state": state, "agent_id": "b1", "agent_name": "B1", "role": "BREACH"},
+            tool_name="update_vulnerability_report",
+            tool_call_id="u_cap1",
+            tool_arguments=no_id_args,
+        )
+        r1 = json.loads(await update_vulnerability_report.on_invoke_tool(ctx_no_id, no_id_args))
+        assert r1["success"] is True
+        saved1 = state.get_finding(rid)
+        assert saved1 is not None
+        assert saved1["confidence"] == "medium"
+        assert saved1["unverified_http_evidence"] is True
+
+        with_id_args = json.dumps(
+            {"report_id": rid, "confidence": "high", "http_exchange_ids": [42]}
+        )
+        ctx_with_id: ToolContext[Any] = ToolContext(
+            context={"report_state": state, "agent_id": "b1", "agent_name": "B1", "role": "BREACH"},
+            tool_name="update_vulnerability_report",
+            tool_call_id="u_cap2",
+            tool_arguments=with_id_args,
+        )
+        r2 = json.loads(await update_vulnerability_report.on_invoke_tool(ctx_with_id, with_id_args))
+        assert r2["success"] is True
+        saved2 = state.get_finding(rid)
+        assert saved2 is not None
+        assert saved2["confidence"] == "high"
+        assert saved2["unverified_http_evidence"] is False
+
+        # 2. SARIF fingerprint survives line shifts yet separates distinct findings in one file.
+        fp_l10 = build_sarif_log([saved2])["runs"][0]["results"][0]["partialFingerprints"][
+            "primaryLocationLineHash"
+        ]
+        shifted = {**saved2, "code_locations": [{"file": "app.py", "start_line": 95}]}
+        fp_l95 = build_sarif_log([shifted])["runs"][0]["results"][0]["partialFingerprints"][
+            "primaryLocationLineHash"
+        ]
+        other_ep = {**saved2, "endpoint": "/orders"}
+        fp_other = build_sarif_log([other_ep])["runs"][0]["results"][0]["partialFingerprints"][
+            "primaryLocationLineHash"
+        ]
+        assert fp_l10 == fp_l95
+        assert fp_l10 != fp_other
+
+        # 3. GATE withhold clears fix_verification, fix_pr_body, inline fix hunks, and patch files.
+        state.patches_dir.mkdir(parents=True, exist_ok=True)
+        patch_file = state.patches_dir / f"{rid}.patch"
+        meta_file = state.patches_dir / f"{rid}.json"
+        patch_file.write_text("diff --git a/app.py b/app.py\n", encoding="utf-8")
+        meta_file.write_text("{}", encoding="utf-8")
+        state.record_gate_verdict(
+            rid,
+            decision="approve",
+            diff_sha256="a" * 64,
+            reason="ok",
+            scope="/users",
+        )
+        state.update_finding(
+            rid,
+            {
+                "fix_verification": "pytest passed",
+                "fix_pr_body": "Closes vuln",
+                "diff_sha256": "a" * 64,
+                "patch_path": str(patch_file),
+                "code_locations": [
+                    {"file": "app.py", "start_line": 10, "fix_before": "bad", "fix_after": "good"}
+                ],
+            },
+            agent_id="m1",
+            agent_name="M1",
+            role="MEND",
+        )
+        state.record_gate_verdict(
+            rid,
+            decision="withhold",
+            diff_sha256="b" * 64,
+            reason="Re-opened",
+            scope="/users",
+        )
+        cleared = state.get_finding(rid)
+        assert cleared is not None
+        assert cleared["gate_approved"] is False
+        for gone in (
+            "diff_sha256",
+            "patch_path",
+            "fix_locations",
+            "fix_verification",
+            "fix_pr_body",
+        ):
+            assert gone not in cleared
+        assert "fix_before" not in cleared["code_locations"][0]
+        assert "fix_after" not in cleared["code_locations"][0]
+        assert not patch_file.exists()
+        assert not meta_file.exists()
+    finally:
+        bus.close()
+
+    # 4. append_secret_line does not double-close fd on write failure.
+    closed_fds: list[int] = []
+    orig_close = os.close
+
+    def _spy_close(fd: int) -> None:
+        closed_fds.append(fd)
+        orig_close(fd)
+
+    class _FailingHandle:
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *_a: object) -> None:
+            return None
+
+        def write(self, _data: str) -> int:
+            raise OSError("disk full")
+
+    monkeypatch.setattr(os, "close", _spy_close)
+    monkeypatch.setattr(os, "fdopen", lambda _fd, *_a, **_kw: _FailingHandle())
+    try:
+        with pytest.raises(OSError, match="disk full"):
+            append_secret_line(tmp_path / "sec.log", "line\n")
+        assert closed_fds == []
+    finally:
+        monkeypatch.undo()
+
+    # 5. redact_text scrubs newly synced secret keys and respects live env changes.
+    for idx, key in enumerate(
+        (
+            "DEDUPE_LLM_API_KEY",
+            "GITHUB_APP_PRIVATE_KEY",
+            "SYNAPSE_EGRESS_TOKEN",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_SESSION_TOKEN",
+        )
+    ):
+        val = f"secret_val_sync_{idx}_abcdefgh"
+        assert val in redact_text(f"leak={val}")
+        monkeypatch.setenv(key, val)
+        assert val not in redact_text(f"leak={val}")

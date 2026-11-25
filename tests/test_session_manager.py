@@ -222,6 +222,17 @@ async def test_open_mode_still_drops_caps_and_deferred_runtime_updates(
     assert "no-new-privileges:true" in open_kwargs["security_opt"]
     assert open_kwargs["pids_limit"] == 512
 
+    raw_client = SynapseDockerSandboxClient(fake_docker)
+    raw_client.synapse_network_policy = "scoped"
+    raw_client.synapse_enable_raw_sockets = True
+    await raw_client._create_container("synapse-sandbox:latest", exposed_ports=(48080,))
+    raw_kwargs = fake_docker.containers.created_kwargs
+    assert raw_kwargs is not None
+    assert raw_kwargs["cap_drop"] == ["ALL"]
+    assert "no-new-privileges:true" in raw_kwargs["security_opt"]
+    assert raw_kwargs["pids_limit"] == 512
+    assert raw_kwargs["cap_add"] == ["NET_ADMIN", "NET_RAW"]
+
     cfg = Settings(runtime=RuntimeSettings(exclude_paths=["/admin"], max_rps=3.5))
     env_map = _build_container_env_map(container_caido_url="http://127.0.0.1:48080", cfg=cfg)
     assert env_map["HOME"] == "/home/pentester"
