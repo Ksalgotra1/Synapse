@@ -25,7 +25,11 @@ from synapse.report import (
 from synapse.report.dedupe import _select_comparison_candidates
 from synapse.report.writer import render_executive_report, render_finding_markdown
 from synapse.server.events import MissionEventBus
-from synapse.tools.reporting import create_vulnerability_report, update_vulnerability_report
+from synapse.tools.reporting import (
+    create_dependency_report,
+    create_vulnerability_report,
+    update_vulnerability_report,
+)
 from synapse.tools.threat_model import ThreatModelStore
 
 
@@ -829,3 +833,100 @@ async def test_section1_reporting_cap_sarif_fingerprint_withhold_and_secrets(
         assert val in redact_text(f"leak={val}")
         monkeypatch.setenv(key, val)
         assert val not in redact_text(f"leak={val}")
+
+
+async def test_reporting_cwe_validation_and_normalization(tmp_path: Path) -> None:
+    run_dir = tmp_path / "run_cwe"
+    state = ReportState(run_dir, run_id="cwe-test")
+    ctx = ToolContext(
+        context={
+            "role": "BREACH",
+            "agent_id": "b1",
+            "agent_name": "Breaker",
+            "report_state": state,
+        },
+        tool_name="create_vulnerability_report",
+        tool_call_id="cwe-1",
+        tool_arguments="{}",
+    )
+    bad_payload = json.dumps(
+        {
+            "title": "Public admin registration",
+            "description": "Users can set admin flag.",
+            "impact": "Full admin takeover.",
+            "target": "http://127.0.0.1:5000",
+            "technical_analysis": "Mass assignment sets admin boolean.",
+            "poc_description": "Register with admin=true.",
+            "poc_script_code": "curl -X POST http://127.0.0.1:5000/register",
+            "remediation_steps": "Ignore admin field during public signup.",
+            "cvss_breakdown": {
+                "attack_vector": "N",
+                "attack_complexity": "L",
+                "privileges_required": "N",
+                "user_interaction": "N",
+                "scope": "U",
+                "confidentiality": "H",
+                "integrity": "H",
+                "availability": "H",
+            },
+            "counterevidence": "Confirmed admin column flips in DB.",
+            "confidence": "high",
+            "confidence_rationale": "Reproduced end to end.",
+            "severity_change_conditions": "None.",
+            "cwe": "CWE-赋值",
+        }
+    )
+    bad_res = json.loads(await create_vulnerability_report.on_invoke_tool(ctx, bad_payload))
+    assert bad_res["success"] is False
+    assert "Invalid cwe" in bad_res["error"]
+
+    good_payload = json.loads(bad_payload)
+    good_payload["cwe"] = "cwe-915"
+    good_res = json.loads(
+        await create_vulnerability_report.on_invoke_tool(ctx, json.dumps(good_payload))
+    )
+    assert good_res["success"] is True
+    stored = state.get_finding(good_res["report_id"])
+    assert stored is not None and stored["cwe"] == "CWE-915"
+
+    bad_upd = json.loads(
+        await update_vulnerability_report.on_invoke_tool(
+            ctx,
+            json.dumps({"report_id": good_res["report_id"], "cwe": "XSS"}),
+        )
+    )
+    assert bad_upd["success"] is False
+    assert "Invalid cwe" in bad_upd["error"]
+
+    good_upd = json.loads(
+        await update_vulnerability_report.on_invoke_tool(
+            ctx,
+            json.dumps({"report_id": good_res["report_id"], "cwe": "269"}),
+        )
+    )
+    assert good_upd["success"] is True
+    stored_after = state.get_finding(good_res["report_id"])
+    assert stored_after is not None and stored_after["cwe"] == "CWE-269"
+
+    dep_bad = json.loads(
+        await create_dependency_report.on_invoke_tool(
+            ctx,
+            json.dumps(
+                {
+                    "cve": "CVE-2024-0001",
+                    "package_name": "flask",
+                    "installed_version": "2.0.0",
+                    "manifest_path": "requirements.txt",
+                    "ecosystem": "pypi",
+                    "advisory_cvss": 7.5,
+                    "reachability": "reachable",
+                    "reachability_evidence": "Imported in app.py:1",
+                    "remediation_steps": "Upgrade flask",
+                    "technical_analysis": "Vulnerable dependency version",
+                    "cwe": "CWE-??",
+                }
+            ),
+        )
+    )
+    assert dep_bad["success"] is False
+    assert "Invalid cwe" in dep_bad["error"]

@@ -165,6 +165,12 @@ async def test_scrub_context_images(tmp_path) -> None:
 
 
 async def test_factory_role_and_apply_patch_adaptation(tmp_path) -> None:
+    from agents.sandbox.capabilities import Filesystem
+    from agents.tool_context import ToolContext
+
+    from synapse.agent.factory import ViewImageCapability, _configure_filesystem_tools
+    from synapse.config.settings import ContextSettings
+
     session = _InMemorySandboxSession(tmp_path)
 
     responses_agent = build_synapse_agent(
@@ -181,29 +187,73 @@ async def test_factory_role_and_apply_patch_adaptation(tmp_path) -> None:
     assert "tooling/python" in preloaded
     assert "analysis/counterevidence" in preloaded
 
-    fs_tools_resp = []
+    breach_cap_tools = []
     for cap in responses_agent.capabilities:
         cloned = cap.clone()
         cloned.bind(session)
-        fs_tools_resp.extend(cloned.tools())
-    patch_resp = next(t for t in fs_tools_resp if t.name == "apply_patch")
+        breach_cap_tools.extend(cloned.tools())
+    assert any(isinstance(c, ViewImageCapability) for c in responses_agent.capabilities)
+    assert not any(isinstance(c, Filesystem) for c in responses_agent.capabilities)
+    assert any(t.name == "view_image" for t in breach_cap_tools)
+    assert not any(t.name == "apply_patch" for t in breach_cap_tools)
+
+    # Verify Filesystem capability configuration adapts Responses vs ChatCompletions safely.
+    fs_resp = Filesystem(
+        configure_tools=lambda ts: _configure_filesystem_tools(
+            ts, context_settings=ContextSettings(), use_responses_api=True
+        )
+    )
+    fs_resp.bind(session)
+    patch_resp = next(t for t in fs_resp.tools() if t.name == "apply_patch")
     assert isinstance(patch_resp, CustomTool)
 
-    claude_agent = build_synapse_agent(
-        name="Breach-Claude",
-        role="BREACH",
-        model_name="anthropic/claude-sonnet-4-5",
-        run_as=None,
+    fs_claude = Filesystem(
+        configure_tools=lambda ts: _configure_filesystem_tools(
+            ts, context_settings=ContextSettings(), use_responses_api=False
+        )
     )
-    fs_tools_claude = []
-    for cap in claude_agent.capabilities:
-        cloned = cap.clone()
-        cloned.bind(session)
-        fs_tools_claude.extend(cloned.tools())
-    patch_claude = next(t for t in fs_tools_claude if t.name == "apply_patch")
+    fs_claude.bind(session)
+    patch_claude = next(t for t in fs_claude.tools() if t.name == "apply_patch")
     assert isinstance(patch_claude, FunctionTool)
     openai_tool_param = Converter.tool_to_openai(patch_claude)
     assert openai_tool_param["function"]["name"] == "apply_patch"  # type: ignore[index]
+
+    # Verify apply_patch path-escape errors and shell/view_image errors return strings cleanly.
+    tctx: ToolContext[Any] = ToolContext(
+        context={},
+        tool_name="apply_patch",
+        tool_call_id="ap-err",
+        tool_arguments="{}",
+    )
+    bad_patch_out = await patch_resp.on_invoke_tool(
+        tctx,
+        json.dumps({"type": "create_file", "path": "/tmp/probe.py", "diff": "+print(1)"}),
+    )
+    assert bad_patch_out.startswith("apply_patch error:")
+    assert "exec_command" in bad_patch_out
+
+    async def _raise_path_err(*_a: Any, **_kw: Any) -> str:
+        raise RuntimeError("apply_patch path must not escape root: /tmp/probe.py")
+
+    orig_fs_cap = Filesystem()
+    orig_fs_cap.bind(session)
+    sample_ts = orig_fs_cap.tools()
+    raw_patch = next(t for t in sample_ts if t.name == "apply_patch")
+    raw_view = next(t for t in sample_ts if t.name == "view_image")
+    raw_patch.on_invoke_tool = _raise_path_err  # type: ignore[method-assign]
+    raw_view.on_invoke_tool = _raise_path_err  # type: ignore[method-assign]
+    from agents.sandbox.capabilities.filesystem import FilesystemToolSet
+
+    ts_obj = FilesystemToolSet(view_image=raw_view, apply_patch=raw_patch)  # type: ignore[arg-type]
+    _configure_filesystem_tools(ts_obj, context_settings=ContextSettings(), use_responses_api=True)
+    safe_patch_msg = await ts_obj.apply_patch.on_invoke_tool(tctx, "{}")
+    safe_view_msg = await ts_obj.view_image.on_invoke_tool(tctx, "{}")
+    assert safe_patch_msg.startswith("apply_patch error:") and "/tmp scripts" in safe_patch_msg
+    assert safe_view_msg.startswith("view_image error:")
+
+    exec_tool = next(t for t in breach_cap_tools if t.name == "exec_command")
+    bad_exec = await exec_tool.on_invoke_tool(tctx, json.dumps({"cmd": 12345}))
+    assert isinstance(bad_exec, str) and bad_exec.startswith("exec_command error:")
 
     core_agent = build_synapse_agent(
         name="Core-1",
@@ -212,6 +262,8 @@ async def test_factory_role_and_apply_patch_adaptation(tmp_path) -> None:
         run_as=None,
     )
     assert any(t.name == "finish_scan" for t in core_agent.tools)
+    assert any(isinstance(c, ViewImageCapability) for c in core_agent.capabilities)
+    assert not any(isinstance(c, Filesystem) for c in core_agent.capabilities)
 
     gate_agent = build_synapse_agent(
         name="Gate-1",

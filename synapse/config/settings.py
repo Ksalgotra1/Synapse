@@ -366,6 +366,9 @@ class RemediationSettings(BaseSettings):
     auto_remediate: bool = Field(default=False, alias="SYNAPSE_AUTO_REMEDIATE")
     auto_pr: bool = Field(default=False, alias="SYNAPSE_AUTO_PR")
     max_gate_retries: int = Field(default=1, ge=0, le=5, alias="SYNAPSE_MAX_GATE_RETRIES")
+    max_precheck_retries: int = Field(
+        default=2, ge=0, le=5, alias="SYNAPSE_MAX_PRECHECK_RETRIES"
+    )
     persist_package_cache: bool = Field(default=True, alias="SYNAPSE_PERSIST_PACKAGE_CACHE")
     package_cache_dir: str | None = Field(default=None, alias="SYNAPSE_PACKAGE_CACHE_DIR")
     require_harness_checks: bool = Field(

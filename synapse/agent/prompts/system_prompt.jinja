@@ -106,7 +106,7 @@ CLOSURE & EVIDENCE:
 {% endif %}
 
 TOOLS:
-- `think`, `load_skill`{% if has_shell %}, `exec_command` / `write_stdin`{% endif %}{% if has_filesystem %}, `apply_patch` / `view_image`{% endif %}.
+- `think`, `load_skill`{% if has_shell %}, `exec_command` / `write_stdin`{% endif %}{% if has_filesystem or has_view_image %}, {% if has_filesystem %}`apply_patch`{% if has_view_image %} / {% endif %}{% endif %}{% if has_view_image %}`view_image`{% endif %}{% endif %}.
 {% if has_proxy %}
 - Caido proxy: `list_requests`, `view_request`, `repeat_request`, `list_sitemap`, `view_sitemap_entry`, `scope_rules`
 {% endif %}

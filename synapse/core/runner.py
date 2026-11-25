@@ -336,6 +336,7 @@ def _finalize_root_node(
         status=final_root_status,
         summary=final_root_summary,
         error=final_root_error,
+        emit_event=root_result is None,
     )
 
 

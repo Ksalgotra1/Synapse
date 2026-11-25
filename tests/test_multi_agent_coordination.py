@@ -23,11 +23,13 @@ from openai.types.responses import (
 
 from synapse.config.settings import RuntimeSettings, Settings
 from synapse.core.agents import AgentCoordinator
+from synapse.core.execution import AgentLoopResult
 from synapse.core.inputs import build_child_task_input, build_initial_task_input
 from synapse.core.mission_handle import LiveMissionHandle
 from synapse.core.runner import run_synapse_scan
 from synapse.core.sessions import clone_session_history, create_agent_session
 from synapse.llm.request_log import TokenCostLedger
+from synapse.report import ReportState
 from synapse.server.events import MissionEventBus
 from synapse.tools.blackboard import CoverageStore, NotesStore, TodosStore
 from synapse.tools.threat_model import ThreatModelStore
@@ -1080,3 +1082,74 @@ async def test_stop_agent_ancestor_guard_finish_scan_reconcile_and_cumulative_tu
     assert loop_res.status == "completed"
     assert loop_res.requests == 0
     assert loop_ctx.extra[LLM_TURN_KEY] == 2
+
+
+async def test_root_finalization_emits_single_completed_lifecycle_event(tmp_path: Path) -> None:
+    from synapse.core.runner import _finalize_root_node
+
+    run_dir = tmp_path / "run_root_once"
+    bus = MissionEventBus(run_dir, run_id="root-once")
+    coord = AgentCoordinator(
+        run_id="root-once",
+        run_dir=run_dir,
+        settings=Settings(),
+        event_bus=bus,
+        provider=_FakeProvider(_ScriptedRouterModel(lambda _n, _t, _i: [])),
+        report_state=ReportState(run_dir, run_id="root-once"),
+    )
+    root_sess = create_agent_session(run_dir, "core-root")
+    coord.register_root(
+        agent_id="core-root",
+        name="SYNAPSE Core",
+        role="CORE",
+        task="Full scan",
+        session=root_sess,
+    )
+    try:
+        # Simulate run_agent_loop having already emitted completed lifecycle for SYNAPSE Core.
+        bus.emit(
+            "agent_lifecycle",
+            agent_id="core-root",
+            agent_name="SYNAPSE Core",
+            role="CORE",
+            data={"status": "completed", "cost_usd": 1.25, "requests": 5},
+        )
+        root_res = AgentLoopResult(
+            agent_id="core-root",
+            agent_name="SYNAPSE Core",
+            role="CORE",
+            status="completed",
+            final_output="All checks done.",
+        )
+        _finalize_root_node(
+            coord,
+            root_result=root_res,
+            root_ctx_extra={"_executive_summary": "All checks done."},
+            root_cancelled=False,
+            root_exc_error=None,
+        )
+        # Exception fallback (root_result=None) still emits one terminal lifecycle event.
+        _finalize_root_node(
+            coord,
+            root_result=None,
+            root_ctx_extra={},
+            root_cancelled=False,
+            root_exc_error="boom",
+        )
+    finally:
+        await coord.shutdown_all()
+        root_sess.close()
+        bus.close()
+
+    events = [
+        json.loads(line)
+        for line in bus.events_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    core_lifecycle = [
+        ev
+        for ev in events
+        if ev.get("type") == "agent_lifecycle" and ev.get("agent_id") == "core-root"
+    ]
+    assert [ev["data"]["status"] for ev in core_lifecycle] == ["completed", "failed"]
+    assert coord.get_node("core-root").summary == "All checks done."  # type: ignore[union-attr]

@@ -368,7 +368,12 @@ Withhold and explain when:
 - The invariant cannot be enforced without cross-subsystem changes you
   cannot validate.
 - A legitimate caller would have to change and no part of the fix
-  refuses only the attacker (see "What the Fix Asks of Others").
+  refuses only the attacker (see "What the Fix Asks of Others"). Do **not**
+  withhold because a repository `README.md`, documentation page, or API
+  collection labels an exploitable mode or default as intentional or for
+  training; remediating the reported vulnerability refuses attackers even
+  if intentional-demo documentation says otherwise, unless repository tests
+  or core legitimate callers depend directly on that behavior.
 - The fix is only safe if a statement about a system outside the
   repository is true and you have no source for it.
 - You could not establish that the vulnerable path is real in the

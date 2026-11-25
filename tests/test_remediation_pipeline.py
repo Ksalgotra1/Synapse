@@ -13,6 +13,7 @@ import subprocess
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import pytest
 from agents.items import ModelResponse
 from agents.models.interface import Model, ModelProvider
 from agents.sandbox.manifest import Manifest
@@ -20,6 +21,7 @@ from agents.sandbox.session.base_sandbox_session import BaseSandboxSession
 from agents.sandbox.session.sandbox_session_state import SandboxSessionState
 from agents.sandbox.snapshot import NoopSnapshot
 from agents.sandbox.types import ExecResult
+from agents.tool_context import ToolContext
 from agents.usage import Usage
 from openai.types.responses import (
     Response,
@@ -978,7 +980,8 @@ async def test_closure_nudge_crash_isolation_and_per_finding_cost_delta(tmp_path
 async def test_mend_prompt_includes_oldest_environment_notes_only(tmp_path: Path) -> None:
     from synapse.tools.blackboard import NotesStore
 
-    repo = tmp_path / "repo_env"
+    ws_root = tmp_path / "ws_env"
+    repo = ws_root / "demo"
     _init_sample_git_repo(repo)
     run_dir = tmp_path / "run_env"
     state = _seed_finding(run_dir, repo)
@@ -1002,7 +1005,7 @@ async def test_mend_prompt_includes_oldest_environment_notes_only(tmp_path: Path
         role="BREACH",
     )
 
-    sandbox = _LocalFsSandboxSession(repo, tmp_path / "scratch_env")
+    sandbox = _LocalFsSandboxSession(ws_root, tmp_path / "scratch_env")
     seen_mend_prompts: list[str] = []
 
     def _capture_mend(agent_name: str, _turn: int, user_input: Any) -> list[Any]:
@@ -1550,3 +1553,173 @@ async def test_harness_splits_offline_vs_scoped_poc_and_post_capture_inside_excl
     assert res.approved is True
     # Last capture (post_capture) must happen while exclusive_held is True.
     assert capture_states and capture_states[-1] is True
+
+
+async def test_verifier_rejects_prose_checks_decouples_prechecks_and_pipefail_copy(
+    tmp_path: Path,
+) -> None:
+    from synapse.remediation.scratch import _copy_tree_excluding_git
+    from synapse.remediation.verifier import record_mend_checks
+
+    ws_root = tmp_path / "workspace"
+    scratch_root = tmp_path / "scratch"
+    repo = ws_root / "demo"
+    _init_sample_git_repo(repo)
+    sandbox = _LocalFsSandboxSession(ws_root, scratch_root)
+
+    # 1. _copy_tree_excluding_git fails visibly (not exit 0) when src_dir does not exist.
+    with pytest.raises(RuntimeError, match="failed"):
+        await _copy_tree_excluding_git(
+            sandbox,
+            str(tmp_path / "missing_src_dir"),
+            str(tmp_path / "dest_dir"),
+        )
+
+    # 2. record_mend_checks rejects prose placeholder commands and accepts skipped_checks.
+    chk_ctx: ToolContext[Any] = ToolContext(
+        context={"role": "MEND"},
+        tool_name="record_mend_checks",
+        tool_call_id="mc-1",
+        tool_arguments="{}",
+    )
+    prose_res = json.loads(
+        await record_mend_checks.on_invoke_tool(
+            chk_ctx,
+            json.dumps(
+                {
+                    "checks": [
+                        {
+                            "kind": "lint",
+                            "command": "not run: repository defines no lint/formatter command",
+                            "description": "none",
+                        }
+                    ]
+                }
+            ),
+        )
+    )
+    assert prose_res["success"] is False
+    assert "skipped_checks" in prose_res["error"]
+
+    valid_res = json.loads(
+        await record_mend_checks.on_invoke_tool(
+            chk_ctx,
+            json.dumps(
+                {
+                    "checks": [
+                        {
+                            "kind": "test",
+                            "command": "python3 -c 'print(1)'",
+                            "description": "unit",
+                        }
+                    ],
+                    "skipped_checks": [
+                        {"kind": "lint", "reason": "No linter configured in repo."}
+                    ],
+                }
+            ),
+        )
+    )
+    assert valid_res["success"] is True
+    assert valid_res["skipped"] == 1
+
+    # 3. Harness bounce does not consume GATE retries, and GATE rounds stay monotonic (#1, #2, #3).
+    run_dir = tmp_path / "run_decoupled"
+    state = _seed_finding(run_dir, repo)
+    seen_gate_prompts: list[str] = []
+
+    def _decoupled_handler(agent_name: str, turn: int, user_input: Any) -> list[Any]:
+        if agent_name.startswith("MEND"):
+            mend_map: dict[int, tuple[str, str, dict[str, Any]]] = {
+                1: (
+                    "d1",
+                    "exec_command",
+                    {"cmd": "echo '# v1' >> /tmp/synapse-scratch/vuln-0001/app.py"},
+                ),
+                2: (
+                    "d2",
+                    "record_mend_checks",
+                    {
+                        "checks": [
+                            {
+                                "kind": "test",
+                                "command": "python3 -c 'import sys; sys.exit(1)'",
+                                "description": "failing probe",
+                            }
+                        ]
+                    },
+                ),
+                3: ("d3", "agent_finish", {"summary": "v1"}),
+            }
+            for refine_turn in (4, 7):
+                mend_map[refine_turn] = (
+                    f"dc_{refine_turn}",
+                    "exec_command",
+                    {"cmd": "echo '# refined' >> /tmp/synapse-scratch/vuln-0001/app.py"},
+                )
+            for check_turn in (5, 8):
+                mend_map[check_turn] = (
+                    f"dr_{check_turn}",
+                    "record_mend_checks",
+                    {
+                        "checks": [
+                            {
+                                "kind": "test",
+                                "command": "python3 -c 'print(\"PASS\")'",
+                                "description": "unit",
+                            }
+                        ],
+                        "skipped_checks": [
+                            {"kind": "typecheck", "reason": "No typechecker configured."}
+                        ],
+                    },
+                )
+            cid, tname, targs = mend_map.get(
+                turn, (f"df_{turn}", "agent_finish", {"summary": f"round-{turn}"})
+            )
+            return _tool_turn(cid, [(tname, targs)])
+
+        seen_gate_prompts.append(str(user_input))
+        sha_m = re.search(r"Authoritative diff_sha256:\s*([0-9a-f]{64})", str(user_input))
+        assert sha_m is not None
+        decision = "withhold" if agent_name.endswith("-r1") else "approve"
+        reason = "check siblings" if decision == "withhold" else "approved"
+        return _tool_turn(
+            f"dg_{agent_name}",
+            [
+                (
+                    "agent_finish",
+                    {
+                        "summary": json.dumps(
+                            {
+                                "decision": decision,
+                                "diff_sha256": sha_m.group(1),
+                                "reason": reason,
+                                "scope": "app.py",
+                            }
+                        )
+                    },
+                )
+            ],
+        )
+
+    shared_bundle: dict[str, Any] = {"session": sandbox}
+    res = await remediate_finding(
+        "vuln-0001",
+        report_state=state,
+        session_bundle=shared_bundle,
+        settings=Settings(
+            remediation=RemediationSettings(max_gate_retries=1, max_precheck_retries=1)
+        ),
+        provider=_StaticProvider(_RoleTurnModel(_decoupled_handler)),  # type: ignore[arg-type]
+    )
+    if state.event_bus is not None:
+        state.event_bus.close()
+
+    assert res.approved is True
+    assert len(res.attempts) == 3
+    assert res.attempts[0].gate_agent_id == "gate-harness-vuln-0001"
+    assert res.attempts[1].gate_agent_id.startswith("gate-vuln-0001-r1-")
+    assert res.attempts[2].gate_agent_id.startswith("gate-vuln-0001-r2-")
+    assert "No typechecker configured." in seen_gate_prompts[0]
+    assert shared_bundle["_gate_round_counts"]["vuln-0001"] == 2

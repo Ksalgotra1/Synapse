@@ -1004,7 +1004,7 @@ def test_prompt_listed_tools_match_real_registered_tools() -> None:
         real_tools = (
             {t.name for t in agent.tools}
             | {"exec_command", "write_stdin"}
-            | ({"apply_patch", "view_image"} if role in ("CORE", "BREACH") else set())
+            | ({"view_image"} if role in ("CORE", "BREACH") else set())
         )
         section = re.search(r"\nTOOLS:\n(.*?)\n</execution_guidelines>", agent.instructions, re.S)
         if role in ("CORE", "BREACH"):
@@ -1012,6 +1012,8 @@ def test_prompt_listed_tools_match_real_registered_tools() -> None:
             listed = set(re.findall(r"`([a-z][a-z0-9_]+)`", section.group(1)))
             assert listed, f"No tools parsed from TOOLS section for {role}"
             assert listed <= real_tools, f"{role} lists unregistered tools: {listed - real_tools}"
+            assert "apply_patch" not in listed
+            assert "view_image" in listed
             if role == "BREACH":
                 expected_proxy = {
                     "list_requests",
@@ -1098,7 +1100,7 @@ def test_full_mission_tools_match_prompt_listed_tools_across_all_roles() -> None
         real_tools = (
             {t.name for t in agent.tools}
             | {"exec_command", "write_stdin"}
-            | ({"apply_patch", "view_image"} if role in ("CORE", "BREACH") else set())
+            | ({"view_image"} if role in ("CORE", "BREACH") else set())
         )
         section = re.search(
             r"\nTOOLS:\n(.*?)\n</execution_guidelines>",
@@ -1110,6 +1112,8 @@ def test_full_mission_tools_match_prompt_listed_tools_across_all_roles() -> None
             listed = set(re.findall(r"`([a-z][a-z0-9_]+)`", section.group(1)))
             assert listed, f"No tools parsed for {role}"
             assert listed <= real_tools, f"{role} phantom tools: {listed - real_tools}"
+            assert "apply_patch" not in listed
+            assert "view_image" in listed
 
         assert len(agent.instructions) < max_chars_by_role[role], (
             f"{role} full-mission prompt too large: {len(agent.instructions)}"
@@ -1341,10 +1345,17 @@ def test_mend_gate_isolation_and_secret_redaction_rules() -> None:
 
     _, mend_body = load_skill_content("analysis/mend_remediation", "MEND")
     assert "already in context" in mend_body
+    assert "skipped_checks" in mend_body
 
     _, gate_body = load_skill_content("analysis/gate_review", "GATE")
     assert "plaintext credentials" in gate_body
+    assert "README.md" in gate_body
     assert "submit_gate_verdict" in gate_body
+
+    _, py_body = load_skill_content("tooling/python", "BREACH")
+    assert "/tmp/poc_<task-id>.py" in py_body
+    assert "exec_command" in py_body
+    assert "request_id" in py_body
 
     _, sast_body = load_skill_content("custom/source_aware_sast", "BREACH")
     assert "--skip-version-check --disable-telemetry" in sast_body
