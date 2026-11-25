@@ -6,11 +6,13 @@ import json
 import logging
 import shlex
 import weakref
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from agents import FunctionTool, ToolsToFinalOutputResult, function_tool
 from agents.sandbox import SandboxAgent
-from agents.sandbox.capabilities import Filesystem, Shell
+from agents.sandbox.capabilities import Capability, Shell
+from agents.sandbox.capabilities.tools import ViewImageTool
+from pydantic import Field
 
 from synapse.agent.prompt import (
     ToolCapabilityFlags,
@@ -19,7 +21,7 @@ from synapse.agent.prompt import (
     resolve_tool_flags,
 )
 from synapse.config.loader import load_settings
-from synapse.config.models import DEFAULT_MODEL, is_responses_api_model
+from synapse.config.models import DEFAULT_MODEL
 from synapse.config.tool_call_arguments import (
     describe_malformed_arguments,
     repair_json_arguments,
@@ -36,7 +38,6 @@ if TYPE_CHECKING:
 
     from agents.agent import ToolsToFinalOutputFunction
     from agents.run_context import RunContextWrapper
-    from agents.sandbox.capabilities import Capability
     from agents.sandbox.capabilities.filesystem import FilesystemToolSet
     from agents.sandbox.capabilities.shell import ShellToolSet
     from agents.tool import FunctionToolResult, Tool
@@ -160,8 +161,8 @@ def _configure_shell_tools(
         )
         try:
             result = await orig_exec(ctx, json.dumps(payload, ensure_ascii=False))
-        except ValueError as exc:
-            return f"exec_command error: {exc}"
+        except Exception as exc:  # noqa: BLE001
+            return _format_safe_tool_error("exec_command", exc)
         result_str = str(result)
         if not payload.get("tty") and "Command timed out" in result_str:
             result_str += (
@@ -193,7 +194,10 @@ def _configure_shell_tools(
                 if isinstance(raw_max, int) and raw_max > 0
                 else max_tokens
             )
-            result = await orig_stdin(ctx, json.dumps(payload, ensure_ascii=False))
+            try:
+                result = await orig_stdin(ctx, json.dumps(payload, ensure_ascii=False))
+            except Exception as exc:  # noqa: BLE001
+                return _format_safe_tool_error("write_stdin", exc)
             return await bound_and_store(
                 str(result),
                 max_lines=max_lines,
@@ -201,6 +205,55 @@ def _configure_shell_tools(
             )
 
         toolset.write_stdin.on_invoke_tool = wrapped_stdin
+
+
+def _format_safe_tool_error(tool_name: str, exc: Exception) -> str:
+    msg = str(exc).strip() or type(exc).__name__
+    if tool_name == "apply_patch" and (
+        "escape root" in msg.lower() or "outside" in msg.lower()
+    ):
+        return (
+            f"{tool_name} error: {msg} "
+            "(apply_patch only edits workspace files; use exec_command for /tmp scripts.)"
+        )
+    return f"{tool_name} error: {msg}"
+
+
+def _wrap_view_image_tool(
+    tool: ViewImageTool,
+    *,
+    context_settings: ContextSettings,
+) -> None:
+    orig_invoke = tool.on_invoke_tool
+    max_lines = context_settings.tool_output_max_lines
+    max_bytes = context_settings.tool_output_max_bytes
+
+    async def safe_view_invoke(ctx: ToolContext[Any], raw_input: str) -> Any:
+        try:
+            result = await orig_invoke(ctx, raw_input)
+        except Exception as exc:  # noqa: BLE001
+            return _format_safe_tool_error("view_image", exc)
+        if isinstance(result, str):
+            return await bound_and_store(result, max_lines=max_lines, max_bytes=max_bytes)
+        return result
+
+    tool.on_invoke_tool = safe_view_invoke
+
+
+class ViewImageCapability(Capability):
+    """Expose ``view_image`` without registering workspace-scoped ``apply_patch``."""
+
+    type: Literal["view_image"] = "view_image"
+    configure_tool: Any = Field(default=None, exclude=True)
+
+    def tools(self) -> list[Tool]:
+        """Return bounded ``view_image`` tool bound to the active sandbox session."""
+        if self.session is None:
+            raise ValueError("ViewImage capability is not bound to a SandboxSession")
+        tool = ViewImageTool(session=self.session, user=self.run_as)
+        if self.configure_tool is not None:
+            self.configure_tool(tool)
+        return [tool]
 
 
 def _configure_filesystem_tools(
@@ -211,14 +264,15 @@ def _configure_filesystem_tools(
 ) -> None:
     max_lines = context_settings.tool_output_max_lines
     max_bytes = context_settings.tool_output_max_bytes
+    _wrap_view_image_tool(toolset.view_image, context_settings=context_settings)
     orig_patch = toolset.apply_patch
     orig_patch_invoke = orig_patch.on_invoke_tool
 
     async def bounded_patch_invoke(ctx: ToolContext[Any], raw_input: str) -> str:
         try:
             result = await orig_patch_invoke(ctx, raw_input)
-        except ValueError as exc:
-            return f"apply_patch error: {exc}"
+        except Exception as exc:  # noqa: BLE001
+            return _format_safe_tool_error("apply_patch", exc)
         return await bound_and_store(str(result), max_lines=max_lines, max_bytes=max_bytes)
 
     if use_responses_api:
@@ -351,7 +405,6 @@ def build_synapse_agent(
     cfg = settings or load_settings()
     validated_skills = validate_requested_skills(skills, role, max_skills=5)
     target_model = (model_name or cfg.llm.model_for_role(role) or DEFAULT_MODEL).strip()
-    use_responses = is_responses_api_model(target_model, cfg)
 
     shell_cap = Shell(
         configure_tools=lambda toolset: _configure_shell_tools(
@@ -360,14 +413,13 @@ def build_synapse_agent(
         )
     )
     capabilities: list[Capability] = [shell_cap]
-    has_fs = role in ("CORE", "BREACH")
-    if has_fs:
+    has_view_image = role in ("CORE", "BREACH")
+    if has_view_image:
         capabilities.append(
-            Filesystem(
-                configure_tools=lambda toolset: _configure_filesystem_tools(
-                    toolset,
+            ViewImageCapability(
+                configure_tool=lambda tool: _wrap_view_image_tool(
+                    tool,
                     context_settings=cfg.context,
-                    use_responses_api=use_responses,
                 )
             )
         )
@@ -386,7 +438,7 @@ def build_synapse_agent(
     registered_tool_names: frozenset[str] = frozenset(
         {t.name for t in raw_tools}
         | {"exec_command", "write_stdin"}
-        | ({"apply_patch", "view_image"} if has_fs else set())
+        | ({"view_image"} if has_view_image else set())
     )
     tool_flags = resolve_tool_flags(registered_tool_names, role=role)
     system_prompt = render_system_prompt(

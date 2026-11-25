@@ -348,8 +348,9 @@ class AgentCoordinator:
         status: AgentStatus,
         summary: str | None = None,
         error: str | None = None,
+        emit_event: bool = True,
     ) -> None:
-        """Persist terminal status, summary, and lifecycle event for the root agent."""
+        """Persist terminal status, summary, and optional lifecycle event for the root agent."""
         ev_meta: tuple[str, str, str] | None = None
         with self._lock:
             if not self._root_id:
@@ -365,7 +366,12 @@ class AgentCoordinator:
             self._persist_locked()
             ev_meta = (node.agent_id, node.name, node.role)
 
-        if ev_meta is not None and self.event_bus is not None and not self.event_bus.is_closed:
+        if (
+            emit_event
+            and ev_meta is not None
+            and self.event_bus is not None
+            and not self.event_bus.is_closed
+        ):
             self.event_bus.emit(
                 "agent_lifecycle",
                 agent_id=ev_meta[0],

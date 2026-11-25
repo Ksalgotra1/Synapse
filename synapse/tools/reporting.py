@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -31,6 +32,63 @@ logger = logging.getLogger(__name__)
 
 ConfidenceLevel = Literal["high", "medium", "low"]
 ReachabilityVerdict = Literal["reachable", "not_reachable", "not_applicable"]
+_CWE_ID_RE = re.compile(r"^(?:CWE[-_\s]?)?(\d{1,5})$", re.IGNORECASE)
+
+
+def _normalize_cwe(raw_cwe: str | None) -> str | None:
+    """Normalize optional CWE IDs to ``CWE-<num>`` and raise ``ValueError`` on invalid text."""
+    cleaned = clean_optional(raw_cwe)
+    if cleaned is None:
+        return None
+    match = _CWE_ID_RE.fullmatch(cleaned.strip())
+    if match is None or int(match.group(1)) <= 0:
+        raise ValueError(
+            f"Invalid cwe {cleaned!r}: expected numeric CWE identifier like 'CWE-89' (or omit)."
+        )
+    return f"CWE-{int(match.group(1))}"
+
+
+def _build_text_patch(
+    *,
+    cwe: str | None,
+    fields: tuple[tuple[str, str | None], ...],
+) -> dict[str, Any]:
+    patch: dict[str, Any] = {}
+    if cwe is not None:
+        clean_cwe = _normalize_cwe(cwe)
+        if clean_cwe is not None:
+            patch["cwe"] = clean_cwe
+    for key, val in fields:
+        cleaned = clean_optional(val)
+        if cleaned is not None:
+            patch[key] = cleaned
+    return patch
+
+
+def _validate_update_locations(
+    *,
+    state: ReportState,
+    report_id: str,
+    existing: Mapping[str, Any],
+    code_locations: list[CodeLocationInput],
+    fix_verification: str | None,
+) -> list[dict[str, Any]]:
+    validated_locs = _locations_to_dicts(code_locations)
+    if _has_fix_hunks(validated_locs):
+        resolved_verif = clean_optional(fix_verification) or clean_optional(
+            existing.get("fix_verification")
+        )
+        if not resolved_verif:
+            raise ValueError(
+                "Attaching fix_before/fix_after requires non-empty fix_verification detailing "
+                "lint/test checks, replay output, diff SHA-256, and GATE reviewer ID."
+            )
+        if not state.has_gate_approval(report_id.strip()):
+            raise ValueError(
+                f"Cannot attach fix hunks to {report_id.strip()}: no approved GATE "
+                "verdict recorded for this finding."
+            )
+    return validated_locs
 
 
 class FindingCodeLocationInput(BaseModel):
@@ -258,6 +316,7 @@ async def create_vulnerability_report(
 
     try:
         validated_locs = _locations_to_dicts(code_locations)
+        clean_cwe = _normalize_cwe(cwe)
     except (TypeError, ValueError) as exc:
         return _json_err(str(exc))
 
@@ -303,7 +362,7 @@ async def create_vulnerability_report(
         "confidence_rationale": confidence_rationale.strip(),
         "severity_change_conditions": severity_change_conditions.strip(),
         "http_exchange_ids": verified_ids,
-        "cwe": clean_optional(cwe),
+        "cwe": clean_cwe,
         "endpoint": clean_ep,
         "method": clean_method,
         "code_locations": validated_locs,
@@ -395,6 +454,7 @@ async def create_dependency_report(
     try:
         norm_manifest = normalize_repo_relative_path(manifest_path)
         validated_locs = _locations_to_dicts(code_locations)
+        clean_cwe = _normalize_cwe(cwe)
     except (TypeError, ValueError) as exc:
         return _json_err(str(exc))
 
@@ -433,7 +493,7 @@ async def create_dependency_report(
         "dependency_path": clean_optional(dependency_path),
         "advisory_url": clean_optional(advisory_url),
         "contextual_cvss_reasoning": clean_optional(contextual_cvss_reasoning),
-        "cwe": clean_optional(cwe),
+        "cwe": clean_cwe,
         "code_locations": validated_locs,
     }
 
@@ -495,26 +555,38 @@ async def update_vulnerability_report(
     patch: dict[str, Any] = {}
     warnings: list[str] = []
 
-    if code_locations is not None:
-        try:
-            validated_locs = _locations_to_dicts(code_locations)
-        except (TypeError, ValueError) as exc:
-            return _json_err(str(exc))
-        if _has_fix_hunks(validated_locs):
-            resolved_verif = clean_optional(fix_verification) or clean_optional(
-                existing.get("fix_verification")
+    try:
+        if code_locations is not None:
+            patch["code_locations"] = _validate_update_locations(
+                state=state,
+                report_id=report_id,
+                existing=existing,
+                code_locations=code_locations,
+                fix_verification=fix_verification,
             )
-            if not resolved_verif:
-                return _json_err(
-                    "Attaching fix_before/fix_after requires non-empty fix_verification detailing "
-                    "lint/test checks, replay output, diff SHA-256, and GATE reviewer ID."
-                )
-            if not state.has_gate_approval(report_id.strip()):
-                return _json_err(
-                    f"Cannot attach fix hunks to {report_id.strip()}: no approved GATE "
-                    "verdict recorded for this finding."
-                )
-        patch["code_locations"] = validated_locs
+        patch.update(
+            _build_text_patch(
+                cwe=cwe,
+                fields=(
+                    ("title", title),
+                    ("description", description),
+                    ("impact", impact),
+                    ("technical_analysis", technical_analysis),
+                    ("poc_description", poc_description),
+                    ("poc_script_code", poc_script_code),
+                    ("remediation_steps", remediation_steps),
+                    ("counterevidence", counterevidence),
+                    ("confidence_rationale", confidence_rationale),
+                    ("severity_change_conditions", severity_change_conditions),
+                    ("endpoint", endpoint),
+                    ("method", method),
+                    ("fix_verification", fix_verification),
+                    ("fix_pr_body", fix_pr_body),
+                ),
+            )
+        )
+    except (TypeError, ValueError) as exc:
+        return _json_err(str(exc))
 
     if http_exchange_ids is not None:
         verified_ids, id_warnings, id_error = await _verify_http_exchange_ids(
@@ -535,27 +607,6 @@ async def update_vulnerability_report(
                 "cvss_breakdown": cvss_breakdown.model_dump(),
             }
         )
-
-    for key, val in (
-        ("title", title),
-        ("description", description),
-        ("impact", impact),
-        ("technical_analysis", technical_analysis),
-        ("poc_description", poc_description),
-        ("poc_script_code", poc_script_code),
-        ("remediation_steps", remediation_steps),
-        ("counterevidence", counterevidence),
-        ("confidence_rationale", confidence_rationale),
-        ("severity_change_conditions", severity_change_conditions),
-        ("cwe", cwe),
-        ("endpoint", endpoint),
-        ("method", method),
-        ("fix_verification", fix_verification),
-        ("fix_pr_body", fix_pr_body),
-    ):
-        cleaned = clean_optional(val)
-        if cleaned is not None:
-            patch[key] = cleaned
     if confidence is not None:
         patch["confidence"] = confidence
 

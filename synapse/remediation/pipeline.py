@@ -7,6 +7,7 @@ import contextlib
 import json
 import os
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal
@@ -46,7 +47,7 @@ from synapse.tools.threat_model import ThreatModelStore
 
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Callable, Sequence
     from pathlib import Path
 
     from agents import SQLiteSession
@@ -424,9 +425,15 @@ async def _run_harness_for_attempt(
     sandbox_session: Any,
     scratch_info: ScratchWorkspaceInfo,
     declared_checks: list[dict[str, Any]],
+    skipped_checks: Sequence[Mapping[str, Any]] | None = None,
     pre_diff_sha256: str,
     egress_client: Any,
 ) -> HarnessVerificationReport:
+    skipped_list = [
+        {"kind": str(s.get("kind") or "test"), "reason": str(s.get("reason") or "")}
+        for s in (skipped_checks or ())
+        if isinstance(s, Mapping)
+    ]
     if not declared_checks:
         return HarnessVerificationReport(
             declared_count=0,
@@ -435,6 +442,7 @@ async def _run_harness_for_attempt(
             pre_diff_sha256=pre_diff_sha256,
             post_diff_sha256=pre_diff_sha256,
             diff_unchanged=True,
+            skipped_checks=skipped_list,
         )
 
     offline_checks = [
@@ -453,6 +461,7 @@ async def _run_harness_for_attempt(
                     scratch_info,
                     offline_checks,
                     pre_diff_sha256=pre_diff_sha256,
+                    skipped_checks=skipped_list,
                 )
         else:
             offline_report = await run_harness_checks(
@@ -460,6 +469,7 @@ async def _run_harness_for_attempt(
                 scratch_info,
                 offline_checks,
                 pre_diff_sha256=pre_diff_sha256,
+                skipped_checks=skipped_list,
             )
         if not poc_checks:
             return offline_report
@@ -472,6 +482,7 @@ async def _run_harness_for_attempt(
                 post_diff_sha256=offline_report.post_diff_sha256,
                 diff_unchanged=offline_report.diff_unchanged,
                 results=list(offline_report.results),
+                skipped_checks=skipped_list,
                 diff_error=offline_report.diff_error,
             )
 
@@ -481,6 +492,7 @@ async def _run_harness_for_attempt(
         scratch_info,
         poc_checks,
         pre_diff_sha256=pre_diff_sha256,
+        skipped_checks=skipped_list,
     )
     if offline_report is None:
         return poc_report
@@ -495,6 +507,7 @@ async def _run_harness_for_attempt(
         post_diff_sha256=poc_report.post_diff_sha256,
         diff_unchanged=diff_unchanged,
         results=merged_results,
+        skipped_checks=skipped_list,
         diff_error=offline_report.diff_error or poc_report.diff_error,
     )
 
@@ -508,20 +521,31 @@ def _check_empty_or_untracked_precheck(
     pre_capture: DiffCaptureResult,
     last_attempt: RemediationAttempt | None,
     mend_summary: str,
+    prior_attempts: Sequence[RemediationAttempt] = (),
 ) -> tuple[RemediationAttempt, DiffCaptureResult, str, None] | None:
     if not pre_capture.diff_bytes.strip():
         empty_reason = (
             "Scratch diff is empty against baseline commit; remember to edit files "
             "in scratch and stage any newly created files via `git add <file>`."
         )
-        if (
-            last_attempt is not None
+        prior_sha = (
+            last_attempt.diff_sha256
+            if last_attempt is not None
             and last_attempt.diff_sha256
             and last_attempt.diff_sha256 != pre_capture.diff_sha256
-        ):
+            else next(
+                (
+                    prev.diff_sha256
+                    for prev in reversed(prior_attempts)
+                    if prev.diff_sha256 and prev.diff_sha256 != pre_capture.diff_sha256
+                ),
+                "",
+            )
+        )
+        if prior_sha:
             empty_reason = (
                 "Empty-diff regression: previous attempt had a non-empty candidate patch "
-                f"({last_attempt.diff_sha256[:12]}), but retry reverted scratch to empty. "
+                f"({prior_sha[:12]}), but retry reverted scratch to empty. "
                 "Never undo working fixes or `git rm` regression tests; refine the patch cleanly."
             )
         return _record_precheck_withhold(
@@ -567,6 +591,8 @@ async def _run_single_attempt(
     scratch_info: ScratchWorkspaceInfo,
     last_attempt: RemediationAttempt | None,
     environment_notes: Sequence[Mapping[str, Any]] | None = None,
+    prior_attempts: Sequence[RemediationAttempt] = (),
+    gate_round_alloc: Callable[[], int] | None = None,
     mend_id: str,
     mend_agent: Any,
     mend_session: SQLiteSession,
@@ -635,6 +661,7 @@ async def _run_single_attempt(
         pre_capture=pre_capture,
         last_attempt=last_attempt,
         mend_summary=mend_summary,
+        prior_attempts=prior_attempts,
     )
     if precheck_withhold is not None:
         return precheck_withhold
@@ -642,6 +669,7 @@ async def _run_single_attempt(
     await snapshot_attempt_patch(sandbox_session, scratch_info, attempt_num, pre_capture.diff_bytes)
 
     declared_checks = list(mend_ctx.extra.get("_declared_checks") or ())
+    skipped_checks = list(mend_ctx.extra.get("_skipped_checks") or ())
     if not declared_checks and getattr(cfg.remediation, "require_harness_checks", True):
         missing_checks_reason = (
             "MEND finished without declaring verification checks via `record_mend_checks`. "
@@ -668,6 +696,7 @@ async def _run_single_attempt(
             sandbox_session=sandbox_session,
             scratch_info=scratch_info,
             declared_checks=declared_checks,
+            skipped_checks=skipped_checks,
             pre_diff_sha256=pre_capture.diff_sha256,
             egress_client=egress_client,
         )
@@ -695,8 +724,9 @@ async def _run_single_attempt(
                 harness_report=harness_report,
             )
 
+        gate_round = gate_round_alloc() if gate_round_alloc is not None else attempt_num
         gate_id, parsed_verdict, gate_res = await _run_gate_once(
-            attempt=attempt_num,
+            attempt=gate_round,
             report_id=report_id,
             finding=finding,
             scratch_info=scratch_info,
@@ -741,7 +771,7 @@ async def _run_single_attempt(
         reason=effective_reason,
         scope=scope,
         reviewer_agent_id=gate_id,
-        reviewer_agent_name=f"GATE {report_id} (#{attempt_num})",
+        reviewer_agent_name=f"GATE {report_id} (#{gate_round})",
     )
     attempt_rec = RemediationAttempt(
         attempt=attempt_num,
@@ -764,6 +794,83 @@ def _load_environment_notes(run_dir: Any) -> list[dict[str, Any]]:
     return sorted(notes, key=lambda item: str(item.get("created_at") or ""))
 
 
+def _init_gate_round_allocator(
+    session_bundle: dict[str, Any],
+    report_id: str,
+) -> Callable[[], int]:
+    raw_round_map = session_bundle.get("_gate_round_counts")
+    if not isinstance(raw_round_map, dict):
+        raw_round_map = {}
+        session_bundle["_gate_round_counts"] = raw_round_map
+
+    def _alloc() -> int:
+        nxt = int(raw_round_map.get(report_id, 0)) + 1
+        raw_round_map[report_id] = nxt
+        return nxt
+
+    return _alloc
+
+
+def _record_bounce_and_should_stop(
+    last_attempt: RemediationAttempt,
+    *,
+    retries: int,
+    precheck_retries: int,
+    precheck_bounces: int,
+    gate_reviews: int,
+) -> tuple[bool, int, int]:
+    if last_attempt.gate_agent_id.startswith(("gate-precheck-", "gate-harness-")):
+        precheck_bounces += 1
+        return precheck_bounces > precheck_retries, precheck_bounces, gate_reviews
+    gate_reviews += 1
+    return gate_reviews > retries, precheck_bounces, gate_reviews
+
+
+def _finalize_approved_remediation(
+    *,
+    report_state: ReportState,
+    report_id: str,
+    scratch_info: ScratchWorkspaceInfo,
+    capture: DiffCaptureResult,
+    mend_id: str,
+    mend_summary: str,
+    last_attempt: RemediationAttempt,
+    attempts: list[RemediationAttempt],
+    attempt_num: int,
+    delta_cost: float,
+) -> RemediationResult:
+    patch_path, meta_path = persist_approved_patch(
+        report_state=report_state,
+        report_id=report_id,
+        scratch_info=scratch_info,
+        capture=capture,
+        mend_agent_id=mend_id,
+        mend_summary=mend_summary,
+        gate_agent_id=last_attempt.gate_agent_id,
+        gate_reason=last_attempt.reason,
+        gate_scope=last_attempt.scope,
+        attempts_count=attempt_num,
+        verification_checks=(
+            last_attempt.harness_report.to_dict()
+            if last_attempt.harness_report is not None
+            else None
+        ),
+    )
+    return RemediationResult(
+        report_id=report_id,
+        approved=True,
+        decision="approve",
+        diff_sha256=capture.diff_sha256,
+        patch_path=patch_path,
+        metadata_path=meta_path,
+        attempts=attempts,
+        reason=last_attempt.reason,
+        scope=last_attempt.scope,
+        reviewer_agent_id=last_attempt.gate_agent_id,
+        cost_usd=delta_cost,
+    )
+
+
 async def remediate_finding(
     report_id: str,
     *,
@@ -776,6 +883,7 @@ async def remediate_finding(
     model_name: str | None = None,
     max_turns: int = 120,
     max_gate_retries: int | None = None,
+    max_precheck_retries: int | None = None,
     provider: ModelProvider | None = None,
     key_pool: KeyPoolManager | None = None,
     ledger: TokenCostLedger | None = None,
@@ -800,8 +908,10 @@ async def remediate_finding(
     active_pool = key_pool or KeyPoolManager(cfg.llm.resolved_api_keys(effective_model))
     env_notes = _load_environment_notes(report_state.run_dir)
 
-    mounts = workspace_mounts if workspace_mounts is not None else report_state.workspace_mounts
-    workspace_subdir = resolve_workspace_subdir_for_finding(finding, mounts)
+    workspace_subdir = resolve_workspace_subdir_for_finding(
+        finding,
+        workspace_mounts if workspace_mounts is not None else report_state.workspace_mounts,
+    )
     scratch_info = await prepare_scratch_workspace(
         sandbox_session,
         report_id=report_id,
@@ -812,6 +922,12 @@ async def remediate_finding(
         if max_gate_retries is None
         else max(0, int(max_gate_retries))
     )
+    precheck_retries = (
+        cfg.remediation.max_precheck_retries
+        if max_precheck_retries is None
+        else max(0, int(max_precheck_retries))
+    )
+    alloc_gate_round = _init_gate_round_allocator(session_bundle, report_id)
     mend_tools = [
         tool
         for tool in build_mission_tools(role="MEND", single_agent=True, settings=cfg)
@@ -842,7 +958,8 @@ async def remediate_finding(
         )
 
     try:
-        for attempt_num in range(1, 2 + retries):
+        precheck_bounces, gate_reviews = 0, 0
+        for attempt_num in range(1, 2 + retries + precheck_retries):
             attempt_rec, pre_capture, mend_summary, loop_error = await _run_single_attempt(
                 attempt_num=attempt_num,
                 report_id=report_id,
@@ -850,6 +967,8 @@ async def remediate_finding(
                 scratch_info=scratch_info,
                 last_attempt=last_attempt,
                 environment_notes=env_notes,
+                prior_attempts=attempts,
+                gate_round_alloc=alloc_gate_round,
                 mend_id=mend_id,
                 mend_agent=mend_agent,
                 mend_session=mend_session,
@@ -887,36 +1006,27 @@ async def remediate_finding(
             last_attempt = attempt_rec
             attempts.append(last_attempt)
             if last_attempt.decision == "approve":
-                patch_path, meta_path = persist_approved_patch(
+                return _finalize_approved_remediation(
                     report_state=report_state,
                     report_id=report_id,
                     scratch_info=scratch_info,
                     capture=pre_capture,
-                    mend_agent_id=mend_id,
+                    mend_id=mend_id,
                     mend_summary=mend_summary,
-                    gate_agent_id=last_attempt.gate_agent_id,
-                    gate_reason=last_attempt.reason,
-                    gate_scope=last_attempt.scope,
-                    attempts_count=attempt_num,
-                    verification_checks=(
-                        last_attempt.harness_report.to_dict()
-                        if last_attempt.harness_report is not None
-                        else None
-                    ),
-                )
-                return RemediationResult(
-                    report_id=report_id,
-                    approved=True,
-                    decision="approve",
-                    diff_sha256=pre_capture.diff_sha256,
-                    patch_path=patch_path,
-                    metadata_path=meta_path,
+                    last_attempt=last_attempt,
                     attempts=attempts,
-                    reason=last_attempt.reason,
-                    scope=last_attempt.scope,
-                    reviewer_agent_id=last_attempt.gate_agent_id,
-                    cost_usd=delta_cost,
+                    attempt_num=attempt_num,
+                    delta_cost=delta_cost,
                 )
+            should_stop, precheck_bounces, gate_reviews = _record_bounce_and_should_stop(
+                last_attempt,
+                retries=retries,
+                precheck_retries=precheck_retries,
+                precheck_bounces=precheck_bounces,
+                gate_reviews=gate_reviews,
+            )
+            if should_stop:
+                break
 
         assert last_attempt is not None
         return RemediationResult(

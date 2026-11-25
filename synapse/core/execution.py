@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from agents import RunConfig, Runner, SQLiteSession
-from agents.exceptions import ModelRefusalError
+from agents.exceptions import ModelBehaviorError, ModelRefusalError, ToolTimeoutError, UserError
 from agents.items import MessageOutputItem, ToolCallItem, ToolCallOutputItem
 from agents.run_config import CallModelData, ModelInputData
 from agents.sandbox import SandboxRunConfig
@@ -118,6 +118,12 @@ class AgentRunContext:
     loaded_skills: set[str] = field(default_factory=set)
     tool_flags: dict[str, bool] = field(default_factory=dict)
     extra: dict[str, Any] = field(default_factory=dict)
+    _agent_requests: int = field(default=0, init=False, repr=False)
+    _agent_input_tokens: int = field(default=0, init=False, repr=False)
+    _agent_cached_input_tokens: int = field(default=0, init=False, repr=False)
+    _agent_output_tokens: int = field(default=0, init=False, repr=False)
+    _agent_reasoning_tokens: int = field(default=0, init=False, repr=False)
+    _agent_cost_usd: float = field(default=0.0, init=False, repr=False)
 
     def to_tool_context(self) -> dict[str, Any]:
         """Return mapping exposed to ``@function_tool`` functions via ``ctx.context``."""
@@ -282,6 +288,12 @@ def _record_completed_usage(
             output_tokens=out_tokens,
             reasoning_tokens=reason_tokens,
         )
+    ctx._agent_requests += 1
+    ctx._agent_input_tokens += in_tokens
+    ctx._agent_cached_input_tokens += cached_tokens
+    ctx._agent_output_tokens += out_tokens
+    ctx._agent_reasoning_tokens += reason_tokens
+    ctx._agent_cost_usd += cost
     if ctx.request_logger is not None:
         ctx.request_logger.log(
             agent_id=ctx.agent_id,
@@ -365,16 +377,13 @@ async def _rewrite_session_neutral(sqlite_session: SQLiteSession) -> None:
 
 
 def _snapshot_metrics(ctx: AgentRunContext) -> tuple[int, int, int, int, int, float]:
-    if ctx.ledger is None:
-        return 0, 0, 0, 0, 0, 0.0
-    snap = ctx.ledger.snapshot()
     return (
-        snap.requests,
-        snap.input_tokens,
-        snap.cached_input_tokens,
-        snap.output_tokens,
-        snap.reasoning_tokens,
-        snap.total_cost_usd,
+        ctx._agent_requests,
+        ctx._agent_input_tokens,
+        ctx._agent_cached_input_tokens,
+        ctx._agent_output_tokens,
+        ctx._agent_reasoning_tokens,
+        round(ctx._agent_cost_usd, 6),
     )
 
 
@@ -545,8 +554,12 @@ async def _drain_stream_events(
     run_ctx: AgentRunContext,
     model_name: str,
     call_id_to_name: dict[str, str],
-    turn_started: float,
+    turn_started: float | None = None,
+    turn_clock: list[float] | None = None,
 ) -> bool:
+    clock = turn_clock if turn_clock is not None else [
+        time.monotonic() if turn_started is None else turn_started
+    ]
     finish_confirmed = False
     async for stream_event in stream_res.stream_events():
         if isinstance(stream_event, RawResponsesStreamEvent):
@@ -564,9 +577,9 @@ async def _drain_stream_events(
                     run_ctx,
                     stream_event,
                     model_name=model_name,
-                    started_at=turn_started,
+                    started_at=clock[0],
                 )
-                turn_started = time.monotonic()
+                clock[0] = time.monotonic()
         elif isinstance(stream_event, RunItemStreamEvent):
             _dispatch_run_item_event(
                 stream_event,
@@ -634,6 +647,7 @@ _PERSISTENT_TOOL_CTX_KEYS: tuple[str, ...] = (
     "_gate_verdict",
     "_finish_summary",
     "_declared_checks",
+    "_skipped_checks",
     "_hook_state",
     LLM_TURN_KEY,
     "_last_reports_seen_ids",
@@ -691,7 +705,8 @@ async def _stream_single_attempt(
     max_turns: int,
     model_name: str,
     call_id_to_name: dict[str, str],
-    turn_started: float,
+    turn_started: float | None = None,
+    turn_clock: list[float] | None = None,
     hooks: UsageBudgetHooks | None = None,
 ) -> tuple[Any, bool]:
     """Run one streamed Runner execution and forward reasoning/tool/usage events."""
@@ -724,6 +739,7 @@ async def _stream_single_attempt(
                 model_name=model_name,
                 call_id_to_name=call_id_to_name,
                 turn_started=turn_started,
+                turn_clock=turn_clock,
             )
         except asyncio.CancelledError:
             if not is_preempted():
@@ -875,7 +891,7 @@ async def _run_with_transient_retries(
     last_error: str | None = None
 
     for attempt in range(1, _MAX_TRANSIENT_ATTEMPTS + 1):
-        turn_started = time.monotonic()
+        turn_clock = [time.monotonic()]
         if sqlite_session is not None:
             max_imgs = 0 if not run_ctx.supports_images else cfg.runtime.max_context_images
             await scrub_context_images(sqlite_session, max_images=max_imgs)
@@ -900,7 +916,7 @@ async def _run_with_transient_retries(
                 max_turns=max_turns,
                 model_name=model_name,
                 call_id_to_name=call_id_to_name,
-                turn_started=turn_started,
+                turn_clock=turn_clock,
                 hooks=hooks,
             )
         except (
@@ -914,12 +930,13 @@ async def _run_with_transient_retries(
         except Exception as exc:
             err_msg = failure_text(exc)
             last_error = err_msg
-            if run_ctx.request_logger is not None:
+            is_local_runner_err = isinstance(exc, (ModelBehaviorError, ToolTimeoutError, UserError))
+            if run_ctx.request_logger is not None and not is_local_runner_err:
                 run_ctx.request_logger.log(
                     agent_id=run_ctx.agent_id,
                     role=run_ctx.role,
                     model=model_name,
-                    latency_ms=(time.monotonic() - turn_started) * 1000.0,
+                    latency_ms=(time.monotonic() - turn_clock[0]) * 1000.0,
                     status="error",
                     error=err_msg,
                 )

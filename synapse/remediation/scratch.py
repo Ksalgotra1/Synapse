@@ -256,8 +256,11 @@ async def _copy_tree_excluding_git(
     await _run_exec(sandbox_session, "mkdir", "-p", dest_dir)
     q_src = shlex.quote(src_dir)
     q_dst = shlex.quote(dest_dir)
-    script = f"tar -C {q_src} --exclude=.git -cf - . | tar -C {q_dst} -xf -"
-    await _run_exec(sandbox_session, "sh", "-c", script, timeout=120.0)
+    script = (
+        f"set -o pipefail; [ -d {q_src} ] && "
+        f"tar -C {q_src} --exclude=.git -cf - . | tar -C {q_dst} -xf -"
+    )
+    await _run_exec(sandbox_session, "bash", "-c", script, timeout=120.0)
 
 
 _APPLY_DIRTY_DIFF_SCRIPT = """

@@ -73,7 +73,7 @@ Available helpers:
 
 - `list_requests(httpql_filter=, first=50, after=, sort_by=, sort_order=, scope_id=)` returns a cursor-paginated Caido SDK `Connection`.
 - `view_request(request_id, part="request")` returns a Caido SDK request object with `.request.raw` / `.response.raw` bytes.
-- `repeat_request(request_id, modifications={...})` replays a captured request after modifying `url`, `method`, `params`, `headers`, `body`, or `cookies` and returns `{"session_id", "status", "error", "elapsed_ms", "response_raw"}`.
+- `repeat_request(request_id, modifications={...})` replays a captured request after modifying `url`, `method`, `params`, `headers`, `body`, or `cookies` and returns `{"session_id", "status", "error", "elapsed_ms", "response_raw"}` (first argument is `request_id`, NOT `id`).
 - `parse_raw_response(raw_bytes)` decodes `response_raw` into `status_code`, `length`, `headers`, and bounded `body`.
 - `list_sitemap(scope_id=, parent_id=, depth="DIRECT", page=1)` walks Caido's request-tree view of the discovered surface. Omit `parent_id` for root domains; pass an entry id with `depth="DIRECT"` or `"ALL"` to drill in.
 - `view_sitemap_entry(entry_id)` returns one entry plus its 30 most recent related requests.
@@ -91,9 +91,9 @@ automatically, so it shows up in `list_requests` and you can use
 For iterative exploit work, put code in a file:
 
 ```text
-1. Create or edit a task-unique script (e.g. `poc_<task-id>.py`, so it can't
-   clobber a project file or another agent's script){% if filesystem_tools %} with `apply_patch`{% else %} via `exec_command` (`Path.write_text(...)`){% endif %}.
-2. Run it with `exec_command`: `python3 poc_<task-id>.py`.
+1. Create or edit a task-unique script under `/tmp/` (e.g. `/tmp/poc_<task-id>.py`, so it can't
+   clobber a project file or another agent's script){% if filesystem_tools %} with `apply_patch` (workspace files only) or `exec_command` (for `/tmp/`){% else %} via `exec_command` (`cat <<'EOF' > /tmp/poc_<task-id>.py` or `Path.write_text(...)`){% endif %}.
+2. Run it with `exec_command`: `python3 /tmp/poc_<task-id>.py`.
 3. Edit and rerun until the proof-of-concept is reliable.
 ```
 

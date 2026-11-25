@@ -9,6 +9,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from synapse.utils.redaction import redact_text
+from synapse.utils.secret_files import append_secret_line
+
 
 if TYPE_CHECKING:
     from synapse.config.settings import LlmSettings
@@ -159,10 +162,10 @@ class RequestLogger:
             "cost_usd": round(cost_usd, 6),
         }
         if error:
-            entry["error"] = error
+            entry["error"] = redact_text(error)
         line = json.dumps(entry, ensure_ascii=False)
-        with self._lock, self._path.open("a", encoding="utf-8") as fh:
-            fh.write(f"{line}\n")
+        with self._lock:
+            append_secret_line(self._path, f"{line}\n")
         return entry
 
     def snapshot_summary(self, ledger: TokenCostLedger) -> dict[str, Any]:

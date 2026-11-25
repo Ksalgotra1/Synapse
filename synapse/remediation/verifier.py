@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shlex
 import time
 from collections.abc import Mapping
@@ -31,7 +32,12 @@ _CHECK_KINDS: dict[str, CheckKind] = {
     "poc_replay": "poc_replay",
 }
 _MAX_DECLARED_CHECKS = 8
+_MAX_SKIPPED_CHECKS = 8
 _DEFAULT_TAIL_CHARS = 4_000
+_NON_COMMAND_PROSE_RE = re.compile(
+    r"^\s*(?:not\s+run\b|n/?a\b|none\b|skipped?\b|unavailable\b|not\s+configured\b)",
+    re.IGNORECASE,
+)
 
 
 class DeclaredCheckInput(BaseModel):
@@ -41,6 +47,13 @@ class DeclaredCheckInput(BaseModel):
     command: str = Field(..., min_length=1, max_length=2000)
     description: str = ""
     timeout_s: int = Field(default=120, ge=5, le=300)
+
+
+class SkippedCheckInput(BaseModel):
+    """Verification category intentionally skipped with a concrete reason."""
+
+    kind: CheckKind
+    reason: str = Field(..., min_length=3, max_length=500)
 
 
 @dataclass(frozen=True)
@@ -83,6 +96,7 @@ class HarnessVerificationReport:
     post_diff_sha256: str
     diff_unchanged: bool
     results: list[CheckExecutionResult] = field(default_factory=list)
+    skipped_checks: list[dict[str, str]] = field(default_factory=list)
     diff_error: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -96,15 +110,28 @@ class HarnessVerificationReport:
             "diff_unchanged": self.diff_unchanged,
             "diff_error": self.diff_error,
             "results": [item.to_dict() for item in self.results],
+            "skipped_checks": [dict(item) for item in self.skipped_checks],
         }
 
     def format_for_gate(self) -> str:
         """Format trusted harness output for inclusion inside ``GATE`` prompts."""
         if self.declared_count == 0:
-            return (
+            base = (
                 "No verification commands were declared by MEND via `record_mend_checks`.\n"
                 "Inspect MEND's prose check log critically against actual scratch files."
             )
+            if not self.skipped_checks:
+                return base
+            skipped_lines = [
+                base,
+                "",
+                "Skipped Checks (unconfigured/not applicable per MEND):",
+                *[
+                    f"- {item.get('kind', 'test')}: {item.get('reason', '')}"
+                    for item in self.skipped_checks
+                ],
+            ]
+            return "\n".join(skipped_lines)
         lines = [
             f"Declared Checks Executed by Harness: {self.executed_count}/{self.declared_count}",
             f"All Declared Checks Passed: {'YES' if self.all_passed else 'NO'}",
@@ -116,6 +143,12 @@ class HarnessVerificationReport:
         ]
         if self.diff_error:
             lines.append(f"Provenance Warning: {self.diff_error}")
+        if self.skipped_checks:
+            lines.append("Skipped Checks (unconfigured/not applicable per MEND):")
+            lines.extend(
+                f"- {item.get('kind', 'test')}: {item.get('reason', '')}"
+                for item in self.skipped_checks
+            )
         for idx, res in enumerate(self.results, 1):
             badge = "PASS" if res.passed else ("TIMEOUT" if res.timed_out else "FAIL")
             desc = f" — {res.description}" if res.description else ""
@@ -146,40 +179,23 @@ def _decode_tail(raw: bytes | str | None, *, max_chars: int) -> str:
     return "... (head truncated)\n" + stripped[-max_chars:]
 
 
-@function_tool
-def record_mend_checks(
-    ctx: RunContextWrapper[Any],
-    checks: list[DeclaredCheckInput],
-) -> str:
-    """Register verification commands for the harness to re-run inside scratch before GATE."""
-    inner = ctx.context if isinstance(ctx.context, dict) else {}
-    role = str(inner.get("role") or "MEND").upper()
-    if role != "MEND":
-        return json.dumps(
-            {"success": False, "error": "record_mend_checks is restricted to the MEND role."},
-            ensure_ascii=False,
-        )
+def _normalize_declared_checks(
+    checks: Sequence[DeclaredCheckInput],
+) -> tuple[list[dict[str, Any]], str | None]:
     if not checks:
-        return json.dumps(
-            {"success": False, "error": "Provide at least one verification command."},
-            ensure_ascii=False,
-        )
+        return [], "Provide at least one runnable verification command."
     if len(checks) > _MAX_DECLARED_CHECKS:
-        return json.dumps(
-            {
-                "success": False,
-                "error": f"At most {_MAX_DECLARED_CHECKS} verification checks may be recorded.",
-            },
-            ensure_ascii=False,
-        )
-
+        return [], f"At most {_MAX_DECLARED_CHECKS} verification checks may be recorded."
     normalized: list[dict[str, Any]] = []
     for item in checks:
         cmd = item.command.strip()
         if not cmd:
-            return json.dumps(
-                {"success": False, "error": "Each declared check command must be non-empty."},
-                ensure_ascii=False,
+            return [], "Each declared check command must be non-empty."
+        if _NON_COMMAND_PROSE_RE.match(cmd) or "\n" in cmd or "\r" in cmd:
+            return [], (
+                f"Check command {cmd!r} looks like prose or multi-line text, not a "
+                "runnable single-line shell command. Move unconfigured/unrun categories "
+                "to `skipped_checks=[{kind, reason}]` instead."
             )
         normalized.append(
             {
@@ -189,14 +205,55 @@ def record_mend_checks(
                 "timeout_s": int(item.timeout_s),
             }
         )
+    return normalized, None
+
+
+def _normalize_skipped_checks(
+    skipped_checks: Sequence[SkippedCheckInput] | None,
+) -> tuple[list[dict[str, str]], str | None]:
+    skipped_items = list(skipped_checks or ())
+    if len(skipped_items) > _MAX_SKIPPED_CHECKS:
+        return [], f"At most {_MAX_SKIPPED_CHECKS} skipped check entries may be recorded."
+    normalized_skipped: list[dict[str, str]] = []
+    for skipped in skipped_items:
+        reason_clean = skipped.reason.strip()
+        if not reason_clean:
+            return [], "Each skipped check entry requires a non-empty reason."
+        normalized_skipped.append({"kind": skipped.kind, "reason": reason_clean})
+    return normalized_skipped, None
+
+
+@function_tool
+def record_mend_checks(
+    ctx: RunContextWrapper[Any],
+    checks: list[DeclaredCheckInput],
+    skipped_checks: list[SkippedCheckInput] | None = None,
+) -> str:
+    """Register executable checks and skipped-check reasons for the GATE harness."""
+    inner = ctx.context if isinstance(ctx.context, dict) else {}
+    role = str(inner.get("role") or "MEND").upper()
+    if role != "MEND":
+        return json.dumps(
+            {"success": False, "error": "record_mend_checks is restricted to the MEND role."},
+            ensure_ascii=False,
+        )
+    normalized, err = _normalize_declared_checks(checks)
+    if err is None:
+        normalized_skipped, err = _normalize_skipped_checks(skipped_checks)
+    else:
+        normalized_skipped = []
+    if err is not None:
+        return json.dumps({"success": False, "error": err}, ensure_ascii=False)
 
     if isinstance(ctx.context, dict):
         ctx.context["_declared_checks"] = normalized
+        ctx.context["_skipped_checks"] = normalized_skipped
     return json.dumps(
         {
             "success": True,
             "recorded": len(normalized),
             "kinds": [entry["kind"] for entry in normalized],
+            "skipped": len(normalized_skipped),
         },
         ensure_ascii=False,
     )
@@ -209,8 +266,14 @@ async def run_harness_checks(
     *,
     pre_diff_sha256: str,
     max_output_chars: int = _DEFAULT_TAIL_CHARS,
+    skipped_checks: Sequence[Mapping[str, Any]] | None = None,
 ) -> HarnessVerificationReport:
     """Execute declared MEND verification commands inside scratch and verify diff immutability."""
+    skipped_list = [
+        {"kind": str(s.get("kind") or "test"), "reason": str(s.get("reason") or "")}
+        for s in (skipped_checks or ())
+        if isinstance(s, Mapping)
+    ]
     entries = [
         dict(c) for c in checks if isinstance(c, Mapping) and str(c.get("command") or "").strip()
     ]
@@ -222,6 +285,7 @@ async def run_harness_checks(
             pre_diff_sha256=pre_diff_sha256,
             post_diff_sha256=pre_diff_sha256,
             diff_unchanged=True,
+            skipped_checks=skipped_list,
         )
 
     q_scratch = shlex.quote(scratch_info.scratch_dir)
@@ -308,6 +372,7 @@ async def run_harness_checks(
         post_diff_sha256=post_capture.diff_sha256,
         diff_unchanged=diff_unchanged,
         results=results,
+        skipped_checks=skipped_list,
         diff_error=diff_err,
     )
 
@@ -317,6 +382,7 @@ __all__ = [
     "CheckKind",
     "DeclaredCheckInput",
     "HarnessVerificationReport",
+    "SkippedCheckInput",
     "record_mend_checks",
     "run_harness_checks",
 ]

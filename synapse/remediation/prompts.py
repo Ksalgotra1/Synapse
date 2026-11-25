@@ -140,9 +140,11 @@ def build_mend_prompt(
             "on an isolated port if the app boots."
         ),
         (
-            "4. Record your exact verification commands via `record_mend_checks(checks=[...])` "
-            "(lint/typecheck/test/poc_replay) so the harness independently re-runs and attests "
-            "them for GATE, then run and include output of:"
+            "4. Record ONLY real executable verification commands via "
+            "`record_mend_checks(checks=[...], skipped_checks=[...])` (passing lint, typecheck, "
+            "test, poc_replay in `checks`, and any unconfigured/unapplicable categories in "
+            "`skipped_checks` with concrete reasons — NEVER put prose like 'not run' or failing "
+            "commands in `checks`), then run and include output of:"
         ),
         f"   `git -C {scratch_info.scratch_dir} status --short`",
         (

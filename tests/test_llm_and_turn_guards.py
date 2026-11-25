@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
+    from pathlib import Path
 
 import httpx
 from agents.extensions.models.litellm_model import LitellmModel
@@ -906,3 +907,233 @@ async def test_retry_policy_fast_fails_quota_exhaustion_and_clamps_retry_after(
     assert multi_retry is True
     assert multi_pool.available_count() == 1
     assert multi_pool.lease_key() == "k2"
+
+
+def test_request_logger_uses_0600_and_redacts_errors(tmp_path: Path, monkeypatch: Any) -> None:
+    import stat
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-secret-req-log-token-99999")
+    run_dir = tmp_path / "run_req_log"
+    req_logger = RequestLogger(run_dir)
+    entry = req_logger.log(
+        agent_id="a1",
+        role="BREACH",
+        model="gpt-5",
+        latency_ms=42.5,
+        status="error",
+        error="Upstream failure with bearer sk-secret-req-log-token-99999",
+    )
+    assert "sk-secret-req-log-token-99999" not in str(entry.get("error"))
+    log_path = run_dir / "llm_requests.jsonl"
+    assert stat.S_IMODE(log_path.stat().st_mode) == 0o600
+    assert "sk-secret-req-log-token-99999" not in log_path.read_text(encoding="utf-8")
+
+
+async def test_per_agent_metrics_isolation_and_local_error_skip(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    from agents import Model, ModelProvider
+    from agents.exceptions import ModelBehaviorError
+    from openai.types.responses import ResponseOutputMessage, ResponseOutputText
+
+    from synapse.agent.factory import build_synapse_agent
+    from synapse.core.execution import AgentRunContext, _drain_stream_events, run_agent_loop
+    from synapse.server.events import MissionEventBus
+    from tests.test_event_bus_and_cli import _InMemorySandboxSession
+
+    run_dir = tmp_path / "run_metrics"
+    shared_ledger = TokenCostLedger()
+    shared_logger = RequestLogger(run_dir)
+    bus = MissionEventBus(run_dir, run_id="m-iso")
+
+    class _TwoAgentModel(Model):
+        def __init__(self, in_tok: int, out_tok: int) -> None:
+            self.in_tok = in_tok
+            self.out_tok = out_tok
+
+        async def get_response(self, *args: Any, **kwargs: Any) -> ModelResponse:  # type: ignore[override]
+            return ModelResponse(output=[], usage=Usage(), response_id="r-sync")
+
+        async def stream_response(self, *args: Any, **kwargs: Any) -> AsyncIterator[Any]:
+            msg = ResponseOutputMessage(
+                id="m_1",
+                content=[ResponseOutputText(annotations=[], text="done", type="output_text")],
+                role="assistant",
+                status="completed",
+                type="message",
+            )
+            resp = Response.model_construct(
+                id="resp_ok",
+                created_at=1.0,
+                model="gpt-5",
+                object="response",
+                output=[msg],
+                parallel_tool_calls=False,
+                tool_choice="none",
+                tools=[],
+                usage={
+                    "input_tokens": self.in_tok,
+                    "output_tokens": self.out_tok,
+                    "total_tokens": self.in_tok + self.out_tok,
+                    "input_tokens_details": {"cached_tokens": 0},
+                    "output_tokens_details": {"reasoning_tokens": 0},
+                },
+            )
+            yield ResponseCompletedEvent(
+                type="response.completed",
+                response=resp,
+                sequence_number=1,
+            )
+
+    class _PerAgentProvider(ModelProvider):
+        def get_model(self, model_name: str | None) -> Model:
+            return (
+                _TwoAgentModel(1_000_000, 0)
+                if model_name == "model-a"
+                else _TwoAgentModel(500_000, 0)
+            )
+
+    agent_a = build_synapse_agent(
+        name="AgentA", role="GATE", model_name="model-a", include_proxy_tools=False
+    )
+    agent_b = build_synapse_agent(
+        name="AgentB", role="GATE", model_name="model-b", include_proxy_tools=False
+    )
+    ctx_a = AgentRunContext(
+        run_id="m-iso",
+        run_dir=run_dir,
+        agent_id="a-1",
+        agent_name="AgentA",
+        role="GATE",
+        event_bus=bus,
+        ledger=shared_ledger,
+        request_logger=shared_logger,
+    )
+    ctx_b = AgentRunContext(
+        run_id="m-iso",
+        run_dir=run_dir,
+        agent_id="b-1",
+        agent_name="AgentB",
+        role="GATE",
+        event_bus=bus,
+        ledger=shared_ledger,
+        request_logger=shared_logger,
+    )
+    sandbox_bundle = {"session": _InMemorySandboxSession(tmp_path)}
+    res_a = await run_agent_loop(
+        agent=agent_a,
+        run_ctx=ctx_a,
+        initial_input="check",
+        session_bundle=sandbox_bundle,
+        provider=_PerAgentProvider(),
+    )
+    res_b = await run_agent_loop(
+        agent=agent_b,
+        run_ctx=ctx_b,
+        initial_input="check",
+        session_bundle=sandbox_bundle,
+        provider=_PerAgentProvider(),
+    )
+    assert res_a.requests == 1 and res_b.requests == 1
+    assert abs(res_a.cost_usd - 2.0) < 1e-6
+    assert abs(res_b.cost_usd - 1.0) < 1e-6
+    assert shared_ledger.snapshot().requests == 2
+
+    from agents.stream_events import RawResponsesStreamEvent
+
+    def _completed_evt_wrap(resp_obj: Any) -> RawResponsesStreamEvent:
+        return RawResponsesStreamEvent(
+            data=ResponseCompletedEvent(
+                type="response.completed",
+                response=resp_obj,
+                sequence_number=1,
+            )
+        )
+
+    # Turn clock resets across multiple response.completed events in one stream.
+    now = [100.0]
+    monkeypatch.setattr("synapse.core.execution.time.monotonic", lambda: now[0])
+
+    class _FakeStreamRes:
+        async def stream_events(self) -> AsyncIterator[Any]:
+            resp = Response.model_construct(
+                id="resp_clk",
+                created_at=1.0,
+                model="gpt-5",
+                object="response",
+                output=[],
+                parallel_tool_calls=False,
+                tool_choice="none",
+                tools=[],
+                usage={
+                    "input_tokens": 10,
+                    "output_tokens": 5,
+                    "total_tokens": 15,
+                    "input_tokens_details": {"cached_tokens": 0},
+                    "output_tokens_details": {"reasoning_tokens": 0},
+                },
+            )
+            now[0] = 105.0
+            yield _completed_evt_wrap(resp)
+            now[0] = 107.0
+            yield _completed_evt_wrap(resp)
+
+    clk_dir = tmp_path / "run_clk"
+    clk_logger = RequestLogger(clk_dir)
+    clk_ctx = AgentRunContext(
+        run_id="clk",
+        run_dir=clk_dir,
+        agent_id="c1",
+        agent_name="Clk",
+        role="BREACH",
+        request_logger=clk_logger,
+    )
+    clock = [100.0]
+    await _drain_stream_events(
+        _FakeStreamRes(),
+        run_ctx=clk_ctx,
+        model_name="gpt-5",
+        call_id_to_name={},
+        turn_clock=clock,
+    )
+    logged_lines = [
+        json.loads(ln)
+        for ln in (clk_dir / "llm_requests.jsonl").read_text(encoding="utf-8").splitlines()
+        if ln.strip()
+    ]
+    assert [ln["latency_ms"] for ln in logged_lines] == [5000.0, 2000.0]
+
+    # Local ModelBehaviorError must not be recorded as a failed LLM API call.
+    class _BrokenToolModel(Model):
+        async def get_response(self, *args: Any, **kwargs: Any) -> ModelResponse:  # type: ignore[override]
+            return ModelResponse(output=[], usage=Usage(), response_id="r-err")
+
+        async def stream_response(self, *args: Any, **kwargs: Any) -> AsyncIterator[Any]:
+            raise ModelBehaviorError("bad local tool args")
+            yield  # pragma: no cover
+
+    class _ErrProvider(ModelProvider):
+        def get_model(self, model_name: str | None) -> Model:
+            return _BrokenToolModel()
+
+    err_dir = tmp_path / "run_local_err"
+    err_logger = RequestLogger(err_dir)
+    err_ctx = AgentRunContext(
+        run_id="le",
+        run_dir=err_dir,
+        agent_id="e1",
+        agent_name="ErrAgent",
+        role="GATE",
+        request_logger=err_logger,
+    )
+    err_res = await run_agent_loop(
+        agent=agent_b,
+        run_ctx=err_ctx,
+        initial_input="check",
+        session_bundle=sandbox_bundle,
+        provider=_ErrProvider(),
+    )
+    bus.close()
+    assert err_res.status == "failed"
+    assert not (err_dir / "llm_requests.jsonl").exists()

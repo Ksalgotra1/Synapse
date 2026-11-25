@@ -66,7 +66,7 @@ class ToolCapabilityFlags:
     """Boolean prompt/skill capability flags derived from actually registered tools."""
 
     has_shell: bool = True
-    has_filesystem: bool = True
+    has_filesystem: bool = False
     has_view_image: bool = True
     has_proxy: bool = True
     has_agent_graph: bool = False
@@ -111,11 +111,10 @@ def resolve_tool_flags(
 ) -> ToolCapabilityFlags:
     """Derive ``ToolCapabilityFlags`` from registered tool names or default core capabilities."""
     if available_tools is None:
-        has_fs = role in ("CORE", "BREACH")
         return ToolCapabilityFlags(
             has_shell=True,
-            has_filesystem=has_fs,
-            has_view_image=has_fs,
+            has_filesystem=False,
+            has_view_image=role in ("CORE", "BREACH"),
             has_proxy=True,
             has_coverage=bool(coverage_tools) if coverage_tools is not None else False,
         )
