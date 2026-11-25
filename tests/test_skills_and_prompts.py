@@ -536,10 +536,11 @@ async def test_load_skill_batch_deduplication_resources_and_role_enforcement() -
         ),
         ("c-leg", json.dumps({"skill_name": "xxe"}), ["vulnerabilities/xxe"]),
     ):
+        case_ctx: dict[str, object] = {"role": "BREACH", "preloaded_skills": set(preloaded)}
         res = json.loads(
             await load_skill.on_invoke_tool(
                 ToolContext(
-                    context=shared_ctx,
+                    context=case_ctx,
                     tool_name="load_skill",
                     tool_call_id=tool_id,
                     tool_arguments=raw_args,
@@ -549,6 +550,46 @@ async def test_load_skill_batch_deduplication_resources_and_role_enforcement() -
         )
         assert res["success"] is True
         assert [r["skill"] for r in res["results"]] == expected_names
+
+    # 3b. Cumulative dynamic cap (5) excludes preloaded skills & Level-3 resources.
+    fill_args = json.dumps({"skills": ["xss", "ssti", "rce"]})
+    fill_res = json.loads(
+        await load_skill.on_invoke_tool(
+            ToolContext(
+                context=shared_ctx,
+                tool_name="load_skill",
+                tool_call_id="c-fill-5",
+                tool_arguments=fill_args,
+            ),
+            fill_args,
+        )
+    )
+    assert fill_res["success"] is True
+
+    sixth_args = json.dumps({"skills": ["xxe"]})
+    sixth_res = json.loads(
+        await load_skill.on_invoke_tool(
+            ToolContext(
+                context=shared_ctx,
+                tool_name="load_skill",
+                tool_call_id="c-cap-6",
+                tool_arguments=sixth_args,
+            ),
+            sixth_args,
+        )
+    )
+    assert sixth_res["success"] is False
+    assert "Cumulative dynamic skill limit (5)" in sixth_res["error"]
+
+    from pathlib import Path
+
+    from synapse.core.execution import AgentRunContext, _seed_run_context_from_agent
+
+    seeded_ctx = AgentRunContext(
+        run_id="seed", run_dir=Path(), agent_id="b1", agent_name="B1", role="BREACH"
+    )
+    _seed_run_context_from_agent(agent, seeded_ctx)
+    assert set(seeded_ctx.extra["preloaded_skills"]) == preloaded
 
     # 4. Level-3 resource load + repeat dedup + traversal denial
     res_args = json.dumps(
@@ -1247,6 +1288,20 @@ def test_stage1_mece_and_loopback_caido_directives_are_target_agnostic() -> None
     assert "negative controls" in breach_agent.instructions
     assert "list_notes()" in breach_agent.instructions
     assert "re-delegate your own task" in breach_agent.instructions
+    assert "/home/pentester/.tree-sitter/parsers" in breach_agent.instructions
+    assert "/home/pentester/.cache/tree-sitter/lib" not in breach_agent.instructions
+    assert "`jwt_tool`" in breach_agent.instructions
+    assert "jwt_tool.py" not in breach_agent.instructions
+
+    from synapse.agent.prompt import render_scope_prompt
+
+    scope_with_mcp = render_scope_prompt(
+        targets=[{"type": "local_code", "original": "/tmp/app", "workspace_subdir": "app"}],
+        mcp_connections=[{"name": "github", "purpose": "Issue tracking"}],
+    )
+    assert "github" in scope_with_mcp
+    assert "list_mcps" not in scope_with_mcp
+    assert "search_mcp_tools" not in scope_with_mcp
 
     _, discovery_body = load_skill_content("analysis/source_aware_discovery", "BREACH")
     assert "UNION SELECT" in discovery_body

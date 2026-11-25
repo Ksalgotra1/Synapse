@@ -436,19 +436,66 @@ async def _run_harness_for_attempt(
             post_diff_sha256=pre_diff_sha256,
             diff_unchanged=True,
         )
-    if egress_client is not None:
-        async with egress_client.phase_policy(offline_policy()):
-            return await run_harness_checks(
+
+    offline_checks = [
+        c for c in declared_checks if str(c.get("kind") or "test") != "poc_replay"
+    ]
+    poc_checks = [
+        c for c in declared_checks if str(c.get("kind") or "test") == "poc_replay"
+    ]
+
+    offline_report: HarnessVerificationReport | None = None
+    if offline_checks:
+        if egress_client is not None:
+            async with egress_client.phase_policy(offline_policy()):
+                offline_report = await run_harness_checks(
+                    sandbox_session,
+                    scratch_info,
+                    offline_checks,
+                    pre_diff_sha256=pre_diff_sha256,
+                )
+        else:
+            offline_report = await run_harness_checks(
                 sandbox_session,
                 scratch_info,
-                declared_checks,
+                offline_checks,
                 pre_diff_sha256=pre_diff_sha256,
             )
-    return await run_harness_checks(
+        if not poc_checks:
+            return offline_report
+        if not offline_report.all_passed:
+            return HarnessVerificationReport(
+                declared_count=len(declared_checks),
+                executed_count=offline_report.executed_count,
+                all_passed=False,
+                pre_diff_sha256=pre_diff_sha256,
+                post_diff_sha256=offline_report.post_diff_sha256,
+                diff_unchanged=offline_report.diff_unchanged,
+                results=list(offline_report.results),
+                diff_error=offline_report.diff_error,
+            )
+
+    # Execute poc_replay under active scoped egress policy (still inside rw_gate.exclusive).
+    poc_report = await run_harness_checks(
         sandbox_session,
         scratch_info,
-        declared_checks,
+        poc_checks,
         pre_diff_sha256=pre_diff_sha256,
+    )
+    if offline_report is None:
+        return poc_report
+
+    merged_results = [*offline_report.results, *poc_report.results]
+    diff_unchanged = offline_report.diff_unchanged and poc_report.diff_unchanged
+    return HarnessVerificationReport(
+        declared_count=len(declared_checks),
+        executed_count=len(merged_results),
+        all_passed=offline_report.all_passed and poc_report.all_passed and diff_unchanged,
+        pre_diff_sha256=pre_diff_sha256,
+        post_diff_sha256=poc_report.post_diff_sha256,
+        diff_unchanged=diff_unchanged,
+        results=merged_results,
+        diff_error=offline_report.diff_error or poc_report.diff_error,
     )
 
 
@@ -668,11 +715,11 @@ async def _run_single_attempt(
             max_turns=max_turns,
             run_as=run_as,
         )
-    if gate_res.status != "completed":
-        err = gate_res.error or f"GATE terminated with status={gate_res.status}"
-        return None, pre_capture, mend_summary, err
+        if gate_res.status != "completed":
+            err = gate_res.error or f"GATE terminated with status={gate_res.status}"
+            return None, pre_capture, mend_summary, err
 
-    post_capture = await capture_scratch_diff(sandbox_session, scratch_info)
+        post_capture = await capture_scratch_diff(sandbox_session, scratch_info)
     raw_decision = str(parsed_verdict.get("decision") or "withhold").strip().lower()
     gate_sha = str(parsed_verdict.get("diff_sha256") or "").strip()
     reason = str(parsed_verdict.get("reason") or "").strip() or "No reason supplied."

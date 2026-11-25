@@ -479,39 +479,46 @@ class MissionManager:
         cfg: Settings,
         session_bundle: dict[str, Any],
     ) -> None:
-        report_state = ReportState.from_run_dir(managed.run_dir, event_bus=managed.bus)
-        has_mountable = any(
-            str(m.get("workspace_subdir") or "").strip() not in ("", "api-specs")
-            for m in report_state.workspace_mounts
-        )
-        if not has_mountable:
-            return
-        findings = report_state.list_findings()
-        rem_max_turns = min(int(req.max_turns), 120)
-        auto_pr = bool(req.auto_pr or cfg.remediation.auto_pr)
-        for item in findings:
-            rid = str(item.get("report_id") or "")
-            if not rid:
-                continue
-            res = await remediate_finding(
-                rid,
-                report_state=report_state,
-                session_bundle=session_bundle,
-                settings=cfg,
-                event_bus=managed.bus,
-                model_name=req.model,
-                max_turns=rem_max_turns,
-                max_gate_retries=req.max_gate_retries,
-                provider=self._provider,
-                ledger=managed.handle.ledger,
+        lock = self._remediation_locks.setdefault(managed.mission_id, asyncio.Lock())
+        async with lock:
+            report_state = (
+                managed.handle.report_state
+                if managed.handle.report_state is not None
+                else ReportState.from_run_dir(managed.run_dir, event_bus=managed.bus)
             )
-            if res.approved and auto_pr:
-                await self._maybe_stage_or_publish_pr_after_remediate(
+            report_state.event_bus = managed.bus
+            has_mountable = any(
+                str(m.get("workspace_subdir") or "").strip() not in ("", "api-specs")
+                for m in report_state.workspace_mounts
+            )
+            if not has_mountable:
+                return
+            findings = report_state.list_findings()
+            rem_max_turns = min(int(req.max_turns), 120)
+            auto_pr = bool(req.auto_pr or cfg.remediation.auto_pr)
+            for item in findings:
+                rid = str(item.get("report_id") or "")
+                if not rid:
+                    continue
+                res = await remediate_finding(
+                    rid,
                     report_state=report_state,
-                    report_id=rid,
-                    cfg=cfg,
-                    draft=req.draft_pr,
+                    session_bundle=session_bundle,
+                    settings=cfg,
+                    event_bus=managed.bus,
+                    model_name=req.model,
+                    max_turns=rem_max_turns,
+                    max_gate_retries=req.max_gate_retries,
+                    provider=self._provider,
+                    ledger=managed.handle.ledger,
                 )
+                if res.approved and auto_pr:
+                    await self._maybe_stage_or_publish_pr_after_remediate(
+                        report_state=report_state,
+                        report_id=rid,
+                        cfg=cfg,
+                        draft=req.draft_pr,
+                    )
 
     async def _maybe_stage_or_publish_pr_after_remediate(
         self,
@@ -959,13 +966,6 @@ class MissionManager:
         cfg: Settings,
     ) -> RemediateFindingResponse:
         managed = self._missions.get(mission_id)
-        # Only reuse the warm sandbox after the scan has finished so GATE's offline_policy()
-        # never cuts off live BREACH probes during mid-scan remediation.
-        warm_bundle = (
-            managed.handle.session_bundle
-            if managed is not None and not managed.active
-            else None
-        )
         owns_bus = False
         bus: MissionEventBus
         if managed is not None and not managed.bus.is_closed:
@@ -975,8 +975,8 @@ class MissionManager:
             self._remediation_buses[mission_id] = bus
             owns_bus = True
 
-        temp_session_id: str | None = None
-        session_bundle: dict[str, Any] | None = warm_bundle
+        temp_session_id = f"remediate-{mission_id}-{uuid.uuid4().hex[:6]}"
+        session_bundle: dict[str, Any] | None = None
         active_mounts: list[dict[str, Any]] | None = None
         report_state = (
             managed.handle.report_state
@@ -987,35 +987,30 @@ class MissionManager:
         rem_res: RemediationResult | None = None
         pr_meta: dict[str, Any] | None = None
 
-        pre_remount: tuple[list[dict[str, Any]], list[dict[str, Any]]] | None = None
-        if session_bundle is None:
-            temp_session_id = f"remediate-{mission_id}-{uuid.uuid4().hex[:6]}"
-            local_sources, mounted = await remount_sources_for_cold_run(
-                report_state.workspace_mounts,
-                temp_session_id=temp_session_id,
-                cfg=cfg,
+        local_sources, mounted = await remount_sources_for_cold_run(
+            report_state.workspace_mounts,
+            temp_session_id=temp_session_id,
+            cfg=cfg,
+        )
+        if not local_sources:
+            if owns_bus:
+                self._remediation_buses.pop(mission_id, None)
+                bus.close()
+            raise ValueError(
+                "No remountable local directory or git repository available for remediation."
             )
-            if not local_sources:
-                if owns_bus:
-                    self._remediation_buses.pop(mission_id, None)
-                    bus.close()
-                raise ValueError(
-                    "No remountable local directory or git repository available for remediation."
-                )
-            pre_remount = (local_sources, mounted)
 
         try:
-            if session_bundle is None and pre_remount is not None and temp_session_id is not None:
-                local_sources, active_mounts = pre_remount
-                self._active_session_ids.add(temp_session_id)
-                session_bundle = await self._session_provisioner(
-                    temp_session_id,
-                    image=cfg.runtime.image,
-                    local_sources=local_sources,
-                    settings=cfg,
-                    targets=report_state.targets,
-                    run_dir=run_dir,
-                )
+            active_mounts = mounted
+            self._active_session_ids.add(temp_session_id)
+            session_bundle = await self._session_provisioner(
+                temp_session_id,
+                image=cfg.runtime.image,
+                local_sources=local_sources,
+                settings=cfg,
+                targets=report_state.targets,
+                run_dir=run_dir,
+            )
 
             assert session_bundle is not None
             ledger = managed.handle.ledger if managed is not None else TokenCostLedger(cfg.llm)

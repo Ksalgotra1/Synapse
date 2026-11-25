@@ -1031,3 +1031,84 @@ async def test_tui_remediate_queues_multiple_presses_without_cancelling(
 
     assert cancelled_first is False
     assert order == ["vuln-0001", "vuln-0002"]
+
+
+async def test_tui_refresh_live_caido_unwraps_request_node_and_flat_fallback(
+    tmp_path: Path,
+) -> None:
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+
+    run_dir = tmp_path / "run-caido-poll"
+    _seed_rich_run_dir(run_dir)
+    created_ts = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
+    fake_conn = SimpleNamespace(
+        edges=[
+            SimpleNamespace(
+                node=SimpleNamespace(
+                    request=SimpleNamespace(
+                        id="88",
+                        method="POST",
+                        path="/api/login",
+                        created_at=created_ts,
+                    ),
+                    response=SimpleNamespace(status_code=200),
+                )
+            ),
+            SimpleNamespace(
+                node=SimpleNamespace(
+                    id="89",
+                    method="GET",
+                    path="/health",
+                    response=SimpleNamespace(status_code=204),
+                )
+            ),
+        ]
+    )
+
+    app = SynapseTUIApp(run_dir=run_dir, animate_banner=False)
+    app._warm_session_bundle = {
+        "caido_client": SimpleNamespace(
+            peek=lambda: SimpleNamespace(
+                requests=SimpleNamespace(
+                    query=lambda: SimpleNamespace(
+                        descending=lambda *_a: SimpleNamespace(
+                            first=lambda _n: SimpleNamespace(
+                                execute=lambda: asyncio.sleep(0, result=fake_conn)
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    }
+
+    async def _fake_list_requests(_c: Any, first: int = 30) -> Any:
+        return fake_conn
+
+    import synapse.cli.tui as tui_mod
+
+    orig_list = tui_mod.list_requests_with_client
+    tui_mod.list_requests_with_client = _fake_list_requests  # type: ignore[assignment]
+    try:
+        async with app.run_test(size=(120, 36)):
+            worker = app._refresh_live_caido_worker()
+            await worker.wait()
+    finally:
+        tui_mod.list_requests_with_client = orig_list
+
+    rows = app.state_store.live_caido_rows
+    assert len(rows) == 2
+    assert (rows[0].request_id, rows[0].method, rows[0].path, rows[0].status_code) == (
+        "88",
+        "POST",
+        "/api/login",
+        "200",
+    )
+    assert rows[0].timestamp == created_ts.isoformat()
+    assert (rows[1].request_id, rows[1].method, rows[1].path, rows[1].status_code) == (
+        "89",
+        "GET",
+        "/health",
+        "204",
+    )

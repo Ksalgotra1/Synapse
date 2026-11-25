@@ -292,6 +292,7 @@ async def test_replay_send_raw_recovers_on_missed_websocket_event(
 
         def entries(self) -> _EntriesQuery:
             node = SimpleNamespace(
+                request=SimpleNamespace(id="902"),
                 response=SimpleNamespace(raw=b"HTTP/1.1 200 OK\r\n\r\nrecovered"),
                 error=None,
             )
@@ -325,6 +326,7 @@ async def test_replay_send_raw_recovers_on_missed_websocket_event(
     )
     assert recovered["status"] == "DONE"
     assert type(recovered["status"]) is str
+    assert recovered["request_id"] == "902"
     assert recovered["error"] is None
     assert recovered["response_raw"] == b"HTTP/1.1 200 OK\r\n\r\nrecovered"
     assert recovered["elapsed_ms"] < 2000
@@ -337,7 +339,10 @@ async def test_replay_send_raw_recovers_on_missed_websocket_event(
             return SimpleNamespace(
                 status=_StatusEnum.DONE,
                 error=None,
-                entry=SimpleNamespace(response=SimpleNamespace(raw=b"HTTP/1.1 200 OK\r\n\r\nfast")),
+                entry=SimpleNamespace(
+                    request=SimpleNamespace(id="901"),
+                    response=SimpleNamespace(raw=b"HTTP/1.1 200 OK\r\n\r\nfast"),
+                ),
             )
 
     fast = await caido_api.replay_send_raw(
@@ -347,7 +352,10 @@ async def test_replay_send_raw_recovers_on_missed_websocket_event(
     )
     assert type(fast["status"]) is str
     assert fast["status"] == "DONE"
+    assert fast["request_id"] == "901"
     assert fast["response_raw"] == b"HTTP/1.1 200 OK\r\n\r\nfast"
+    formatted = json.loads(proxy_tools._format_replay_tool_result(fast))
+    assert formatted["request_id"] == "901"
 
 
 def test_caido_login_as_guest_uses_direct_proxy_handler(
@@ -471,3 +479,49 @@ def test_caido_api_excluded_paths_rate_pacer_and_redos_guard(
     ok_hits = proxy_tools._format_search_hits("hello world token=123", r"token=\d+")
     assert ok_hits["success"] is True
     assert ok_hits["hits"][0]["match"] == "token=123"
+
+
+def test_caido_api_per_loop_client_and_excluded_path_normalization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    created_clients: list[Any] = []
+    closed_count = 0
+
+    async def _fake_new_client() -> Any:
+        loop = asyncio.get_running_loop()
+
+        async def _aclose() -> None:
+            nonlocal closed_count
+            closed_count += 1
+
+        client = SimpleNamespace(loop=loop, aclose=_aclose)
+        created_clients.append(client)
+        return client
+
+    monkeypatch.setattr(caido_api, "_new_client", _fake_new_client)
+
+    async def _exercise_loop() -> Any:
+        c1 = await caido_api.get_client()
+        c2 = await caido_api.call_with_client(lambda client: asyncio.sleep(0, result=client))
+        assert c1 is c2
+        await caido_api.close_client()
+        return c1
+
+    c_loop1 = asyncio.run(_exercise_loop())
+    c_loop2 = asyncio.run(_exercise_loop())
+    assert len(created_clients) == 2
+    assert c_loop1 is not c_loop2
+    assert c_loop1.loop is not c_loop2.loop
+    assert closed_count == 2
+
+    for bypass in (
+        "/public/../admin",
+        "//admin",
+        "/%61dmin",
+        "/%2e%2e/admin",
+        "/%2561dmin",
+        "/\\admin",
+        "https://app.local/public/../admin/users",
+    ):
+        assert caido_api.check_excluded_path("GET", bypass, ["/admin"])[0] is False, bypass
+    assert caido_api.check_excluded_path("GET", "/public/admin-docs", ["/admin"])[0] is True

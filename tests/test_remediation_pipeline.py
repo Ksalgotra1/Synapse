@@ -51,6 +51,8 @@ from synapse.server.events import MissionEventBus
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
 
+    from synapse.remediation.scratch import ScratchWorkspaceInfo
+
 
 _AGENT_NAME_RE = re.compile(r"- Agent Name:\s*(.+)")
 
@@ -1344,3 +1346,207 @@ async def test_require_harness_checks_and_non_cache_untracked_blocking(tmp_path:
     )
     assert decision == "withhold"
     assert err and "untracked non-cache" in err
+
+
+async def test_harness_splits_offline_vs_scoped_poc_and_post_capture_inside_exclusive(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    import argparse
+    import contextlib
+
+    import pytest as pytest_mod
+    from rich.console import Console
+
+    import synapse.remediation.pipeline as pipeline_mod
+    from synapse.cli.remediate import run_remediate_command
+
+    # 1. --max-budget validation parity in remediate CLI.
+    console = Console(file=io.StringIO())
+    for bad_budget in (0.0, -2.5, float("nan"), float("inf")):
+        args = argparse.Namespace(
+            run_id="r",
+            model=None,
+            max_budget=bad_budget,
+            network_policy=None,
+            findings=None,
+            all=False,
+            verbose=False,
+            no_live=True,
+        )
+        with pytest_mod.raises(ValueError, match="max-budget"):
+            await run_remediate_command(args, console)
+
+    # 2. _run_harness_for_attempt runs non-poc checks offline and poc_replay scoped.
+    ws_root = tmp_path / "ws_poc"
+    scratch_root = tmp_path / "sc_poc"
+    repo = ws_root / "demo"
+    _init_sample_git_repo(repo)
+    sandbox = _LocalFsSandboxSession(ws_root, scratch_root)
+    info = await prepare_scratch_workspace(sandbox, report_id="vuln-0001", workspace_subdir="demo")
+    baseline = await capture_scratch_diff(sandbox, info)
+
+    policy_active = "scoped"
+    phases: list[tuple[str, str]] = []
+
+    class _FakeEgress:
+        @contextlib.asynccontextmanager
+        async def phase_policy(self, pol: Any) -> Any:
+            nonlocal policy_active
+            prev = policy_active
+            policy_active = str(pol.mode)
+            try:
+                yield
+            finally:
+                policy_active = prev
+
+    async def _fake_run_checks(
+        _sbx: Any, _info: ScratchWorkspaceInfo, checks: Any, **_kw: Any
+    ) -> Any:
+        from synapse.remediation.verifier import CheckExecutionResult, HarnessVerificationReport
+
+        results = []
+        for item in checks:
+            phases.append((str(item["kind"]), policy_active))
+            results.append(
+                CheckExecutionResult(
+                    kind=item["kind"],
+                    command=item["command"],
+                    description="",
+                    exit_code=1 if "FAIL" in item["command"] else 0,
+                    passed=("FAIL" not in item["command"]),
+                    duration_ms=1,
+                    stdout_tail="ok",
+                    stderr_tail="",
+                )
+            )
+        return HarnessVerificationReport(
+            declared_count=len(results),
+            executed_count=len(results),
+            all_passed=all(r.passed for r in results),
+            pre_diff_sha256=baseline.diff_sha256,
+            post_diff_sha256=baseline.diff_sha256,
+            diff_unchanged=True,
+            results=results,
+        )
+
+    monkeypatch.setattr(pipeline_mod, "run_harness_checks", _fake_run_checks)
+    combined = await pipeline_mod._run_harness_for_attempt(
+        sandbox_session=sandbox,
+        scratch_info=info,
+        declared_checks=[
+            {"kind": "test", "command": "pytest"},
+            {"kind": "poc_replay", "command": "python3 poc.py"},
+        ],
+        pre_diff_sha256=baseline.diff_sha256,
+        egress_client=_FakeEgress(),
+    )
+    assert combined.all_passed is True
+    assert phases == [("test", "offline"), ("poc_replay", "scoped")]
+
+    phases.clear()
+    failed_off = await pipeline_mod._run_harness_for_attempt(
+        sandbox_session=sandbox,
+        scratch_info=info,
+        declared_checks=[
+            {"kind": "lint", "command": "FAIL"},
+            {"kind": "poc_replay", "command": "python3 poc.py"},
+        ],
+        pre_diff_sha256=baseline.diff_sha256,
+        egress_client=_FakeEgress(),
+    )
+    assert failed_off.all_passed is False
+    assert failed_off.declared_count == 2
+    assert failed_off.executed_count == 1
+    assert phases == [("lint", "offline")]
+
+    # 3. Verify post_capture runs inside rw_gate.exclusive().
+    monkeypatch.undo()
+    run_dir = tmp_path / "run_lock_order"
+    state = _seed_finding(run_dir, repo)
+    exclusive_held = False
+    capture_states: list[bool] = []
+
+    class _SpyGate(SharedExclusiveGate):
+        @contextlib.asynccontextmanager
+        async def exclusive(self) -> Any:
+            nonlocal exclusive_held
+            async with super().exclusive():
+                exclusive_held = True
+                try:
+                    yield
+                finally:
+                    exclusive_held = False
+
+    orig_capture = pipeline_mod.capture_scratch_diff
+
+    async def _spy_capture(sbx: Any, sinfo: ScratchWorkspaceInfo) -> Any:
+        capture_states.append(exclusive_held)
+        return await orig_capture(sbx, sinfo)
+
+    monkeypatch.setattr(pipeline_mod, "capture_scratch_diff", _spy_capture)
+
+    def _lock_handler(agent_name: str, turn: int, user_input: Any) -> list[Any]:
+        if agent_name.startswith("MEND"):
+            if turn == 1:
+                return _tool_turn(
+                    "lk1",
+                    [
+                        (
+                            "exec_command",
+                            {"cmd": "echo '# fix' >> /tmp/synapse-scratch/vuln-0001/app.py"},
+                        )
+                    ],
+                )
+            if turn == 2:
+                return _tool_turn(
+                    "lk2",
+                    [
+                        (
+                            "record_mend_checks",
+                            {
+                                "checks": [
+                                    {
+                                        "kind": "test",
+                                        "command": "python3 -c 'print(1)'",
+                                        "description": "ok",
+                                    }
+                                ]
+                            },
+                        )
+                    ],
+                )
+            return _tool_turn("lk3", [("agent_finish", {"summary": "done"})])
+        sha_m = re.search(r"Authoritative diff_sha256:\s*([0-9a-f]{64})", str(user_input))
+        assert sha_m is not None
+        return _tool_turn(
+            "lg1",
+            [
+                (
+                    "agent_finish",
+                    {
+                        "summary": json.dumps(
+                            {
+                                "decision": "approve",
+                                "diff_sha256": sha_m.group(1),
+                                "reason": "ok",
+                                "scope": "app.py",
+                            }
+                        )
+                    },
+                )
+            ],
+        )
+
+    res = await remediate_finding(
+        "vuln-0001",
+        report_state=state,
+        session_bundle={"session": sandbox, "_egress_rw_gate": _SpyGate()},
+        settings=Settings(remediation=RemediationSettings(max_gate_retries=0)),
+        provider=_StaticProvider(_RoleTurnModel(_lock_handler)),  # type: ignore[arg-type]
+    )
+    if state.event_bus is not None:
+        state.event_bus.close()
+    assert res.approved is True
+    # Last capture (post_capture) must happen while exclusive_held is True.
+    assert capture_states and capture_states[-1] is True

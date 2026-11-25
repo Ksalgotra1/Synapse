@@ -131,8 +131,8 @@ def _approved_fixes(finding: Mapping[str, Any]) -> list[dict[str, Any]]:
     return [{"description": {"text": desc}, "artifactChanges": artifact_changes}]
 
 
-def _fingerprint(rule_id: str, uri: str, start_line: int, identity: str) -> str:
-    raw = f"{rule_id}|{uri}|{start_line}|{identity}".encode("utf-8", errors="replace")
+def _fingerprint(rule_id: str, uri: str, identity: str) -> str:
+    raw = f"{rule_id}|{uri}|{identity}".encode("utf-8", errors="replace")
     return hashlib.sha256(raw).hexdigest()
 
 
@@ -184,14 +184,15 @@ def build_sarif_log(
 
         primary_phys = primary_loc["physicalLocation"]
         primary_uri = str(primary_phys["artifactLocation"]["uri"])
-        primary_line = int(primary_phys["region"]["startLine"])
-        identity = str(finding.get("cve") or finding.get("endpoint") or title)
+        method_part = str(finding.get("method") or "").strip().upper()
+        surface_part = str(finding.get("cve") or finding.get("endpoint") or "").strip()
+        identity = f"{method_part}|{surface_part}|{title.strip().lower()}"
 
         msg_text = str(finding.get("description") or title).strip()
         if finding.get("report_id"):
             msg_text = f"[{finding['report_id']}] {msg_text}"
 
-        fp = _fingerprint(rule_id, primary_uri, primary_line, identity)
+        fp = _fingerprint(rule_id, primary_uri, identity)
         result_entry: dict[str, Any] = {
             "ruleId": rule_id,
             "level": _SEVERITY_TO_LEVEL.get(severity, "note"),

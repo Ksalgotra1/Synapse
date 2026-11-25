@@ -5,14 +5,14 @@ from __future__ import annotations
 import json
 import logging
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from agents import RunContextWrapper, function_tool
 from pydantic import BaseModel
 
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
 
     from agents.tool_context import ToolContext
 
@@ -134,6 +134,79 @@ async def _verify_http_exchange_ids(
     return ([] if err_msg else normalized), warnings, err_msg
 
 
+def _apply_http_evidence_cap(
+    *,
+    target: str,
+    endpoint: str | None,
+    method: str | None,
+    confidence: ConfidenceLevel,
+    verified_ids: Sequence[int],
+) -> tuple[ConfidenceLevel, bool, str | None]:
+    clean_ep = clean_optional(endpoint)
+    clean_method = clean_optional(method)
+    is_http_surface = bool(
+        clean_ep
+        or clean_method
+        or target.strip().lower().startswith(("http://", "https://"))
+    )
+    if is_http_surface and not verified_ids:
+        effective = "medium" if confidence == "high" else confidence
+        return (
+            cast("ConfidenceLevel", effective),
+            True,
+            "No Caido http_exchange_ids attached for HTTP finding; confidence capped at 'medium'.",
+        )
+    return confidence, False, None
+
+
+def _reconcile_update_http_cap(
+    *,
+    existing: Mapping[str, Any],
+    patch: dict[str, Any],
+    warnings: list[str],
+    inputs: tuple[Any, ...],
+) -> None:
+    if existing.get("report_type", "vulnerability") != "vulnerability" or not any(
+        val is not None for val in inputs
+    ):
+        return
+    eff_target = str(existing.get("target") or "")
+    eff_ep = (
+        patch["endpoint"]
+        if "endpoint" in patch
+        else clean_optional(existing.get("endpoint"))
+    )
+    eff_method = (
+        patch["method"]
+        if "method" in patch
+        else clean_optional(existing.get("method"))
+    )
+    eff_ids = (
+        patch["http_exchange_ids"]
+        if "http_exchange_ids" in patch
+        else list(existing.get("http_exchange_ids") or [])
+    )
+    raw_conf = cast(
+        "ConfidenceLevel",
+        patch.get("confidence") or existing.get("confidence") or "medium",
+    )
+    eff_conf, unverified_http, cap_warning = _apply_http_evidence_cap(
+        target=eff_target,
+        endpoint=eff_ep,
+        method=eff_method,
+        confidence=raw_conf,
+        verified_ids=eff_ids,
+    )
+    if unverified_http:
+        patch["unverified_http_evidence"] = True
+        if eff_conf != raw_conf:
+            patch["confidence"] = eff_conf
+        if cap_warning:
+            warnings.append(cap_warning)
+    elif existing.get("unverified_http_evidence"):
+        patch["unverified_http_evidence"] = False
+
+
 def _require_non_empty(pairs: list[tuple[str, str]]) -> str | None:
     missing = [name for name, val in pairs if not str(val or "").strip()]
     if missing:
@@ -200,21 +273,15 @@ async def create_vulnerability_report(
 
     clean_ep = clean_optional(endpoint)
     clean_method = clean_optional(method)
-    is_http_surface = bool(
-        clean_ep
-        or clean_method
-        or target.strip().lower().startswith(("http://", "https://"))
+    effective_confidence, unverified_http, cap_warning = _apply_http_evidence_cap(
+        target=target,
+        endpoint=clean_ep,
+        method=clean_method,
+        confidence=confidence,
+        verified_ids=verified_ids,
     )
-    effective_confidence = confidence
-    unverified_http = False
-    if is_http_surface and not verified_ids:
-        unverified_http = True
-        if confidence == "high":
-            effective_confidence = "medium"
-        warnings.append(
-            "No Caido http_exchange_ids attached for HTTP finding; "
-            "confidence capped at 'medium'."
-        )
+    if cap_warning:
+        warnings.append(cap_warning)
 
     score, severity, vector = compute_cvss31(cvss_breakdown)
     candidate: dict[str, Any] = {
@@ -491,6 +558,13 @@ async def update_vulnerability_report(
             patch[key] = cleaned
     if confidence is not None:
         patch["confidence"] = confidence
+
+    _reconcile_update_http_cap(
+        existing=existing,
+        patch=patch,
+        warnings=warnings,
+        inputs=(confidence, http_exchange_ids, endpoint, method),
+    )
 
     agent_id, agent_name, role = _actor_meta(ctx)
     updated = state.update_finding(

@@ -206,7 +206,7 @@ def send_message_to_agent(
             message_type=message_type,
             priority=priority,
         )
-    except (KeyError, ValueError) as exc:
+    except (KeyError, ValueError, PermissionError) as exc:
         return json.dumps({"success": False, "error": str(exc)}, ensure_ascii=False)
 
     return json.dumps({"success": True, **delivered}, ensure_ascii=False)
@@ -234,7 +234,7 @@ def wait_for_agents(
             target_agent_ids=agent_ids,
             timeout_seconds=bounded_timeout,
         )
-    except (KeyError, ValueError) as exc:
+    except (KeyError, ValueError, PermissionError) as exc:
         return json.dumps({"success": False, "error": str(exc)}, ensure_ascii=False)
 
     return json.dumps({"success": True, **outcome}, ensure_ascii=False)
@@ -284,7 +284,7 @@ async def stop_agent(
             target_agent_id=target_id,
             reason=str(reason or "").strip() or "Stopped by parent agent",
         )
-    except (KeyError, ValueError) as exc:
+    except (KeyError, ValueError, PermissionError) as exc:
         return json.dumps({"success": False, "error": str(exc)}, ensure_ascii=False)
 
     inner = ctx.context if isinstance(ctx.context, dict) else {}

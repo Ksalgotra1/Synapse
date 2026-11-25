@@ -649,6 +649,15 @@ async def test_excluded_paths_rate_limiter_and_websocket_upgrade(
     assert check_request_path("POST", "/users/1/purge", policy)[0] is False
     assert check_request_path("GET", "/tmp-blob/a", policy)[0] is False
     assert check_request_path("GET", "/api/items", policy)[0] is True
+    for bypass in (
+        "/public/../admin/reset",
+        "//admin/reset",
+        "/\\admin/reset",
+        "/%61dmin/reset",
+        "/%2561dmin/reset",
+        "/%2e%2e/admin/reset",
+    ):
+        assert check_request_path("GET", bypass, policy)[0] is False, bypass
 
     # WebSocket upgrade headers remain intact in _rebuild_http_request
     ws_head = _rebuild_http_request(
@@ -696,6 +705,23 @@ async def test_excluded_paths_rate_limiter_and_websocket_upgrade(
     assert b"excluded_path" in resp
     blocked, _ = gw.blocked_since(0)
     assert blocked and "excluded_path" in blocked[0]["reason"]
+
+    # Normalized traversal bypasses via HTTP proxy also return 403 excluded_path.
+    s_client2, s_srv2 = socket.socketpair()
+    s_client2.settimeout(0.0)
+    s_srv2.settimeout(0.0)
+    cr2, cw2 = await asyncio.open_connection(sock=s_client2)
+    sr2, sw2 = await asyncio.open_connection(sock=s_srv2)
+    srv_task2 = asyncio.create_task(gw._handle_proxy_client(sr2, sw2))
+    cw2.write(b"GET http://app.local/public/../admin/reset HTTP/1.1\r\nHost: app.local\r\n\r\n")
+    await cw2.drain()
+    if cw2.can_write_eof():
+        cw2.write_eof()
+    resp2 = await asyncio.wait_for(cr2.read(), timeout=5.0)
+    cw2.close()
+    await asyncio.wait_for(srv_task2, timeout=5.0)
+    assert resp2.startswith(b"HTTP/1.1 403 Forbidden")
+    assert b"excluded_path" in resp2
 
 
 def test_default_registry_domains_excludes_broad_code_hosting() -> None:

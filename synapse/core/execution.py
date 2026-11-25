@@ -767,7 +767,9 @@ async def _stream_single_attempt(
 
 
 def _seed_run_context_from_agent(agent: SandboxAgent[Any], run_ctx: AgentRunContext) -> None:
-    run_ctx.loaded_skills.update(get_agent_preloaded_skills(agent))
+    preloaded = tuple(get_agent_preloaded_skills(agent))
+    run_ctx.loaded_skills.update(preloaded)
+    run_ctx.extra.setdefault("preloaded_skills", set(preloaded))
     resolved_flags = get_agent_tool_flags(agent)
     if resolved_flags is not None:
         for flag_key, flag_val in resolved_flags.to_skill_context().items():

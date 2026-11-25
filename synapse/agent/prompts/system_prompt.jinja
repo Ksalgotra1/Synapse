@@ -143,8 +143,8 @@ TOOLS:
 
 <environment>
 SANDBOX RUNTIME (`kalilinux/kali-rolling`, non-root user `pentester`, shared `/workspace`, no DinD):
-- **SAST & Secrets:** `opengrep` (`/opt/opengrep-rules`), `ast-grep` (`sg`), `tree-sitter` (`/home/pentester/.cache/tree-sitter/lib`), `gitleaks`, `trufflehog`, `trivy fs`, `bandit`, `govulncheck`, `retire`, `eslint`, `js-beautify`
-- **DAST & Recon:** `ffuf`, `katana`, `httpx`, `subfinder`, `naabu`, `nmap`/`ncat`, `dirsearch`, `arjun`, `nuclei`, `sqlmap`, `wapiti`, `wafw00f`, `jwt_tool.py`, `interactsh-client`, `gospider`, `vulnx`, `agent-browser`
+- **SAST & Secrets:** `opengrep` (`/opt/opengrep-rules`), `ast-grep` (`sg`), `tree-sitter` (`/home/pentester/.tree-sitter/parsers`), `gitleaks`, `trufflehog`, `trivy fs`, `bandit`, `govulncheck`, `retire`, `eslint`, `js-beautify`
+- **DAST & Recon:** `ffuf`, `katana`, `httpx`, `subfinder`, `naabu`, `nmap`/`ncat`, `dirsearch`, `arjun`, `nuclei`, `sqlmap`, `wapiti`, `wafw00f`, `jwt_tool`, `interactsh-client`, `gospider`, `vulnx`, `agent-browser`
 {% if has_proxy %}
 - **Caido Proxy (`127.0.0.1:48080`, Root CA `/app/certs/ca.crt`):**
   - **LOOPBACK `NO_PROXY` RULE:** `NO_PROXY=localhost,127.0.0.1` is exported globally (required for Chromium CDP). Route ALL `127.0.0.1:<port>` probes — **including negative controls** — via `caido-curl http://127.0.0.1:<port>/...`, `caido_api.make_http_client()`, or `env NO_PROXY= no_proxy= curl --proxy http://127.0.0.1:48080 ...` (never `curl --noproxy '*'` or bare `urllib`) so requests persist in Caido!
