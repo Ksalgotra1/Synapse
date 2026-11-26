@@ -245,8 +245,11 @@ def raw_retry_after_seconds(exc: BaseException) -> float | None:
     return None
 
 
-def is_quota_or_auth_exhausted(exc: BaseException) -> bool:
+def is_quota_or_auth_exhausted(exc: BaseException | str) -> bool:
     """Return True when upstream quota, billing, or auth availability is exhausted."""
+    if isinstance(exc, str):
+        lowered = exc.lower()
+        return any(pattern in lowered for pattern in _QUOTA_EXHAUSTED_PATTERNS)
     for item in _iter_exc_chain(exc):
         parts = (
             str(item),

@@ -163,7 +163,7 @@ class CreatePRRequest(BaseModel):
 
 
 class CreatePRResponse(BaseModel):
-    """Outcome of staging a ``synapse/fix-<id>`` branch or publishing a GitHub PR."""
+    """Outcome of staging a local security fix branch or publishing a GitHub PR."""
 
     report_id: str
     status: str

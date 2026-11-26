@@ -1723,3 +1723,45 @@ async def test_verifier_rejects_prose_checks_decouples_prechecks_and_pipefail_co
     assert res.attempts[2].gate_agent_id.startswith("gate-vuln-0001-r2-")
     assert "No typechecker configured." in seen_gate_prompts[0]
     assert shared_bundle["_gate_round_counts"]["vuln-0001"] == 2
+
+
+async def test_remediate_findings_short_circuits_on_quota_exhaustion(tmp_path: Path) -> None:
+    ws_root = tmp_path / "ws_quota"
+    repo = ws_root / "demo"
+    _init_sample_git_repo(repo)
+    run_dir = tmp_path / "run_quota"
+    state = _seed_finding(run_dir, repo)
+    state.add_finding(
+        {"title": "Second finding", "severity": "medium", "cvss_score": 5.0, "endpoint": "/b"},
+        agent_id="b1",
+        agent_name="B1",
+        role="BREACH",
+    )
+
+    class _QuotaModel(_RoleTurnModel):
+        async def stream_response(self, *args: Any, **kwargs: Any) -> AsyncIterator[Any]:
+            raise RuntimeError("503 auth_unavailable: upstream quota exhausted")
+            yield  # pragma: no cover
+
+    sandbox = _LocalFsSandboxSession(ws_root, tmp_path / "scratch_quota")
+    calls = 0
+
+    def _count_handler(_name: str, _role: str, _turn: int, _inp: str) -> list[Any]:
+        nonlocal calls
+        calls += 1
+        return []
+
+    results = await remediate_findings(
+        ["vuln-0001", "vuln-0002"],
+        report_state=state,
+        session_bundle={"session": sandbox},
+        provider=_StaticProvider(_QuotaModel(_count_handler)),  # type: ignore[arg-type]
+    )
+    if state.event_bus is not None:
+        state.event_bus.close()
+
+    assert [r.report_id for r in results] == ["vuln-0001", "vuln-0002"]
+    assert results[0].decision == "error"
+    assert results[1].decision == "error"
+    assert "Skipped: upstream LLM quota/auth exhausted" in results[1].reason
+    assert calls == 0

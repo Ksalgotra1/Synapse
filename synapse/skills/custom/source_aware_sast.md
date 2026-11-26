@@ -24,8 +24,11 @@ Run this baseline once per repository before deep narrowing:
 ART=/workspace/.source-aware
 mkdir -p "$ART"
 
-opengrep scan --config /opt/opengrep-rules --taint-intrafile \
-  --json --output "$ART/opengrep.json" .
+# Always scope opengrep to the repository's detected languages + generic/secrets (faster & avoids unrelated ruleset timeouts)
+# Inspect /opt/opengrep-rules for available language packs (e.g. python, javascript, typescript, go, java, ruby, php)
+opengrep scan --config /opt/opengrep-rules/<detected_lang> --config /opt/opengrep-rules/generic/secrets \
+  --taint-intrafile --json --output "$ART/opengrep.json" .
+# Wait for opengrep.json to finish cleanly before Stage-1 handoff!
 # Build deterministic AST targets from opengrep scope (no hardcoded path guessing)
 python3 - <<'PY'
 import json
@@ -66,16 +69,13 @@ trivy fs --scanners vuln,misconfig --timeout 30m --offline-scan --skip-db-update
 
 ## Opengrep First Pass
 
-Use Opengrep as the default static triage pass. Rules are bundled offline in `/opt/opengrep-rules` (one directory per language, plus `generic/secrets`):
+Use Opengrep as the default static triage pass. Rules are bundled offline in `/opt/opengrep-rules` (one directory per language, plus `generic/secrets`). Always pass `--config /opt/opengrep-rules/<lang>` for ONLY the detected stack languages + `--config /opt/opengrep-rules/generic/secrets` so scans finish quickly and reliably before Stage-1 handoff:
 
 ```bash
-# Full bundled ruleset
-opengrep scan --config /opt/opengrep-rules --taint-intrafile \
+# Example multi-stack JS/TS scoping:
+opengrep scan --config /opt/opengrep-rules/javascript --config /opt/opengrep-rules/typescript \
+  --config /opt/opengrep-rules/generic/secrets --taint-intrafile \
   --json --output /workspace/.source-aware/opengrep.json .
-
-# Narrow to the target stack when the full set is slow or noisy
-opengrep scan --config /opt/opengrep-rules/python --config /opt/opengrep-rules/generic/secrets \
-  --taint-intrafile --json --output /workspace/.source-aware/opengrep-python.json .
 ```
 
 If diff scope is active, restrict to changed files first, then expand only when needed.

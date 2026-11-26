@@ -544,6 +544,7 @@ async def update_vulnerability_report(
     method: str | None = None,
     code_locations: list[CodeLocationInput] | None = None,
     fix_verification: str | None = None,
+    fix_pr_title: str | None = None,
     fix_pr_body: str | None = None,
 ) -> str:
     """Update an existing report; attaching ``fix_after`` requires GATE approval and check notes."""
@@ -581,6 +582,7 @@ async def update_vulnerability_report(
                     ("endpoint", endpoint),
                     ("method", method),
                     ("fix_verification", fix_verification),
+                    ("fix_pr_title", fix_pr_title),
                     ("fix_pr_body", fix_pr_body),
                 ),
             )

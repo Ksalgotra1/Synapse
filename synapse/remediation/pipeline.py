@@ -17,13 +17,14 @@ from synapse.config.loader import load_settings
 from synapse.config.models import DEFAULT_MODEL
 from synapse.core.execution import AgentRunContext, run_agent_loop
 from synapse.core.sessions import create_agent_session
-from synapse.llm.reasoning_stream import KeyPoolManager
+from synapse.llm.reasoning_stream import KeyPoolManager, is_quota_or_auth_exhausted
 from synapse.llm.request_log import RequestLogger, TokenCostLedger
 from synapse.remediation.prompts import (
     build_gate_prompt,
     build_mend_prompt,
     build_mend_retry_prompt,
     extract_fix_pr_body,
+    extract_fix_pr_title,
 )
 from synapse.remediation.scratch import (
     DiffCaptureResult,
@@ -74,6 +75,8 @@ class RemediationAttempt:
     untracked_files: list[str] = field(default_factory=list)
     provenance_error: str | None = None
     harness_report: HarnessVerificationReport | None = None
+    pr_title: str = ""
+    pr_body: str = ""
 
 
 @dataclass(frozen=True)
@@ -171,12 +174,17 @@ def persist_approved_patch(
     gate_scope: str,
     attempts_count: int,
     verification_checks: Mapping[str, Any] | None = None,
+    mend_pr_title: str = "",
+    mend_pr_body: str = "",
 ) -> tuple[Path, Path]:
     """Write binary patch + provenance JSON, attach fix metadata, and regenerate reports."""
     patches_dir = report_state.run_dir / "patches"
     patch_path = patches_dir / f"{report_id}.patch"
     meta_path = patches_dir / f"{report_id}.json"
     _atomic_write_bytes(patch_path, capture.diff_bytes)
+
+    resolved_pr_title = mend_pr_title.strip() or extract_fix_pr_title(mend_summary)
+    resolved_pr_body = mend_pr_body.strip() or extract_fix_pr_body(mend_summary)
 
     patch_meta: dict[str, Any] = {
         "report_id": report_id,
@@ -193,6 +201,10 @@ def persist_approved_patch(
         "attempts": attempts_count,
         "approved_at": datetime.now(UTC).isoformat(),
     }
+    if resolved_pr_title:
+        patch_meta["pr_title"] = resolved_pr_title
+    if resolved_pr_body:
+        patch_meta["pr_body"] = resolved_pr_body
     if verification_checks is not None:
         patch_meta["verification_checks"] = dict(verification_checks)
     atomic_write_json(meta_path, patch_meta)
@@ -214,15 +226,19 @@ def persist_approved_patch(
         f"{mend_summary.strip()}"
     ).strip()
 
+    finding_patch: dict[str, Any] = {
+        "diff_sha256": capture.diff_sha256,
+        "patch_path": str(patch_path),
+        "fix_verification": fix_verification,
+        "fix_pr_body": resolved_pr_body,
+        "fix_locations": hunks,
+    }
+    if resolved_pr_title:
+        finding_patch["fix_pr_title"] = resolved_pr_title
+
     report_state.update_finding(
         report_id,
-        {
-            "diff_sha256": capture.diff_sha256,
-            "patch_path": str(patch_path),
-            "fix_verification": fix_verification,
-            "fix_pr_body": extract_fix_pr_body(mend_summary),
-            "fix_locations": hunks,
-        },
+        finding_patch,
         agent_id=mend_agent_id,
         agent_name="SYNAPSE MEND",
         role="MEND",
@@ -288,6 +304,8 @@ async def _run_gate_once(
     model_name: str | None,
     max_turns: int,
     run_as: str | None,
+    mend_pr_title: str = "",
+    mend_pr_body: str = "",
 ) -> tuple[str, dict[str, Any], AgentLoopResult]:
     gate_id = f"gate-{report_id}-r{attempt}-{uuid.uuid4().hex[:6]}"
     gate_agent = build_synapse_agent(
@@ -323,6 +341,8 @@ async def _run_gate_once(
         pre_capture,
         advisory=_diff_blast_radius_advisory(pre_capture),
         harness_report=harness_report,
+        mend_pr_title=mend_pr_title,
+        mend_pr_body=mend_pr_body,
     )
     egress_client = session_bundle.get("egress_client") if session_bundle is not None else None
     try:
@@ -651,6 +671,12 @@ async def _run_single_attempt(
         return None, None, "", mend_res.error or f"MEND terminated with status={mend_res.status}"
 
     mend_summary = _unwrap_finish_summary(mend_res.final_output, mend_ctx.extra)
+    mend_pr_title = str(
+        mend_ctx.extra.get("_finish_pr_title") or extract_fix_pr_title(mend_summary)
+    ).strip()
+    mend_pr_body = str(
+        mend_ctx.extra.get("_finish_pr_body") or extract_fix_pr_body(mend_summary)
+    ).strip()
     pre_capture = await capture_scratch_diff(sandbox_session, scratch_info)
 
     precheck_withhold = _check_empty_or_untracked_precheck(
@@ -744,6 +770,8 @@ async def _run_single_attempt(
             model_name=model_name,
             max_turns=max_turns,
             run_as=run_as,
+            mend_pr_title=mend_pr_title,
+            mend_pr_body=mend_pr_body,
         )
         if gate_res.status != "completed":
             err = gate_res.error or f"GATE terminated with status={gate_res.status}"
@@ -785,6 +813,8 @@ async def _run_single_attempt(
         untracked_files=pre_capture.untracked_files,
         provenance_error=prov_err,
         harness_report=harness_report,
+        pr_title=mend_pr_title,
+        pr_body=mend_pr_body,
     )
     return attempt_rec, pre_capture, mend_summary, None
 
@@ -855,6 +885,8 @@ def _finalize_approved_remediation(
             if last_attempt.harness_report is not None
             else None
         ),
+        mend_pr_title=last_attempt.pr_title,
+        mend_pr_body=last_attempt.pr_body,
     )
     return RemediationResult(
         report_id=report_id,
@@ -1086,7 +1118,32 @@ async def remediate_findings(
             )
 
     if max_parallel <= 1:
-        return [await _run_isolated(rid) for rid in ordered_ids]
+        seq_results: list[RemediationResult] = []
+        for idx, rid in enumerate(ordered_ids):
+            res = await _run_isolated(rid)
+            seq_results.append(res)
+            err_blob = str(res.error or res.reason or "")
+            if res.decision == "error" and is_quota_or_auth_exhausted(err_blob):
+                reason_msg = f"Skipped: upstream LLM quota/auth exhausted ({err_blob[:160]})"
+                seq_results.extend(
+                    RemediationResult(
+                        report_id=rem_rid,
+                        approved=False,
+                        decision="error",
+                        diff_sha256="",
+                        patch_path=None,
+                        metadata_path=None,
+                        attempts=[],
+                        reason=reason_msg,
+                        scope="provider outage fail-fast",
+                        reviewer_agent_id=None,
+                        cost_usd=0.0,
+                        error=reason_msg,
+                    )
+                    for rem_rid in ordered_ids[idx + 1 :]
+                )
+                break
+        return seq_results
 
     sem = asyncio.Semaphore(max_parallel)
 

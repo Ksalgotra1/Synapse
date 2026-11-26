@@ -67,7 +67,7 @@ if [ -f /etc/profile.d/proxy.sh ]; then
   . /etc/profile.d/proxy.sh
 fi
 
-mkdir -p /workspace/.agent-browser-screenshots 2>/dev/null || true
+mkdir -p /tmp/agent-browser-screenshots 2>/dev/null || true
 
 echo "Container ready"
 

@@ -49,11 +49,16 @@ Discover exact commands from repo manifests (`pyproject.toml`, `package.json`, `
 2. Send both the legitimate baseline and original exploit PoC through Caido (`env NO_PROXY= no_proxy= curl --proxy http://127.0.0.1:48080 ...` or async `caido_api.repeat_request`) — verify owner path returns `2xx` unchanged and exploit fails cleanly (`400`/`403`/`404`, zero `500` crashes).
 3. Stop temporary listeners before finishing and cite new Caido `request_id`s or `not run (<blocker>)` transparently.
 
-## GATE Handoff Packet (`agent_finish` Summary)
+## GATE Handoff (`summary`) vs. Public Open-Source PR (`pr_title`, `pr_body`)
 
-Include every item verbatim so independent **GATE** audit can verify without guessing:
-1. **1-Sentence Security Invariant** + **`diff_sha256`** (`sha256sum` of clean `git diff`).
-2. **Sibling Coverage Inventory** quoting exact enforcing `file:line` for every sibling (not auth-only middleware or caller wrappers).
-3. **Caller Classification** (`only attacker refused` / `operator checklist at top of fix_pr_body under Before you merge` / `withhold if legitimate caller breaks`).
-4. **Executed Check Log** (exact command + observed pass/fail count, or `not run` with exact blocker) + before/after Caido IDs.
-5. **Proposed `fix_pr_body`** strictly matching only changes actually present in `git diff`.
+Finish via `agent_finish(summary=..., pr_title=..., pr_body=...)`:
+
+1. **`summary` (Internal GATE Engineering Packet):**
+   - 1-sentence Security Invariant + `diff_sha256`.
+   - Sibling Coverage Inventory quoting exact enforcing `file:line` for every sibling.
+   - Caller Classification (`only attacker refused` / operator note / `withhold`).
+   - Executed Check Log (exact commands, pass/fail counts, Caido replay IDs or skipped blocker).
+2. **`pr_title` & `pr_body` (Public Open-Source Maintainer PR):**
+   - `pr_title`: crisp Conventional Commit subject (`fix(security): ...`, <= 78 chars).
+   - `pr_body`: formal human-contributor Markdown (`## Summary`, optional `> [!IMPORTANT]` when concrete operator action applies, `## Changes` Before/After table + modified files, `## Verification` with clean repo-relative commands and honest CI note if any suite could not run).
+   - Strictly **zero** internal terms (`MEND`, `GATE`, `BREACH`, `CORE`, `SYNAPSE`, finding IDs like `vuln-0001`, SHA-256 digests, scratch paths, or `/tmp/...` paths) in `pr_title` or `pr_body`.

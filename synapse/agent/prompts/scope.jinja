@@ -11,6 +11,14 @@ AUTHORIZATION & SCOPE RULES:
 - Type: `{{ target.get("type", "unknown") }}` | Target: `{{ target.get("original") or target.get("value", "") }}`{% if target.get("workspace_subdir") %} | Workspace: `/workspace/{{ target.get("workspace_subdir") }}`{% endif %}
 {% endfor %}
 
+{% if is_hybrid_mode %}
+## Combined (Hybrid) Mode
+Both source code and a live deployed target are in scope. Inspect source read-only under `/workspace/` while running live exploitation, multi-user tests, and `agent-browser` UI/DOM verification directly against the running target through Caido (do not spawn a duplicate backend instance when the live target already answers).
+{% elif has_web_target %}
+## Web & Browser Scope
+Live HTTP/UI endpoints are in scope: use `agent-browser --session <agent-name>` for interactive SPA/DOM/XSS flows alongside Caido proxy inspection (use `http://target.local:<port>` when targeting self-booted container listeners via `agent-browser`).
+{% endif %}
+
 {% if workspace_mounts %}
 ## Mounted Workspace Paths
 {% for mount in workspace_mounts %}

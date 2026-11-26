@@ -195,6 +195,18 @@ test helper — verify authentication, authorization, environment gating,
 and HTTP method safety (`GET` handlers that reset or wipe state expose
 unauthenticated DoS and cross-site triggering).
 
+**Frontend / SPA client routes and DOM sinks.** In full-stack web apps,
+do not stop when a server router hands off a wildcard fallback to an
+SPA entry file. Enumerate client-side routes, hash/query parameter reads,
+client-side route guards, sanitization bypasses, `innerHTML` / template
+HTML sinks, `postMessage` listeners, and auth token storage alongside backend APIs.
+
+**Error-induced injection follow-through.** Treat any `500` error, SQL/parser
+exception, or stack trace triggered by metacharacters (`'`, `"`, `{{'{{'}}`, `\`)
+as an active injection lead — trace the exact query or template sink in source
+and iterate syntax-valid extraction/bypass payloads instead of stopping after
+initial failed probes.
+
 **Debug-mode error amplification, non-HTML serializer injection, and regex
 backtracking.** Three quiet sinks that generic scanners routinely miss or
 misclassify:
@@ -225,9 +237,10 @@ requires evidence the value is trusted-only in normal deployments, not an
 assumption.
 
 Similarly, do not suppress a high-impact candidate because the API is
-deprecated, opt-in, or documented as dangerous. Record that as a
-precondition and keep the candidate — shipped code with a bypassable
-control is shipped code.
+deprecated, opt-in, or documented as dangerous, or because the repository's
+README/specs label the target as a demo, training sandbox, or intentionally
+vulnerable behavior. Record any operational precondition and keep the candidate —
+shipped code with a bypassable control is shipped code.
 
 ## The Finding Bar
 

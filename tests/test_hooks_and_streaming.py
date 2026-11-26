@@ -813,3 +813,65 @@ async def test_configure_shell_tools_rewrites_abs_workdir_and_catches_value_erro
         json.dumps({"cmd": "pwd", "workdir": "bad/rel"}),
     )
     assert res2 == "exec_command error: manifest path must be relative: rel-bad"
+
+
+async def test_emit_stopped_on_cancel_and_turn_clock_reset(tmp_path: Path) -> None:
+    import time as _time
+    from types import SimpleNamespace
+
+    from agents import RawResponsesStreamEvent, RunItemStreamEvent
+    from agents.items import ToolCallOutputItem
+
+    from synapse.core.execution import _drain_stream_events, _emit_stopped_on_cancel
+
+    run_dir = tmp_path / "cancel_metrics"
+    bus = MissionEventBus(run_dir, run_id="r-cancel")
+    ctx = AgentRunContext(
+        run_id="r-cancel",
+        run_dir=run_dir,
+        agent_id="b-cancel",
+        agent_name="BREACH Cancel",
+        role="BREACH",
+        event_bus=bus,
+        ledger=TokenCostLedger(),
+        settings=Settings(),
+    )
+    ctx._agent_requests = 3
+    ctx._agent_cost_usd = 0.42
+    _emit_stopped_on_cancel(ctx)
+    bus.close()
+
+    events = [ev for ev in bus.replay_since(0) if ev.type == "agent_lifecycle"]
+    assert events[-1].data["status"] == "stopped"
+    assert events[-1].data["requests"] == 3
+    assert abs(float(events[-1].data["cost_usd"]) - 0.42) < 1e-9
+
+    # _drain_stream_events resets turn_clock on response.created and tool_output completion.
+    t0 = _time.monotonic() - 25.0
+    clock = [t0]
+
+    class _DummyAgent:
+        pass
+
+    dummy_agent = _DummyAgent()
+
+    class _FakeStreamRes:
+        async def stream_events(self) -> AsyncIterator[Any]:
+            yield RawResponsesStreamEvent(data=SimpleNamespace(type="response.created"))  # type: ignore[arg-type]
+            yield RunItemStreamEvent(
+                name="tool_output",
+                item=ToolCallOutputItem(
+                    agent=dummy_agent,  # type: ignore[arg-type]
+                    raw_item={"type": "function_call_output", "call_id": "c1", "output": "ok"},  # type: ignore[arg-type]
+                    output="ok",
+                ),
+            )
+
+    await _drain_stream_events(
+        _FakeStreamRes(),
+        run_ctx=ctx,
+        model_name="gpt-5",
+        call_id_to_name={"c1": "think"},
+        turn_clock=clock,
+    )
+    assert clock[0] > t0 + 10.0

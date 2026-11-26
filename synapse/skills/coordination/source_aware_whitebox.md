@@ -14,10 +14,10 @@ Increase white-box coverage by combining source-aware triage with dynamic valida
 ## Recommended Workflow
 
 1. Run a single Stage-1 bootstrap pass before deep fan-out:
-   - Execute one baseline SAST/SCA bundle (`opengrep`, `sg`/`tree-sitter`, `gitleaks`/`trufflehog`, `trivy fs --offline-scan`).
-   - Enumerate **every concrete route/handler/entrypoint** (from routers, OpenAPI/GraphQL specs, controllers, error handlers, and lifecycle/setup/reset routes) and dangerous sinks — never summarize routes with wildcards (`/users/*`).
-   - Boot **one** shared live app instance, seed non-admin test principals, and publish URL, port, venv path, and credentials to shared team notes so Stage-2 hunters reuse them.
-2. Partition Stage-2 dynamic PoC validation by disjoint positive route/component ownership (each owner covers all relevant flaw classes on its routes; no negative cross-exclusions).
+   - Execute one language-scoped baseline SAST/SCA bundle (`opengrep` restricted to detected stack languages + `generic/secrets`, `sg`/`tree-sitter`, `gitleaks`/`trufflehog`, `trivy fs --offline-scan`).
+   - Enumerate **every concrete backend route/handler/entrypoint** (from routers, OpenAPI/GraphQL specs, controllers, error handlers, and lifecycle/setup/reset routes) **AND frontend/SPA client routes, templates, client auth guards, and DOM sinks** — never stop at an SPA catch-all or summarize routes with wildcards (`/users/*`).
+   - Verify a live deployed URL OR boot **one** shared live app instance, seed non-admin test principals, and publish URL, port, venv path, frontend routes, and credentials to shared team notes so Stage-2 hunters reuse them.
+2. Partition Stage-2 dynamic PoC validation by disjoint positive route/component ownership (each owner covers all relevant flaw classes on its routes; no negative cross-exclusions), and launch a dedicated browser/SPA hunter (`tooling/agent_browser`, `vulnerabilities/xss`, `vulnerabilities/browser_security`) whenever a web frontend or HTML UI is present.
 3. Perform a post-evidence pass to chain confirmed primitives into higher-impact exploits and keep every finding evidence-driven.
 
 ## Source-Aware Triage Stack

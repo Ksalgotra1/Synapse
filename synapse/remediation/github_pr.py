@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess  # nosec B404
 import tempfile
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -27,24 +28,64 @@ from synapse.remediation.github_auth import (
     resolve_github_access_token,
     scrub_secrets,
 )
-from synapse.remediation.prompts import _PR_BODY_HEADING_RE
 from synapse.remediation.scratch import CANONICAL_GIT_DIFF_CONFIG
 from synapse.report.writer import atomic_write_json, atomic_write_text
 
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
-
     from synapse.config.settings import Settings
     from synapse.report.state import ReportState
 
 
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_CONV_PREFIX_RE = re.compile(r"^(?:fix|chore|security)(?:\([^)]*\))?:\s*", re.IGNORECASE)
+_BRACKETED_REPORT_ID_RE = re.compile(r"(?:\s*[\[(]?\bvuln-\d{4,}\b[\])]?)")
+_GATE_ACTOR_TOKEN_RE = re.compile(r"\bgate-vuln-[A-Za-z0-9_-]+\b", re.IGNORECASE)
+_INTERNAL_ROLE_TOKEN_RE = re.compile(
+    r"\b(?:SYNAPSE(?:\s+(?:Remediation|Core|MEND|GATE|BREACH))?|MEND|GATE|BREACH)\b"
+    r"|\bCORE\s+(?:agent|orchestrator)\b"
+)
+_CONTAINER_VENV_BIN_RE = re.compile(
+    r"/tmp/(?:synapse-env-[A-Za-z0-9._-]+|[A-Za-z0-9._-]*venv[A-Za-z0-9._-]*)/bin/"  # noqa: S108  # nosec B108
+    r"([A-Za-z0-9._-]+)"
+)
+_CONTAINER_SCRATCH_RE = re.compile(
+    r"/tmp/synapse-scratch/[A-Za-z0-9._-]+/?"  # noqa: S108  # nosec B108
+)
+_CONTAINER_WORKSPACE_RE = re.compile(r"/workspace/[A-Za-z0-9._-]+/")
+_CONTAINER_PATCH_TMP_RE = re.compile(
+    r"/tmp/mend-[A-Za-z0-9._-]+\.patch"  # noqa: S108  # nosec B108
+)
+_INTERNAL_PROSE_LINE_RE = re.compile(
+    r"^\s*(?:[-*]\s*\*{0,2})?(?:"
+    r"GATE\s+Reviewer\b|"
+    r"Verified\s+Diff\s+SHA-?256\b|"
+    r"Scratch\s+diff\s+SHA-?256\b|"
+    r"Harness\s+Verified\s+Checks\b|"
+    r"Audit\s+Notes\b|"
+    r"Coverage\s+inventory\b|"
+    r"Caller\s+classification\b|"
+    r"Verification\s+gates\b|"
+    r"Invariant\s*:|"
+    r"(?:Patch\s+)?SHA-?256\s*:\s*[0-9a-f]{32,}|"
+    r"diff_sha256\b"
+    r")",
+    re.IGNORECASE,
+)
+_GATE_APPROVED_LINE_RE = re.compile(r"^\s*GATE\b.*\bapproved\b", re.IGNORECASE)
+_HEADING_PRESENT_RE = re.compile(r"^#{1,3}\s+Summary\b", re.IGNORECASE | re.MULTILINE)
+_CHANGES_HEADING_RE = re.compile(
+    r"^#{1,3}\s+(?:Changes|Before\s*&\s*After)\b", re.IGNORECASE | re.MULTILINE
+)
+_VERIF_HEADING_RE = re.compile(
+    r"^#{1,3}\s+(?:Verification|Testing(?:\s*&\s*Verification)?)\b",
+    re.IGNORECASE | re.MULTILINE,
+)
 
 
 @dataclass(frozen=True)
 class PRStageResult:
-    """Verified local ``synapse/fix-<report_id>`` branch commit and PR proposal files."""
+    """Verified local fix branch commit and PR proposal files."""
 
     report_id: str
     branch_name: str
@@ -64,7 +105,7 @@ class PRStageResult:
 
 @dataclass(frozen=True)
 class PRPublishResult:
-    """Result of publishing (or policy-blocking) a staged ``synapse/fix-<report_id>`` PR."""
+    """Result of publishing (or policy-blocking) a staged security fix PR."""
 
     staged: PRStageResult
     published: bool
@@ -196,60 +237,161 @@ def _resolve_repo_for_pr(
     )
 
 
+def sanitize_public_pr_title(title: str, *, fallback_title: str = "") -> str:
+    """Return a crisp Conventional Commit PR title free of internal IDs or jargon."""
+    raw = (
+        str(title or "").strip()
+        or str(fallback_title or "").strip()
+        or "remediate security issue"
+    )
+    cleaned = _BRACKETED_REPORT_ID_RE.sub("", raw)
+    cleaned = _GATE_ACTOR_TOKEN_RE.sub("", cleaned)
+    cleaned = _INTERNAL_ROLE_TOKEN_RE.sub("", cleaned)
+    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip(" \t-:")
+    if not cleaned:
+        cleaned = "remediate security issue"
+    if not _CONV_PREFIX_RE.match(cleaned):
+        cleaned = f"fix(security): {cleaned}"
+    elif not cleaned.lower().startswith("fix("):
+        body_part = _CONV_PREFIX_RE.sub("", cleaned, count=1).strip()
+        cleaned = f"fix(security): {body_part or 'remediate security issue'}"
+    if len(cleaned) <= 80:
+        return cleaned
+    cut = cleaned[:77].rsplit(" ", 1)[0].rstrip(" ,;:-")
+    return (cut if len(cut) >= 24 else cleaned[:77].rstrip()) + "..."
+
+
+def sanitize_public_pr_text(text: str) -> str:
+    """Normalize container paths and strip any leaked internal SYNAPSE/MEND/GATE jargon."""
+    if not text:
+        return ""
+    cleaned = _CONTAINER_VENV_BIN_RE.sub(r"\1", text)
+    cleaned = _CONTAINER_SCRATCH_RE.sub("", cleaned)
+    cleaned = _CONTAINER_WORKSPACE_RE.sub("", cleaned)
+    cleaned = _CONTAINER_PATCH_TMP_RE.sub("patch", cleaned)
+    cleaned = re.sub(r"\bdiff_sha256\b", "patch digest", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\bsynapse-base\b", "base", cleaned, flags=re.IGNORECASE)
+
+    filtered_lines: list[str] = []
+    for raw_line in cleaned.splitlines():
+        if _INTERNAL_PROSE_LINE_RE.match(raw_line) or _GATE_APPROVED_LINE_RE.match(raw_line):
+            continue
+        norm_line = _GATE_ACTOR_TOKEN_RE.sub("", raw_line)
+        norm_line = _BRACKETED_REPORT_ID_RE.sub("", norm_line)
+        norm_line = _INTERNAL_ROLE_TOKEN_RE.sub("", norm_line)
+        norm_line = re.sub(r"  +", " ", norm_line).rstrip()
+        filtered_lines.append(norm_line)
+
+    result = "\n".join(filtered_lines).strip()
+    return re.sub(r"\n{3,}", "\n\n", result)
+
+
+def build_clean_pr_branch_name(
+    pr_title: str,
+    finding_title: str,
+    report_id: str,
+    *,
+    used_branches: Mapping[str, str] | None = None,
+) -> str:
+    """Build a descriptive, open-source ``fix/<slug>`` branch name without internal IDs."""
+    source = sanitize_public_pr_title(pr_title, fallback_title=finding_title)
+    desc = _CONV_PREFIX_RE.sub("", source, count=1).strip().lower()
+    slug = re.sub(r"[^a-z0-9]+", "-", desc).strip("-")
+    if len(slug) > 54:
+        cut = slug[:54].rsplit("-", 1)[0].strip("-")
+        slug = cut if len(cut) >= 16 else slug[:54].strip("-")
+    if not slug:
+        short_hash = hashlib.sha256(report_id.encode("utf-8")).hexdigest()[:6]
+        slug = f"security-patch-{short_hash}"
+    base_branch = f"fix/{slug}"
+
+    taken_by_others = {
+        str(b).strip()
+        for rid, b in (used_branches or {}).items()
+        if rid != report_id and str(b or "").strip()
+    }
+    if base_branch not in taken_by_others:
+        return base_branch
+    suffix = 2
+    while f"{base_branch}-{suffix}" in taken_by_others:
+        suffix += 1
+    return f"{base_branch}-{suffix}"
+
+
+def _format_clean_verification_section(patch_meta: Mapping[str, Any]) -> str:
+    verif = patch_meta.get("verification_checks")
+    if not isinstance(verif, Mapping):
+        return ""
+    lines: list[str] = []
+    for item in verif.get("results") or ():
+        if not isinstance(item, Mapping):
+            continue
+        cmd = sanitize_public_pr_text(str(item.get("command") or "").strip())
+        if not cmd:
+            continue
+        passed = bool(item.get("passed"))
+        timed_out = bool(item.get("timed_out"))
+        status = "Passed" if passed else ("Timed out" if timed_out else "Failed")
+        lines.append(f"- `{cmd}` — {status}")
+    for skipped in verif.get("skipped_checks") or ():
+        if not isinstance(skipped, Mapping):
+            continue
+        kind = str(skipped.get("kind") or "checks").strip()
+        reason = sanitize_public_pr_text(str(skipped.get("reason") or "").strip())
+        if reason:
+            lines.append(f"- *{kind}:* Not run locally ({reason})")
+    if not lines:
+        return ""
+    return "\n".join(lines)
+
+
 def render_pr_body(
     *,
     finding: dict[str, Any],
     patch_meta: dict[str, Any],
     governance: GovernanceReport,
 ) -> tuple[str, str]:
-    """Render concise maintainer-ready PR title and Markdown body."""
-    rid = str(finding.get("report_id") or "vuln-0000")
-    title = str(finding.get("title") or "Security remediation").strip()
-    sev = str(finding.get("severity") or "high").upper()
-    cwe = str(finding.get("cwe") or "").strip()
-    cvss = finding.get("cvss_score")
-    diff_sha = str(patch_meta.get("diff_sha256") or "")
-    reviewer = str(patch_meta.get("reviewer_agent_id") or "GATE")
+    """Render clean, open-source PR title and Markdown body without internal jargon."""
+    raw_title = str(finding.get("title") or "Security remediation").strip()
+    explicit_pr_title = str(finding.get("fix_pr_title") or patch_meta.get("pr_title") or "").strip()
+    pr_title = sanitize_public_pr_title(explicit_pr_title, fallback_title=raw_title)
 
-    pr_title = f"fix(security): {title} [{rid}]"
-    if len(pr_title) > 120:
-        pr_title = pr_title[:116] + "..."
+    raw_body = str(finding.get("fix_pr_body") or patch_meta.get("pr_body") or "").strip()
+    cleaned_body = sanitize_public_pr_text(raw_body)
+    changed = [str(p) for p in (patch_meta.get("changed_files") or ()) if str(p).strip()]
+    verif_block = _format_clean_verification_section(patch_meta)
 
-    lines = [
-        f"## Security Fix — `{rid}`: {title}",
-        "",
-        f"- **Severity:** **{sev}**"
-        + (f" (CVSS `{cvss}`)" if cvss is not None else "")
-        + (f" | **CWE:** `{cwe}`" if cwe else ""),
-        f"- **GATE Reviewer:** `{reviewer}`",
-        f"- **Verified Diff SHA-256:** `{diff_sha}`",
-        "",
-    ]
-    fix_pr_body = str(finding.get("fix_pr_body") or "").strip()
-    if fix_pr_body:
-        lines.extend([fix_pr_body, ""])
-    fix_verif = str(finding.get("fix_verification") or "").strip()
-    if fix_verif and fix_pr_body:
-        trimmed = _PR_BODY_HEADING_RE.sub("", fix_verif).strip()
-        if trimmed != fix_verif:
-            fix_verif = trimmed
-        elif fix_verif.endswith(fix_pr_body):
-            fix_verif = fix_verif[: -len(fix_pr_body)].strip()
-    if fix_verif and fix_verif != fix_pr_body:
-        lines.extend(["### Verification & Checks", "", fix_verif, ""])
-
-    changed = patch_meta.get("changed_files") or []
-    if changed:
-        lines.append("### Modified Files")
-        lines.append("")
-        lines.extend(f"- `{p}`" for p in changed)
-        lines.append("")
+    lines: list[str] = []
+    if cleaned_body and _HEADING_PRESENT_RE.search(cleaned_body):
+        lines.extend([cleaned_body, ""])
+        if changed and not _CHANGES_HEADING_RE.search(cleaned_body):
+            lines.extend(["## Changes", ""])
+            lines.extend(f"- `{p}`" for p in changed)
+            lines.append("")
+        if verif_block and not _VERIF_HEADING_RE.search(cleaned_body):
+            lines.extend(["## Verification", "", verif_block, ""])
+    else:
+        cwe = str(finding.get("cwe") or "").strip()
+        summary_text = cleaned_body or sanitize_public_pr_text(
+            str(finding.get("remediation_steps") or finding.get("description") or "").strip()
+        )
+        if not summary_text:
+            summary_text = f"Addresses `{raw_title}`."
+        if cwe and cwe not in summary_text:
+            summary_text = f"{summary_text} ({cwe})"
+        lines.extend(["## Summary", "", summary_text, ""])
+        if changed:
+            lines.extend(["## Changes", ""])
+            lines.extend(f"- `{p}`" for p in changed)
+            lines.append("")
+        if verif_block:
+            lines.extend(["## Verification", "", verif_block, ""])
 
     if governance.pr_template_content:
         lines.extend(
             [
                 "---",
-                "### Repository PR Checklist",
+                "## Repository PR Checklist",
                 "",
                 governance.pr_template_content,
                 "",
@@ -315,6 +457,36 @@ def _resolve_base_refs(
     return "HEAD", default_branch
 
 
+def _extract_commit_summary(pr_body: str, finding: Mapping[str, Any]) -> str:
+    """Extract a crisp 1-2 sentence commit body with zero internal jargon."""
+    clean_body = sanitize_public_pr_text(pr_body)
+    paragraphs = [
+        p.strip()
+        for p in re.split(r"\n\s*\n", clean_body)
+        if p.strip()
+        and not p.strip().startswith(("#", "|", "```", "> [!"))
+    ]
+    if paragraphs:
+        return paragraphs[0][:300].strip()
+    fallback = sanitize_public_pr_text(str(finding.get("description") or "").strip())
+    return fallback[:300].strip()
+
+
+def _git_author_args(target_repo: Path) -> list[str]:
+    name = _run_git(target_repo, ["config", "--get", "user.name"], check=False).stdout.decode(
+        "utf-8", errors="replace"
+    ).strip()
+    email = _run_git(target_repo, ["config", "--get", "user.email"], check=False).stdout.decode(
+        "utf-8", errors="replace"
+    ).strip()
+    args: list[str] = []
+    if not name:
+        args.extend(["-c", "user.name=Security Contributor"])
+    if not email:
+        args.extend(["-c", "user.email=security@users.noreply.github.com"])
+    return args
+
+
 def _commit_patch_in_worktree(
     *,
     target_repo: Path,
@@ -325,6 +497,8 @@ def _commit_patch_in_worktree(
     expected_sha: str,
     patch_meta: dict[str, Any],
     finding: dict[str, Any],
+    pr_title: str,
+    pr_body: str,
 ) -> tuple[bool, str, str]:
     tmp_wt = Path(tempfile.mkdtemp(prefix=f"synapse-pr-{safe_id}-"))
     try:
@@ -360,22 +534,16 @@ def _commit_patch_in_worktree(
                 f"Applied staged diff SHA-256 {staged_sha!r} != GATE {expected_sha!r}."
             )
 
-        commit_msg = "\n".join(
-            [
-                f"fix(security): remediate {finding.get('title', safe_id)} ({safe_id})",
-                "",
-                f"Synapse-Report-Id: {safe_id}",
-                f"Synapse-Gate-Diff-Sha256: {expected_sha}",
-                f"Synapse-Gate-Reviewer: {patch_meta.get('reviewer_agent_id', 'GATE')}",
-            ]
-        )
+        summary_para = _extract_commit_summary(pr_body, finding)
+        commit_lines = [pr_title]
+        if summary_para and summary_para.lower() != pr_title.lower():
+            commit_lines.extend(["", summary_para])
+        commit_msg = "\n".join(commit_lines)
+        author_args = _git_author_args(tmp_wt)
         _run_git(
             tmp_wt,
             [
-                "-c",
-                "user.name=SYNAPSE Remediation",
-                "-c",
-                "user.email=synapse@users.noreply.github.com",
+                *author_args,
                 "commit",
                 "--no-gpg-sign",
                 "-m",
@@ -424,7 +592,7 @@ def stage_fix_branch_and_proposal(
     base_branch: str | None = None,
     token: str | None = None,
 ) -> PRStageResult:
-    """Verify GATE diff hash, commit ``synapse/fix-<id>`` in isolated worktree, stage proposal."""
+    """Verify GATE diff hash, commit clean ``fix/<slug>`` in isolated worktree, stage PR."""
     if not _SAFE_ID_RE.match(report_id.strip()):
         raise ValueError(f"Invalid report_id {report_id!r}.")
     safe_id = report_id.strip()
@@ -473,7 +641,19 @@ def stage_fix_branch_and_proposal(
         target_repo, explicit_base=base_branch, patch_meta=patch_meta
     )
 
-    branch_name = f"synapse/fix-{safe_id}"
+    pr_title, pr_body = render_pr_body(
+        finding=finding, patch_meta=patch_meta, governance=governance
+    )
+    used_branches = {
+        rid: str(rec.get("branch") or "")
+        for rid, rec in report_state.list_pr_records().items()
+    }
+    branch_name = build_clean_pr_branch_name(
+        pr_title,
+        str(finding.get("title") or ""),
+        safe_id,
+        used_branches=used_branches,
+    )
     rebased, staged_sha, commit_sha = _commit_patch_in_worktree(
         target_repo=target_repo,
         safe_id=safe_id,
@@ -483,10 +663,8 @@ def stage_fix_branch_and_proposal(
         expected_sha=expected_sha,
         patch_meta=patch_meta,
         finding=finding,
-    )
-
-    pr_title, pr_body = render_pr_body(
-        finding=finding, patch_meta=patch_meta, governance=governance
+        pr_title=pr_title,
+        pr_body=pr_body,
     )
     proposals_dir = report_state.run_dir / "pr_proposals"
     proposal_md_path = proposals_dir / f"{safe_id}.md"
@@ -727,6 +905,7 @@ __all__ = [
     "GovernanceReport",
     "PRPublishResult",
     "PRStageResult",
+    "build_clean_pr_branch_name",
     "build_github_app_jwt",
     "git_auth_env",
     "inspect_repo_governance",
@@ -734,6 +913,8 @@ __all__ = [
     "publish_github_pr",
     "render_pr_body",
     "resolve_github_access_token",
+    "sanitize_public_pr_text",
+    "sanitize_public_pr_title",
     "scrub_secrets",
     "stage_fix_branch_and_proposal",
 ]

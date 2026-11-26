@@ -572,6 +572,7 @@ class ReportState:
                     "patch_path",
                     "fix_locations",
                     "fix_verification",
+                    "fix_pr_title",
                     "fix_pr_body",
                 )
                 target = next((f for f in self._findings if f.get("report_id") == report_id), None)
@@ -630,6 +631,11 @@ class ReportState:
         with self._lock:
             found = self._pr_records.get(report_id)
             return dict(found) if found is not None else None
+
+    def list_pr_records(self) -> dict[str, dict[str, Any]]:
+        """Return shallow copies of all persisted PR records keyed by ``report_id``."""
+        with self._lock:
+            return {rid: dict(rec) for rid, rec in self._pr_records.items()}
 
     def record_pr_status(self, report_id: str, record: Mapping[str, Any]) -> dict[str, Any]:
         """Persist per-finding PR generation/publication state."""

@@ -671,8 +671,8 @@ async def test_load_skill_batch_deduplication_resources_and_role_enforcement() -
 
 def test_render_system_and_scope_prompts_for_all_roles() -> None:
     role_ceilings = {
-        "CORE": 36_000,
-        "BREACH": 48_000,
+        "CORE": 48_000,
+        "BREACH": 54_000,
         "MEND": 44_000,
         "GATE": 36_000,
     }
@@ -718,7 +718,7 @@ def test_render_system_and_scope_prompts_for_all_roles() -> None:
         is_whitebox=True,
         is_diff_scoped=True,
     )
-    assert len(breach_deep_diff) < 56_000
+    assert len(breach_deep_diff) < 60_000
     assert 'name="scan_modes/deep"' in breach_deep_diff
     assert 'name="scan_modes/diff"' in breach_deep_diff
 
@@ -1083,8 +1083,8 @@ def test_namespace_and_sandbox_path_hygiene() -> None:
 
 def test_full_mission_tools_match_prompt_listed_tools_across_all_roles() -> None:
     max_chars_by_role = {
-        "CORE": 32_000,
-        "BREACH": 52_000,
+        "CORE": 48_000,
+        "BREACH": 54_000,
         "MEND": 44_000,
         "GATE": 34_000,
     }
@@ -1362,3 +1362,49 @@ def test_mend_gate_isolation_and_secret_redaction_rules() -> None:
 
     _, sca_body = load_skill_content("custom/dependency_cve_scanning", "BREACH")
     assert "--skip-version-check --disable-telemetry" in sca_body
+
+
+def test_core_delegatable_catalog_aliases_and_browser_hybrid_preloads() -> None:
+    core_agent = build_synapse_agent(
+        name="CORE-orch",
+        role="CORE",
+        extra_tools=build_mission_tools(role="CORE", single_agent=False),
+        has_web_target=True,
+        is_hybrid_mode=True,
+        run_as=None,
+    )
+    assert '<delegatable_skills target_role="BREACH"' in core_agent.instructions
+    assert "`tooling/agent_browser`:" in core_agent.instructions
+    assert "`vulnerabilities/xss`:" in core_agent.instructions
+
+    for alias, canonical in (
+        ("vulnerabilities/authentication", "vulnerabilities/authentication_jwt"),
+        ("agent-browser", "tooling/agent_browser"),
+        ("vulnerabilities/api_security", "vulnerabilities/broken_function_level_authorization"),
+    ):
+        assert resolve_skill_name(alias) == canonical
+
+    with pytest.raises(ValueError, match="Closest matches:"):
+        validate_requested_skills(["vulnerabilities/sql_injecton"], "BREACH")
+
+    breach_web = build_synapse_agent(
+        name="BREACH-web",
+        role="BREACH",
+        is_whitebox=True,
+        has_web_target=True,
+        is_hybrid_mode=True,
+        run_as=None,
+    )
+    assert "tooling/agent_browser" in get_agent_preloaded_skills(breach_web)
+    assert "Combined Mode" in breach_web.instructions
+    assert "target.local" in breach_web.instructions
+
+    scope_hybrid = render_scope_prompt(
+        targets=[
+            {"type": "local_code", "original": "/tmp/app", "workspace_subdir": "app"},
+            {"type": "web_application", "original": "http://host.docker.internal:3000"},
+        ],
+        workspace_mounts=[{"target": "/workspace/app", "read_only": True}],
+        role="CORE",
+    )
+    assert "Combined (Hybrid) Mode" in scope_hybrid

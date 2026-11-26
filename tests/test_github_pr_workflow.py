@@ -188,11 +188,12 @@ def test_stage_pr_isolated_worktree_preserves_branch_dirty_tree_and_rebase(tmp_p
     (repo / "notes.txt").write_text("do not lose my wip edits\n")
 
     staged = stage_fix_branch_and_proposal(report_state=state, report_id="vuln-0001")
-    assert staged.branch_name == "synapse/fix-vuln-0001"
+    assert staged.branch_name == "fix/idor-in-fetch"
     assert staged.rebased is False
     assert staged.staged_diff_sha256 == diff_sha
     assert staged.proposal_md_path.is_file()
     assert "## Checklist" in staged.pr_body
+    assert "[vuln-0001]" not in staged.pr_title
     assert state.get_pr_record("vuln-0001") is not None
 
     assert _git(repo, "symbolic-ref", "--short", "HEAD") == "feature/wip"
@@ -200,8 +201,10 @@ def test_stage_pr_isolated_worktree_preserves_branch_dirty_tree_and_rebase(tmp_p
     assert len(_git(repo, "worktree", "list", "--porcelain").split("worktree ")) == 2
 
     commit_body = _git(repo, "log", "-1", "--format=%B", staged.branch_name)
-    assert "Synapse-Report-Id: vuln-0001" in commit_body
-    assert f"Synapse-Gate-Diff-Sha256: {diff_sha}" in commit_body
+    assert "Synapse-Report-Id" not in commit_body
+    assert "Synapse-Gate-Diff-Sha256" not in commit_body
+    assert "vuln-0001" not in commit_body
+    assert _git(repo, "log", "-1", "--format=%an", staged.branch_name) == "Repo Owner"
 
     _git(repo, "checkout", "-b", "release-next", "main")
     (repo / "README.md").write_text("# Release\n")
@@ -423,7 +426,7 @@ def test_cli_pr_remediate_and_renderer_cards(
         data={
             "status": "published",
             "report_id": "vuln-0001",
-            "branch": "synapse/fix-vuln-0001",
+            "branch": "fix/idor-in-fetch",
             "pr_url": "https://github.com/acme/demo/pull/99",
             "proposal_md_path": str(run_dir / "pr_proposals" / "vuln-0001.md"),
         },
@@ -658,7 +661,7 @@ async def test_pr_edge_cases_warm_clone_feature_base_dedupe_and_empty_patch(
     shutil.rmtree(fake_stage_root)
     assert persisted_stage.repo_path == (ephem_run / "pr_clones" / "vuln-0001").resolve()
     assert (persisted_stage.repo_path / ".git").exists()
-    assert "synapse/fix-vuln-0001" in _git(persisted_stage.repo_path, "branch", "--list")
+    assert "fix/idor" in _git(persisted_stage.repo_path, "branch", "--list")
 
     # 5. _maybe_stage_or_publish_prs does not double-stage when publishing
     stage_calls = 0
@@ -752,3 +755,79 @@ def test_cli_remediate_exits_nonzero_on_error_decision(tmp_path: Path, monkeypat
 
     monkeypatch.setattr(cli_rem_mod, "remediate_findings", _fail_batch)
     assert cli_main(["remediate", str(run_dir), "--findings", "vuln-0001", "--no-live"]) == 1
+
+
+def test_clean_oss_pr_sanitization_and_collision_deduplication(tmp_path: Path) -> None:
+    from synapse.remediation.github_pr import (
+        build_clean_pr_branch_name,
+        sanitize_public_pr_text,
+        sanitize_public_pr_title,
+    )
+
+    assert (
+        sanitize_public_pr_title(
+            "fix(security): Block public admin signup [vuln-0006] via MEND"
+        )
+        == "fix(security): Block public admin signup via"
+    )
+    noisy_body = (
+        "Invariant: Users cannot self-assign admin.\n"
+        "GATE Reviewer: gate-vuln-0006-r1\n"
+        "Verified Diff SHA-256: " + ("a" * 64) + "\n"
+        "Coverage inventory: /tmp/synapse-scratch/vuln-0006/app.py\n"
+        "## Summary\n\n"
+        "Forces `admin=False` during user registration (CWE-269).\n\n"
+        "## Verification\n\n"
+        "- `/tmp/synapse-env-vuln-0006/bin/python -m unittest tests/test_auth.py` — Passed\n"
+        "- Audited against synapse-base\n"
+    )
+    pr_title, pr_body = render_pr_body(
+        finding={
+            "report_id": "vuln-0006",
+            "title": "Public admin privilege assignment [vuln-0006]",
+            "severity": "critical",
+            "cwe": "CWE-269",
+            "fix_pr_title": (
+                "fix(security): prevent public registration from assigning admin privileges"
+            ),
+            "fix_pr_body": noisy_body,
+        },
+        patch_meta={
+            "diff_sha256": "b" * 64,
+            "changed_files": ["app.py"],
+            "reviewer_agent_id": "gate-vuln-0006-r1",
+        },
+        governance=inspect_repo_governance(tmp_path),
+    )
+    assert pr_title == "fix(security): prevent public registration from assigning admin privileges"
+    for forbidden in (
+        "MEND",
+        "GATE",
+        "BREACH",
+        "SYNAPSE",
+        "vuln-0006",
+        "gate-vuln-",
+        "diff_sha256",
+        "synapse-base",
+        "Coverage inventory",
+        "GATE Reviewer",
+        "Verified Diff SHA-256",
+        "/tmp/synapse-",
+        "Invariant:",
+    ):
+        assert forbidden not in pr_title, f"Leaked {forbidden!r} in PR title"
+        assert forbidden not in pr_body, f"Leaked {forbidden!r} in PR body"
+    assert "python -m unittest tests/test_auth.py" in pr_body
+    assert "## Changes" in pr_body
+
+    clean_sanitized = sanitize_public_pr_text("/tmp/iso-venv/bin/pytest -q")
+    assert clean_sanitized == "pytest -q"
+
+    b1 = build_clean_pr_branch_name(pr_title, "IDOR", "vuln-0001")
+    b2 = build_clean_pr_branch_name(pr_title, "IDOR", "vuln-0002", used_branches={"vuln-0001": b1})
+    b3 = build_clean_pr_branch_name(
+        pr_title, "IDOR", "vuln-0003", used_branches={"vuln-0001": b1, "vuln-0002": b2}
+    )
+    assert b1.startswith("fix/") and "vuln-" not in b1
+    assert b2 == f"{b1}-2"
+    assert b3 == f"{b1}-3"

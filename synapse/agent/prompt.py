@@ -20,6 +20,7 @@ from synapse.skills import (
     _resolve_in_catalog,
     _validate_in_catalog,
     discover_skills,
+    render_delegatable_skills_catalog_xml,
     render_skills_catalog_xml,
 )
 
@@ -170,12 +171,31 @@ def _safe_load_from_catalog(
     )
 
 
+def classify_target_modes(
+    targets: Sequence[Mapping[str, Any]] | None,
+    *,
+    is_whitebox: bool | None = None,
+) -> tuple[bool, bool]:
+    """Return ``(has_web_target, is_hybrid_mode)`` inferred from target descriptors."""
+    items = list(targets or ())
+    has_live = any(
+        str(t.get("type") or "").strip() in ("web_application", "ip_address") for t in items
+    )
+    has_code = (
+        any(str(t.get("type") or "").strip() in ("local_code", "repository") for t in items)
+        if is_whitebox is None
+        else bool(is_whitebox)
+    )
+    return (has_live or not has_code), (has_live and has_code)
+
+
 def _default_shared_skill_names(
     role: RoleType,
     *,
     scan_mode: str,
     is_whitebox: bool,
     is_diff_scoped: bool,
+    has_web_target: bool = False,
 ) -> list[str]:
     """Return ordered baseline shared skills preloaded before ``<cache_point>``."""
     normalized_mode = (scan_mode or "standard").strip().lower()
@@ -208,6 +228,8 @@ def _default_shared_skill_names(
             names.append("scan_modes/diff")
         if is_whitebox:
             names.append("coordination/source_aware_whitebox")
+        if has_web_target:
+            names.append("tooling/agent_browser")
     elif role == "MEND":
         names.extend(
             [
@@ -233,6 +255,7 @@ def resolve_preloaded_skill_names(
     scan_mode: str = "standard",
     is_whitebox: bool = True,
     is_diff_scoped: bool = False,
+    has_web_target: bool = False,
     skills_dir: Path | None = None,
 ) -> tuple[str, ...]:
     """Return deduplicated canonical names for shared + requested skills of *role*."""
@@ -244,6 +267,7 @@ def resolve_preloaded_skill_names(
         scan_mode=scan_mode,
         is_whitebox=is_whitebox,
         is_diff_scoped=is_diff_scoped,
+        has_web_target=has_web_target,
     ):
         resolved = _resolve_in_catalog(name, catalog)
         if resolved is not None and resolved not in seen:
@@ -266,6 +290,7 @@ def resolve_preloaded_skills(
     scan_mode: str = "standard",
     is_whitebox: bool = True,
     is_diff_scoped: bool = False,
+    has_web_target: bool = False,
     skills_dir: Path | None = None,
     supports_images: bool = True,
     coverage_tools: bool | None = None,
@@ -286,6 +311,7 @@ def resolve_preloaded_skills(
             scan_mode=scan_mode,
             is_whitebox=is_whitebox,
             is_diff_scoped=is_diff_scoped,
+            has_web_target=has_web_target,
         )
     )
 
@@ -314,6 +340,8 @@ def render_system_prompt(
     scan_mode: str = "standard",
     is_whitebox: bool = True,
     is_diff_scoped: bool = False,
+    has_web_target: bool = False,
+    is_hybrid_mode: bool = False,
     parallel_tool_calls: bool = False,
     interactive: bool = False,
     report_tool: str = "create_vulnerability_report",
@@ -340,6 +368,7 @@ def render_system_prompt(
         scan_mode=scan_mode,
         is_whitebox=is_whitebox,
         is_diff_scoped=is_diff_scoped,
+        has_web_target=has_web_target,
     ):
         pair = _safe_load_from_catalog(
             name,
@@ -378,6 +407,11 @@ def render_system_prompt(
         exclude_skills=shared_only_seen,
         catalog=catalog,
     )
+    delegatable_skills_xml = (
+        render_delegatable_skills_catalog_xml("BREACH", skills_dir=skills_dir, catalog=catalog)
+        if role == "CORE"
+        else ""
+    )
     template = _JINJA_ENV.get_template("system_prompt.jinja")
     return template.render(
         agent_name=agent_name,
@@ -385,6 +419,8 @@ def render_system_prompt(
         scan_mode=scan_mode,
         is_whitebox=is_whitebox,
         is_diff_scoped=is_diff_scoped,
+        has_web_target=has_web_target,
+        is_hybrid_mode=is_hybrid_mode,
         parallel_tool_calls=parallel_tool_calls,
         interactive=interactive,
         report_tool=report_tool,
@@ -392,6 +428,7 @@ def render_system_prompt(
         shared_skills=shared_pairs,
         requested_skills=requested_pairs,
         skills_catalog_xml=catalog_xml,
+        delegatable_skills_xml=delegatable_skills_xml,
         **flags.to_prompt_context(),
     )
 
@@ -408,6 +445,7 @@ def render_scope_prompt(
     excluded_paths: Sequence[str] = (),
 ) -> str:
     """Render ``scope.jinja`` as the initial user mission task prompt."""
+    has_web_target, is_hybrid_mode = classify_target_modes(targets)
     template = _JINJA_ENV.get_template("scope.jinja")
     return template.render(
         targets=targets,
@@ -418,12 +456,15 @@ def render_scope_prompt(
         diff_scope=diff_scope,
         mcp_connections=mcp_connections,
         excluded_paths=list(excluded_paths),
+        has_web_target=has_web_target,
+        is_hybrid_mode=is_hybrid_mode,
     )
 
 
 __all__ = [
     "PROMPTS_DIR",
     "ToolCapabilityFlags",
+    "classify_target_modes",
     "render_scope_prompt",
     "render_system_prompt",
     "resolve_preloaded_skill_names",

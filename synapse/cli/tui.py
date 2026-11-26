@@ -684,8 +684,10 @@ class SynapseTUIApp(App[int]):
                 ledger=ledger,
                 mission_handle=handle,
             )
-            if (cfg_spec.auto_remediate or cfg.remediation.auto_remediate) and (
-                scan_res.findings_count > 0
+            if (
+                (cfg_spec.auto_remediate or cfg.remediation.auto_remediate)
+                and scan_res.status == "completed"
+                and scan_res.findings_count > 0
             ):
                 listed = ReportState.from_run_dir(run_dir).list_findings()
                 ids = [str(f["report_id"]) for f in listed]
@@ -1888,11 +1890,13 @@ class SynapseTUIApp(App[int]):
             return
         finding = self.state_store.findings.get(rid, {})
         verdict = self.state_store.gate_verdicts.get(rid, {})
+        pr_rec = self.state_store.pr_records.get(rid, {})
         diff_sha = str(verdict.get("diff_sha256") or finding.get("diff_sha256") or "")
         modal = PRPublishModal(
             report_id=rid,
             title=str(finding.get("title") or rid),
             diff_sha256=diff_sha,
+            branch_name=str(pr_rec.get("branch") or ""),
         )
 
         def _on_choice(choice: dict[str, Any] | None) -> None:

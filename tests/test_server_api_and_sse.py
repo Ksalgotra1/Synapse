@@ -555,7 +555,8 @@ async def test_healthz_mission_artifacts_remediate_and_pr(tmp_path: Path) -> Non
         )
         assert pr_resp.status_code == 200
         pr_data = pr_resp.json()
-        assert pr_data["branch_name"] == "synapse/fix-vuln-0001"
+        assert pr_data["branch_name"].startswith("fix/")
+        assert "vuln-" not in pr_data["branch_name"]
         assert pr_data["status"] == "staged"
 
         # Completed SSE replay returns finite stream via standard httpx ASGITransport.

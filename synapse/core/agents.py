@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from synapse.agent.factory import build_synapse_agent
+from synapse.agent.prompt import classify_target_modes
 from synapse.core.execution import AgentLoopResult, AgentRunContext, run_agent_loop
 from synapse.core.hooks import SUBAGENT_BUDGET_RESERVE
 from synapse.core.inputs import build_child_task_input
@@ -155,6 +156,8 @@ class AgentCoordinator:
         scan_mode: str = "standard",
         is_whitebox: bool = True,
         is_diff_scoped: bool = False,
+        has_web_target: bool | None = None,
+        is_hybrid_mode: bool | None = None,
         interactive: bool = False,
         user_input_callback: Any = None,
         provider: ModelProvider | None = None,
@@ -189,6 +192,9 @@ class AgentCoordinator:
         self.scan_mode = scan_mode
         self.is_whitebox = is_whitebox
         self.is_diff_scoped = is_diff_scoped
+        inferred_web, inferred_hybrid = classify_target_modes(targets, is_whitebox=is_whitebox)
+        self.has_web_target = inferred_web if has_web_target is None else bool(has_web_target)
+        self.is_hybrid_mode = inferred_hybrid if is_hybrid_mode is None else bool(is_hybrid_mode)
         self.interactive = interactive
         self.user_input_callback = user_input_callback
         self.provider = provider
@@ -594,6 +600,8 @@ class AgentCoordinator:
             scan_mode=self.scan_mode,
             is_whitebox=self.is_whitebox,
             is_diff_scoped=self.is_diff_scoped,
+            has_web_target=self.has_web_target,
+            is_hybrid_mode=self.is_hybrid_mode,
             model_name=self.model_override,
             extra_tools=extra_tools,
             mcp_servers=self.mcp_servers if role == "BREACH" else (),

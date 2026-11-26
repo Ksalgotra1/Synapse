@@ -830,17 +830,22 @@ def is_whitebox_scan(targets_info: list[dict[str, Any]]) -> bool:
 
 def collect_local_sources(targets_info: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Build local mount specs for local codebases and cloned repositories."""
+    has_live_target = any(
+        t.get("type") in {"web_application", "ip_address"} for t in targets_info
+    )
     local_sources: list[dict[str, Any]] = []
     for target_info in targets_info:
         details = target_info["details"]
         workspace_subdir = details.get("workspace_subdir")
         if target_info["type"] == "local_code" and "target_path" in details:
+            explicit_ro = details.get("read_only")
+            is_read_only = bool(explicit_ro) if explicit_ro is not None else has_live_target
             local_sources.append(
                 {
                     "source_path": details["target_path"],
                     "workspace_subdir": workspace_subdir,
-                    "protect_metadata": True,
-                    "read_only": bool(details.get("read_only")),
+                    "protect_metadata": not is_read_only,
+                    "read_only": is_read_only,
                 }
             )
         elif target_info["type"] == "repository" and "cloned_repo_path" in details:
