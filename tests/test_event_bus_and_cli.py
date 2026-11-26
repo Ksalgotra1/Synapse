@@ -165,13 +165,59 @@ async def test_scrub_context_images(tmp_path) -> None:
 
 
 async def test_factory_role_and_apply_patch_adaptation(tmp_path) -> None:
+    import subprocess
+
     from agents.sandbox.capabilities import Filesystem
     from agents.tool_context import ToolContext
 
-    from synapse.agent.factory import ViewImageCapability, _configure_filesystem_tools
+    from synapse.agent.factory import ViewImageCapability
+    from synapse.agent.scratch_patch import ScratchApplyPatchCapability
     from synapse.config.settings import ContextSettings
 
-    session = _InMemorySandboxSession(tmp_path)
+    class _RealScratchSession(BaseSandboxSession):
+        def __init__(self, root: Path) -> None:
+            self.state = SandboxSessionState(
+                type="local",
+                snapshot=NoopSnapshot(id="scratch-test"),
+                manifest=Manifest(root=str(root)),
+            )
+
+        def supports_pty(self) -> bool:
+            return False
+
+        async def running(self) -> bool:
+            return True
+
+        async def _exec_internal(
+            self,
+            *command: str | Path,
+            timeout: float | None = None,
+        ) -> ExecResult:
+            proc = subprocess.run(
+                [str(c) for c in command],
+                capture_output=True,
+                timeout=timeout or 15,
+                check=False,
+            )
+            return ExecResult(stdout=proc.stdout, stderr=proc.stderr, exit_code=proc.returncode)
+
+        async def mkdir(self, path: Path, *, parents: bool = False, user: Any = None) -> None:
+            path.mkdir(parents=parents, exist_ok=True)
+
+        async def read(self, path: Path, *, user: Any = None) -> io.IOBase:
+            return io.BytesIO(path.read_bytes())
+
+        async def write(self, path: Path, data: io.IOBase, *, user: Any = None) -> None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data.read())
+
+        async def persist_workspace(self) -> io.IOBase:
+            return io.BytesIO(b"")
+
+        async def hydrate_workspace(self, data: io.IOBase) -> None:
+            return None
+
+    inmem_session = _InMemorySandboxSession(tmp_path)
 
     responses_agent = build_synapse_agent(
         name="Breach-Resp",
@@ -190,88 +236,137 @@ async def test_factory_role_and_apply_patch_adaptation(tmp_path) -> None:
     breach_cap_tools = []
     for cap in responses_agent.capabilities:
         cloned = cap.clone()
-        cloned.bind(session)
+        cloned.bind(inmem_session)
         breach_cap_tools.extend(cloned.tools())
     assert any(isinstance(c, ViewImageCapability) for c in responses_agent.capabilities)
     assert not any(isinstance(c, Filesystem) for c in responses_agent.capabilities)
+    assert not any(isinstance(c, ScratchApplyPatchCapability) for c in responses_agent.capabilities)
     assert any(t.name == "view_image" for t in breach_cap_tools)
     assert not any(t.name == "apply_patch" for t in breach_cap_tools)
 
-    # Verify Filesystem capability configuration adapts Responses vs ChatCompletions safely.
-    fs_resp = Filesystem(
-        configure_tools=lambda ts: _configure_filesystem_tools(
-            ts, context_settings=ContextSettings(), use_responses_api=True
-        )
-    )
-    fs_resp.bind(session)
-    patch_resp = next(t for t in fs_resp.tools() if t.name == "apply_patch")
-    assert isinstance(patch_resp, CustomTool)
-
-    fs_claude = Filesystem(
-        configure_tools=lambda ts: _configure_filesystem_tools(
-            ts, context_settings=ContextSettings(), use_responses_api=False
-        )
-    )
-    fs_claude.bind(session)
-    patch_claude = next(t for t in fs_claude.tools() if t.name == "apply_patch")
-    assert isinstance(patch_claude, FunctionTool)
-    openai_tool_param = Converter.tool_to_openai(patch_claude)
-    assert openai_tool_param["function"]["name"] == "apply_patch"  # type: ignore[index]
-
-    # Verify apply_patch path-escape errors and shell/view_image errors return strings cleanly.
+    exec_tool = next(t for t in breach_cap_tools if t.name == "exec_command")
     tctx: ToolContext[Any] = ToolContext(
         context={},
         tool_name="apply_patch",
         tool_call_id="ap-err",
         tool_arguments="{}",
     )
-    bad_patch_out = await patch_resp.on_invoke_tool(
-        tctx,
-        json.dumps({"type": "create_file", "path": "/tmp/probe.py", "diff": "+print(1)"}),
-    )
-    assert bad_patch_out.startswith("apply_patch error:")
-    assert "exec_command" in bad_patch_out
-
-    async def _raise_path_err(*_a: Any, **_kw: Any) -> str:
-        raise RuntimeError("apply_patch path must not escape root: /tmp/probe.py")
-
-    orig_fs_cap = Filesystem()
-    orig_fs_cap.bind(session)
-    sample_ts = orig_fs_cap.tools()
-    raw_patch = next(t for t in sample_ts if t.name == "apply_patch")
-    raw_view = next(t for t in sample_ts if t.name == "view_image")
-    raw_patch.on_invoke_tool = _raise_path_err  # type: ignore[method-assign]
-    raw_view.on_invoke_tool = _raise_path_err  # type: ignore[method-assign]
-    from agents.sandbox.capabilities.filesystem import FilesystemToolSet
-
-    ts_obj = FilesystemToolSet(view_image=raw_view, apply_patch=raw_patch)  # type: ignore[arg-type]
-    _configure_filesystem_tools(ts_obj, context_settings=ContextSettings(), use_responses_api=True)
-    safe_patch_msg = await ts_obj.apply_patch.on_invoke_tool(tctx, "{}")
-    safe_view_msg = await ts_obj.view_image.on_invoke_tool(tctx, "{}")
-    assert safe_patch_msg.startswith("apply_patch error:") and "/tmp scripts" in safe_patch_msg
-    assert safe_view_msg.startswith("view_image error:")
-
-    exec_tool = next(t for t in breach_cap_tools if t.name == "exec_command")
     bad_exec = await exec_tool.on_invoke_tool(tctx, json.dumps({"cmd": 12345}))
     assert isinstance(bad_exec, str) and bad_exec.startswith("exec_command error:")
 
-    core_agent = build_synapse_agent(
-        name="Core-1",
-        role="CORE",
-        model_name="gpt-5",
-        run_as=None,
-    )
-    assert any(t.name == "finish_scan" for t in core_agent.tools)
-    assert any(isinstance(c, ViewImageCapability) for c in core_agent.capabilities)
-    assert not any(isinstance(c, Filesystem) for c in core_agent.capabilities)
+    for non_patch_role in ("CORE", "GATE"):
+        ag = build_synapse_agent(
+            name=f"{non_patch_role}-1",
+            role=non_patch_role,
+            model_name="gpt-5",
+            run_as=None,
+            scratch_root="/tmp/synapse-scratch/vuln-0001",
+        )
+        assert not any(isinstance(c, ScratchApplyPatchCapability) for c in ag.capabilities)
+        assert not any(isinstance(c, Filesystem) for c in ag.capabilities)
 
-    gate_agent = build_synapse_agent(
-        name="Gate-1",
-        role="GATE",
+    mend_no_scratch = build_synapse_agent(
+        name="Mend-NoScratch",
+        role="MEND",
         model_name="gpt-5",
         run_as=None,
     )
-    assert len(gate_agent.capabilities) == 1
+    assert not any(isinstance(c, ScratchApplyPatchCapability) for c in mend_no_scratch.capabilities)
+
+    scratch_dir = tmp_path / "synapse-scratch" / "vuln-0001"
+    scratch_dir.mkdir(parents=True)
+    (scratch_dir / ".git").mkdir()
+    (scratch_dir / ".git" / "config").write_text("[core]\n", encoding="utf-8")
+    outside_file = tmp_path / "outside.py"
+    outside_file.write_text("SECRET = 1\n", encoding="utf-8")
+    (scratch_dir / "link_out.py").symlink_to(outside_file)
+    (scratch_dir / "link_git").symlink_to(scratch_dir / ".git" / "config")
+
+    real_session = _RealScratchSession(scratch_dir)
+    mend_resp = build_synapse_agent(
+        name="Mend-Resp",
+        role="MEND",
+        model_name="gpt-5",
+        run_as=None,
+        scratch_root=str(scratch_dir),
+    )
+    patch_cap_resp = next(
+        c for c in mend_resp.capabilities if isinstance(c, ScratchApplyPatchCapability)
+    )
+    patch_cap_resp = patch_cap_resp.clone()
+    patch_cap_resp.bind(real_session)
+    patch_resp = next(t for t in patch_cap_resp.tools() if t.name == "apply_patch")
+    assert isinstance(patch_resp, CustomTool)
+
+    mend_claude = build_synapse_agent(
+        name="Mend-Claude",
+        role="MEND",
+        model_name="claude-sonnet-4-5",
+        run_as=None,
+        scratch_root=str(scratch_dir),
+    )
+    patch_cap_claude = next(
+        c for c in mend_claude.capabilities if isinstance(c, ScratchApplyPatchCapability)
+    )
+    patch_cap_claude = patch_cap_claude.clone()
+    patch_cap_claude.bind(real_session)
+    patch_claude = next(t for t in patch_cap_claude.tools() if t.name == "apply_patch")
+    assert isinstance(patch_claude, FunctionTool)
+    openai_tool_param = Converter.tool_to_openai(patch_claude)
+    assert openai_tool_param["function"]["name"] == "apply_patch"  # type: ignore[index]
+
+    # Valid V4A create, update, move, and delete inside scratch_root work end-to-end.
+    res_add = await patch_resp.on_invoke_tool(
+        tctx,
+        "*** Begin Patch\n*** Add File: app/fix.py\n+def ok():\n+    return True\n*** End Patch",
+    )
+    assert "Created app/fix.py" in res_add
+    assert (scratch_dir / "app" / "fix.py").read_text(encoding="utf-8") == (
+        "def ok():\n    return True"
+    )
+
+    res_upd = await patch_claude.on_invoke_tool(
+        tctx,
+        json.dumps(
+            {
+                "patch": (
+                    "*** Begin Patch\n*** Update File: app/fix.py\n*** Move to: app/safe.py\n"
+                    "@@ -1,2 +1,2 @@\n def ok():\n-    return True\n+    return False\n"
+                    "*** End Patch"
+                )
+            }
+        ),
+    )
+    assert "Moved app/fix.py to app/safe.py" in res_upd
+    assert not (scratch_dir / "app" / "fix.py").exists()
+    assert "return False" in (scratch_dir / "app" / "safe.py").read_text(encoding="utf-8")
+
+    res_del = await patch_resp.on_invoke_tool(
+        tctx,
+        "*** Begin Patch\n*** Delete File: app/safe.py\n*** End Patch",
+    )
+    assert "Deleted app/safe.py" in res_del
+    assert not (scratch_dir / "app" / "safe.py").exists()
+
+    # Path traversal, workspace escape, /tmp escape, .git writes, and symlinks are blocked.
+    bad_targets = [
+        ("../../../outside.py", "path"),
+        ("/workspace/demo/app.py", "escapes scratch"),
+        ("/tmp/other-dir/probe.py", "escapes scratch"),
+        (".git/config", ".git"),
+        ("link_out.py", "escapes scratch root"),
+        ("link_git", ".git metadata"),
+    ]
+    for bad_path, expected_hint in bad_targets:
+        bad_out = await patch_resp.on_invoke_tool(
+            tctx,
+            json.dumps({"type": "create_file", "path": bad_path, "diff": "+owned\n"}),
+        )
+        assert bad_out.startswith("apply_patch error:")
+        assert expected_hint in bad_out.lower()
+    assert (scratch_dir / ".git" / "config").read_text(encoding="utf-8") == "[core]\n"
+    assert outside_file.read_text(encoding="utf-8") == "SECRET = 1\n"
+    assert ContextSettings().microcompact_enabled is True
 
 
 class _FakeStreamingModel(Model):
@@ -1041,3 +1136,73 @@ def test_cli_pass3_runtime_and_serve_flags(
     assert cli_main(["serve", "--host", "0.0.0.0", "--allow-unauthenticated"]) == 0
     assert captured_serve["host"] == "0.0.0.0"
     assert captured_serve["allow_unauthenticated"] is True
+
+
+def test_cli_resume_parsing_validation_and_param_resolution(tmp_path: Path) -> None:
+    import pytest
+
+    from synapse.cli.main import _build_parser, _resolve_resume_launch_params, _validate_scan_args
+    from synapse.report.state import ReportState
+
+    parser = _build_parser()
+    resumed_args = parser.parse_args(["scan", "--resume", "run-abc"])
+    assert resumed_args.resume == "run-abc"
+    assert resumed_args.targets == []
+    _validate_scan_args(resumed_args, "CORE")
+
+    empty_args = parser.parse_args(["scan"])
+    with pytest.raises(ValueError, match="Provide at least one target"):
+        _validate_scan_args(empty_args, "CORE")
+
+    both_args = parser.parse_args(["scan", str(tmp_path), "--resume", "run-abc"])
+    with pytest.raises(ValueError, match="Do not pass positional targets with --resume"):
+        _validate_scan_args(both_args, "CORE")
+
+    run_dir = tmp_path / "run-resume-cfg"
+    state = ReportState(run_dir, run_id="run-resume-cfg", scan_mode="deep")
+    state.update_resume_config(
+        {
+            "role": "BREACH",
+            "single_agent": True,
+            "skills": ["vulnerabilities/sql_injection"],
+            "instruction": "Focus on /api/v1",
+            "model_name": "gpt-5",
+            "is_whitebox": True,
+            "max_turns": 42,
+            "max_agents": 4,
+            "max_concurrency": 2,
+            "disable_dedupe": True,
+            "runtime": {
+                "max_rps": 7.5,
+                "exclude_paths": ["/logout"],
+            },
+        }
+    )
+
+    override_args = parser.parse_args(
+        [
+            "scan",
+            "--resume",
+            str(run_dir),
+            "--model",
+            "claude-sonnet-4-5",
+            "--max-turns",
+            "99",
+        ]
+    )
+    prior, eff_cfg, resolved_role, params = _resolve_resume_launch_params(
+        override_args, Settings()
+    )
+    assert prior.run_id == "run-resume-cfg"
+    assert resolved_role == "BREACH"
+    assert eff_cfg.runtime.max_rps == 7.5
+    assert eff_cfg.runtime.exclude_paths == ["/logout"]
+    assert params["single_agent"] is True
+    assert params["scan_mode"] == "deep"
+    assert params["skills"] == ["vulnerabilities/sql_injection"]
+    assert params["instruction"] == "Focus on /api/v1"
+    assert params["model_name"] == "claude-sonnet-4-5"
+    assert params["max_turns"] == 99
+    assert params["max_agents"] == 4
+    assert params["max_concurrency"] == 2
+    assert params["disable_dedupe"] is True

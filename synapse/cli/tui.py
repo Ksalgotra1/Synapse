@@ -58,7 +58,7 @@ from synapse.core.mission_setup import (
     resolve_token_for_repo_url,
 )
 from synapse.core.runner import run_synapse_scan
-from synapse.llm.request_log import TokenCostLedger
+from synapse.llm.request_log import TokenCostLedger, summarize_request_log
 from synapse.remediation.github_pr import publish_github_pr, stage_fix_branch_and_proposal
 from synapse.remediation.pipeline import remediate_findings
 from synapse.report.state import ReportState
@@ -183,6 +183,7 @@ class LiveScanConfig:
     auto_pr: bool = False
     draft_pr: bool = False
     max_gate_retries: int | None = None
+    resume: bool = False
     settings: Settings | None = None
     provider: ModelProvider | None = None
     session_provisioner: Callable[..., Awaitable[dict[str, Any]]] | None = None
@@ -589,10 +590,66 @@ class SynapseTUIApp(App[int]):
             if isinstance(parsed, dict) and "id" in parsed and "type" in parsed:
                 self._ingest_and_mount(MissionEvent.from_dict(parsed))
 
-    @work(group="mission", exclusive=True)
-    async def _launch_live_scan_worker(self) -> None:
-        cfg_spec = self.live_scan_config
-        assert cfg_spec is not None
+    @staticmethod
+    async def _prepare_tui_scan_inputs(
+        cfg_spec: LiveScanConfig,
+        cfg: Settings,
+        run_id: str,
+        run_dir: Path,
+    ) -> tuple[
+        list[dict[str, Any]],
+        list[dict[str, Any]],
+        list[dict[str, Any]],
+        bool,
+        bool,
+        str | None,
+    ]:
+        if cfg_spec.resume:
+            prior = ReportState.from_run_dir(run_dir)
+            re_sources, re_mounts = await remount_sources_for_cold_run(
+                prior.workspace_mounts,
+                temp_session_id=run_id,
+                cfg=cfg,
+            )
+            scope_targets = list(prior.targets)
+            is_wb = any(t.get("type") == "local_code" for t in scope_targets) or bool(re_sources)
+            return scope_targets, re_mounts, re_sources, is_wb, bool(cfg_spec.diff_base), None
+
+        prepared = await prepare_mission_targets(
+            cfg_spec.raw_targets,
+            cfg=cfg,
+            scope_mode=cfg_spec.scope_mode,
+            diff_base=cfg_spec.diff_base,
+            run_id=run_id,
+        )
+        return (
+            list(prepared.scope_targets),
+            list(prepared.persisted_mounts),
+            list(prepared.local_sources),
+            prepared.is_whitebox,
+            prepared.is_diff_scoped,
+            prepared.diff_text,
+        )
+
+    async def _maybe_auto_remediate_tui(
+        self,
+        cfg_spec: LiveScanConfig,
+        cfg: Settings,
+        run_dir: Path,
+    ) -> None:
+        listed = ReportState.from_run_dir(run_dir).list_findings()
+        ids = [str(f["report_id"]) for f in listed]
+        if ids:
+            await self._execute_remediation_ids(
+                ids,
+                auto_pr=bool(cfg_spec.auto_pr or cfg.remediation.auto_pr),
+                draft_pr=cfg_spec.draft_pr,
+            )
+
+    def _init_tui_mission_handle(
+        self,
+        cfg_spec: LiveScanConfig,
+    ) -> tuple[Settings, Path, str, MissionEventBus, TokenCostLedger, LiveMissionHandle]:
         cfg = cfg_spec.settings or load_settings()
         if cfg_spec.model:
             cfg = cfg.model_copy(
@@ -603,6 +660,8 @@ class SynapseTUIApp(App[int]):
         run_id = cfg_spec.run_id
         bus = MissionEventBus(run_dir, run_id=run_id)
         ledger = TokenCostLedger(cfg.llm)
+        if cfg_spec.resume:
+            ledger.hydrate(summarize_request_log(run_dir))
         handle = LiveMissionHandle(
             run_id=run_id,
             run_dir=run_dir,
@@ -616,18 +675,26 @@ class SynapseTUIApp(App[int]):
         self.live_bus = bus
         self.live_handle = handle
         self._consume_bus_worker(bus)
+        return cfg, run_dir, run_id, bus, ledger, handle
+
+    @work(group="mission", exclusive=True)
+    async def _launch_live_scan_worker(self) -> None:
+        cfg_spec = self.live_scan_config
+        assert cfg_spec is not None
+        cfg, run_dir, run_id, bus, ledger, handle = self._init_tui_mission_handle(cfg_spec)
 
         provisioner = cfg_spec.session_provisioner or session_manager.create_or_reuse
         try:
-            prepared = await prepare_mission_targets(
-                cfg_spec.raw_targets,
-                cfg=cfg,
-                scope_mode=cfg_spec.scope_mode,
-                diff_base=cfg_spec.diff_base,
-                run_id=run_id,
-            )
-            handle.targets = list(prepared.scope_targets)
-            handle.workspace_mounts = list(prepared.persisted_mounts)
+            (
+                scope_targets,
+                persisted_mounts,
+                local_sources,
+                is_whitebox,
+                is_diff_scoped,
+                diff_scope_txt,
+            ) = await self._prepare_tui_scan_inputs(cfg_spec, cfg, run_id, run_dir)
+            handle.targets = scope_targets
+            handle.workspace_mounts = persisted_mounts
             root_id = f"{cfg_spec.role.lower()}-root"
             root_name = "SYNAPSE Core" if cfg_spec.role == "CORE" else f"SYNAPSE {cfg_spec.role}"
 
@@ -645,10 +712,10 @@ class SynapseTUIApp(App[int]):
             session_bundle = await provisioner(
                 run_id,
                 image=cfg.runtime.image,
-                local_sources=prepared.local_sources,
+                local_sources=local_sources,
                 status_sink=_status_sink,
                 settings=cfg,
-                targets=prepared.scope_targets,
+                targets=scope_targets,
                 run_dir=run_dir,
             )
             self._warm_session_bundle = session_bundle
@@ -658,18 +725,18 @@ class SynapseTUIApp(App[int]):
                 self.state_store.caido_url = url
 
             scan_res = await run_synapse_scan(
-                targets=prepared.scope_targets,
+                targets=scope_targets,
                 run_dir=run_dir,
                 run_id=run_id,
-                workspace_mounts=prepared.persisted_mounts,
+                workspace_mounts=persisted_mounts,
                 instruction=cfg_spec.instruction,
                 role=cfg_spec.role,
                 single_agent=cfg_spec.single_agent,
                 scan_mode=cfg_spec.scan_mode,
                 skills=cfg_spec.skills,
-                is_whitebox=prepared.is_whitebox,
-                is_diff_scoped=prepared.is_diff_scoped,
-                diff_scope=prepared.diff_text,
+                is_whitebox=is_whitebox,
+                is_diff_scoped=is_diff_scoped,
+                diff_scope=diff_scope_txt,
                 model_name=cfg_spec.model,
                 max_turns=cfg_spec.max_turns,
                 max_agents=cfg_spec.max_agents,
@@ -683,20 +750,14 @@ class SynapseTUIApp(App[int]):
                 provider=cfg_spec.provider,
                 ledger=ledger,
                 mission_handle=handle,
+                resume=cfg_spec.resume,
             )
             if (
                 (cfg_spec.auto_remediate or cfg.remediation.auto_remediate)
                 and scan_res.status == "completed"
                 and scan_res.findings_count > 0
             ):
-                listed = ReportState.from_run_dir(run_dir).list_findings()
-                ids = [str(f["report_id"]) for f in listed]
-                if ids:
-                    await self._execute_remediation_ids(
-                        ids,
-                        auto_pr=bool(cfg_spec.auto_pr or cfg.remediation.auto_pr),
-                        draft_pr=cfg_spec.draft_pr,
-                    )
+                await self._maybe_auto_remediate_tui(cfg_spec, cfg, run_dir)
         except asyncio.CancelledError:
             self.state_store.status = "stopped"
             raise

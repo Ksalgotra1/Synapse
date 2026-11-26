@@ -29,9 +29,10 @@ from synapse.core.mission_setup import (
     cleanup_run_staging,
     discover_latest_run_dir,
     prepare_mission_targets,
+    remount_sources_for_cold_run,
 )
 from synapse.core.runner import ScanRunResult, run_synapse_scan
-from synapse.llm.request_log import TokenCostLedger
+from synapse.llm.request_log import TokenCostLedger, summarize_request_log
 from synapse.report.state import ReportState, resolve_run_dir
 from synapse.runtime import session_manager
 from synapse.runtime.intake import clone_repository, generate_run_name
@@ -73,7 +74,16 @@ def _parse_skills(raw_skills: list[str] | None) -> list[str]:
 
 def _add_scan_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     scan = sub.add_parser("scan", help="Run a live streaming SYNAPSE security assessment")
-    scan.add_argument("targets", nargs="+", help="Local dirs, repos, URLs, IPs, or API specs")
+    scan.add_argument(
+        "targets",
+        nargs="*",
+        help="Local dirs, repos, URLs, IPs, or API specs (omit when using --resume)",
+    )
+    scan.add_argument(
+        "--resume",
+        default=None,
+        help="Resume an interrupted SYNAPSE scan from a run ID or run directory",
+    )
     scan.add_argument("--mode", choices=["quick", "standard", "deep"], default="standard")
     scan.add_argument("--model", default=None, help="LLM model identifier override")
     scan.add_argument(
@@ -377,7 +387,83 @@ def _apply_scan_cli_overrides(cfg: Settings, args: argparse.Namespace) -> Settin
 def _validate_scan_args(args: argparse.Namespace, role: RoleType) -> list[str]:
     if int(args.max_turns) <= 0:
         raise ValueError("--max-turns must be a positive integer.")
+    raw_resume = getattr(args, "resume", None)
+    raw_targets = list(getattr(args, "targets", ()) or ())
+    if raw_resume and raw_targets:
+        raise ValueError("Do not pass positional targets with --resume; targets come from the run.")
+    if not raw_resume and not raw_targets:
+        raise ValueError("Provide at least one target or pass --resume <run_id>.")
     return validate_requested_skills(_parse_skills(args.skills), role, max_skills=5)
+
+
+def _merge_resume_settings(
+    cfg: Settings,
+    prior_resume: dict[str, Any],
+    args: argparse.Namespace,
+) -> Settings:
+    rt_saved = prior_resume.get("runtime")
+    if isinstance(rt_saved, dict):
+        rt_updates = {k: v for k, v in rt_saved.items() if v is not None}
+        if rt_updates:
+            cfg = cfg.model_copy(update={"runtime": cfg.runtime.model_copy(update=rt_updates)})
+    return _apply_scan_cli_overrides(cfg, args)
+
+
+def _resolve_resume_launch_params(
+    args: argparse.Namespace,
+    cfg: Settings,
+) -> tuple[ReportState, Settings, RoleType, dict[str, Any]]:
+    run_dir = resolve_run_dir(str(args.resume), base_dir=getattr(args, "run_dir", None))
+    prior = ReportState.from_run_dir(run_dir)
+    rcfg = prior.resume_config
+    effective_cfg = _merge_resume_settings(cfg, rcfg, args)
+    role_val: RoleType = cast(
+        "RoleType",
+        str(
+            args.role
+            if getattr(args, "_role_explicit", False)
+            else (rcfg.get("role") or _resolve_scan_role(args))
+        ).upper(),
+    )
+    resolved_skills = (
+        validate_requested_skills(_parse_skills(args.skills), role_val, max_skills=5)
+        if args.skills
+        else list(rcfg.get("skills") or ())
+    )
+    params = {
+        "single_agent": (
+            bool(args.single_agent)
+            if args.single_agent
+            else bool(rcfg.get("single_agent", False))
+        ),
+        "scan_mode": str(prior.scan_mode or args.mode or "standard"),
+        "skills": resolved_skills,
+        "instruction": (
+            args.instruction if args.instruction is not None else rcfg.get("instruction")
+        ),
+        "model_name": args.model if args.model is not None else rcfg.get("model_name"),
+        "is_whitebox": bool(
+            rcfg.get(
+                "is_whitebox",
+                any(t.get("type") == "local_code" for t in prior.targets),
+            )
+        ),
+        "is_diff_scoped": bool(rcfg.get("is_diff_scoped", False)),
+        "diff_scope": rcfg.get("diff_scope"),
+        "max_turns": (
+            int(args.max_turns)
+            if args.max_turns != DEFAULT_MAX_TURNS
+            else int(rcfg.get("max_turns") or args.max_turns)
+        ),
+        "max_agents": args.max_agents if args.max_agents is not None else rcfg.get("max_agents"),
+        "max_concurrency": (
+            args.max_concurrency
+            if args.max_concurrency is not None
+            else rcfg.get("max_concurrency")
+        ),
+        "disable_dedupe": bool(args.no_dedupe or rcfg.get("disable_dedupe", False)),
+    }
+    return prior, effective_cfg, role_val, params
 
 
 async def _cleanup_scan_resources(
@@ -432,13 +518,81 @@ def _print_summary_table(console: Console, result: ScanRunResult) -> None:
     console.print(table)
 
 
-async def _run_scan(args: argparse.Namespace, console: Console) -> int:
-    cfg = _apply_scan_cli_overrides(load_settings(), args)
-    role = _resolve_scan_role(args)
-    validated_skills = _validate_scan_args(args, role)
+async def _resolve_cli_scan_inputs(
+    args: argparse.Namespace,
+    *,
+    is_resume: bool,
+    params: dict[str, Any],
+    run_id: str,
+    run_dir: Path,
+    cfg: Settings,
+) -> tuple[
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    bool,
+    bool,
+    str | None,
+]:
+    if is_resume:
+        prior_state = ReportState.from_run_dir(run_dir)
+        local_sources, persisted_mounts = await remount_sources_for_cold_run(
+            prior_state.workspace_mounts,
+            temp_session_id=run_id,
+            cfg=cfg,
+        )
+        return (
+            local_sources,
+            persisted_mounts,
+            list(prior_state.targets),
+            bool(params.get("is_whitebox", bool(local_sources))),
+            bool(params.get("is_diff_scoped", False)),
+            params.get("diff_scope"),
+        )
 
-    targets_info = classify_targets(list(args.targets), cfg=cfg)
-    run_id = generate_run_name(targets_info)
+    prepared = await prepare_mission_targets(
+        list(args.targets),
+        cfg=cfg,
+        scope_mode=args.scope_mode,
+        diff_base=args.diff_base,
+        run_id=run_id,
+        clone_fn=clone_repository,
+    )
+    run_dir.mkdir(parents=True, exist_ok=True)
+    return (
+        prepared.local_sources,
+        prepared.persisted_mounts,
+        prepared.scope_targets,
+        prepared.is_whitebox,
+        prepared.is_diff_scoped,
+        prepared.diff_text,
+    )
+
+
+async def _run_scan(args: argparse.Namespace, console: Console) -> int:
+    is_resume = bool(getattr(args, "resume", None))
+    base_cfg = load_settings()
+    if is_resume:
+        _validate_scan_args(args, _resolve_scan_role(args))
+        prior, cfg, role, params = _resolve_resume_launch_params(args, base_cfg)
+        run_id, run_dir = prior.run_id, prior.run_dir
+    else:
+        cfg = _apply_scan_cli_overrides(base_cfg, args)
+        role = _resolve_scan_role(args)
+        validated_skills = _validate_scan_args(args, role)
+        run_id = generate_run_name(classify_targets(list(args.targets), cfg=cfg))
+        run_dir = args.run_dir or (Path.cwd() / "synapse_runs" / run_id)
+        params = {
+            "single_agent": bool(args.single_agent),
+            "scan_mode": args.mode,
+            "skills": validated_skills,
+            "instruction": args.instruction,
+            "model_name": args.model,
+            "max_turns": int(args.max_turns),
+            "max_agents": args.max_agents,
+            "max_concurrency": args.max_concurrency,
+            "disable_dedupe": bool(args.no_dedupe),
+        }
 
     bus: MissionEventBus | None = None
     consumer: asyncio.Task[None] | None = None
@@ -449,19 +603,26 @@ async def _run_scan(args: argparse.Namespace, console: Console) -> int:
     pr_outcomes: dict[str, Any] = {}
 
     try:
-        prepared = await prepare_mission_targets(
-            list(args.targets),
-            cfg=cfg,
-            scope_mode=args.scope_mode,
-            diff_base=args.diff_base,
+        (
+            local_sources,
+            persisted_mounts,
+            scope_targets,
+            is_whitebox,
+            is_diff_scoped,
+            diff_text,
+        ) = await _resolve_cli_scan_inputs(
+            args,
+            is_resume=is_resume,
+            params=params,
             run_id=run_id,
-            clone_fn=clone_repository,
+            run_dir=run_dir,
+            cfg=cfg,
         )
-        run_dir: Path = args.run_dir or (Path.cwd() / "synapse_runs" / run_id)
-        run_dir.mkdir(parents=True, exist_ok=True)
 
         bus = MissionEventBus(run_dir, run_id=run_id)
         ledger = TokenCostLedger(cfg.llm)
+        if is_resume:
+            ledger.hydrate(summarize_request_log(run_dir))
         renderer = RichMissionRenderer(
             console=console,
             verbose=bool(args.verbose),
@@ -493,36 +654,37 @@ async def _run_scan(args: argparse.Namespace, console: Console) -> int:
         session_bundle = await session_manager.create_or_reuse(
             run_id,
             image=cfg.runtime.image,
-            local_sources=prepared.local_sources,
+            local_sources=local_sources,
             status_sink=_status_sink,
             settings=cfg,
-            targets=prepared.scope_targets,
+            targets=scope_targets,
             run_dir=run_dir,
         )
 
         scan_result = await run_synapse_scan(
-            targets=prepared.scope_targets,
+            targets=scope_targets,
             run_dir=run_dir,
             run_id=run_id,
-            workspace_mounts=prepared.persisted_mounts,
-            instruction=args.instruction,
+            workspace_mounts=persisted_mounts,
+            instruction=params["instruction"],
             role=role,
-            single_agent=bool(args.single_agent),
-            scan_mode=args.mode,
-            skills=validated_skills,
-            is_whitebox=prepared.is_whitebox,
-            is_diff_scoped=prepared.is_diff_scoped,
-            diff_scope=prepared.diff_text,
-            model_name=args.model,
-            max_turns=int(args.max_turns),
-            max_agents=args.max_agents,
-            max_concurrency=args.max_concurrency,
-            disable_dedupe=bool(args.no_dedupe),
+            single_agent=bool(params["single_agent"]),
+            scan_mode=str(params["scan_mode"]),
+            skills=list(params["skills"]),
+            is_whitebox=is_whitebox,
+            is_diff_scoped=is_diff_scoped,
+            diff_scope=diff_text,
+            model_name=params["model_name"],
+            max_turns=int(params["max_turns"]),
+            max_agents=params["max_agents"],
+            max_concurrency=params["max_concurrency"],
+            disable_dedupe=bool(params["disable_dedupe"]),
             settings=cfg,
             event_bus=bus,
             session_bundle=session_bundle,
             caido_client=session_bundle.get("caido_client"),
             ledger=ledger,
+            resume=is_resume,
         )
         if scan_result.status == "completed" and scan_result.findings_count > 0:
             rem_results, pr_outcomes = await run_warm_post_scan_remediation(
@@ -586,14 +748,42 @@ def _run_async_command(
 
 
 def _run_scan_tui(args: argparse.Namespace) -> int:
-    cfg = _apply_scan_cli_overrides(load_settings(), args)
-    role = _resolve_scan_role(args)
-    validated_skills = _validate_scan_args(args, role)
-    targets_info = classify_targets(list(args.targets), cfg=cfg)
-    run_id = generate_run_name(targets_info)
-    run_dir: Path = args.run_dir or (Path.cwd() / "synapse_runs" / run_id)
-    app = SynapseTUIApp(
-        live_scan_config=LiveScanConfig(
+    is_resume = bool(getattr(args, "resume", None))
+    base_cfg = load_settings()
+    if is_resume:
+        _validate_scan_args(args, _resolve_scan_role(args))
+        prior, cfg, role, params = _resolve_resume_launch_params(args, base_cfg)
+        live_cfg = LiveScanConfig(
+            raw_targets=[],
+            run_dir=prior.run_dir,
+            run_id=prior.run_id,
+            role=role,
+            single_agent=bool(params["single_agent"]),
+            scan_mode=str(params["scan_mode"]),
+            skills=list(params["skills"]),
+            instruction=params["instruction"],
+            model=params["model_name"],
+            scope_mode=args.scope_mode,
+            diff_base=args.diff_base,
+            max_turns=int(params["max_turns"]),
+            max_agents=params["max_agents"],
+            max_concurrency=params["max_concurrency"],
+            no_dedupe=bool(params["disable_dedupe"]),
+            auto_remediate=bool(args.auto_remediate),
+            auto_pr=bool(args.auto_pr),
+            draft_pr=bool(args.draft_pr),
+            max_gate_retries=args.max_gate_retries,
+            resume=True,
+            settings=cfg,
+        )
+    else:
+        cfg = _apply_scan_cli_overrides(base_cfg, args)
+        role = _resolve_scan_role(args)
+        validated_skills = _validate_scan_args(args, role)
+        targets_info = classify_targets(list(args.targets), cfg=cfg)
+        run_id = generate_run_name(targets_info)
+        run_dir: Path = args.run_dir or (Path.cwd() / "synapse_runs" / run_id)
+        live_cfg = LiveScanConfig(
             raw_targets=list(args.targets),
             run_dir=run_dir,
             run_id=run_id,
@@ -613,8 +803,11 @@ def _run_scan_tui(args: argparse.Namespace) -> int:
             auto_pr=bool(args.auto_pr),
             draft_pr=bool(args.draft_pr),
             max_gate_retries=args.max_gate_retries,
+            resume=False,
             settings=cfg,
-        ),
+        )
+    app = SynapseTUIApp(
+        live_scan_config=live_cfg,
         verbose=bool(args.verbose),
         theme_name=str(args.theme),
     )

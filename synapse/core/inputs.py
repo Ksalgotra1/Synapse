@@ -72,6 +72,7 @@ def prompt_cache_extra_args(
     settings: Settings,
     *,
     role: RoleType = "BREACH",
+    session_key: str | None = None,
 ) -> dict[str, Any] | None:
     """Return provider-native prompt-cache request kwargs for *model_name* or ``None``."""
     if not settings.llm.prompt_cache:
@@ -88,7 +89,12 @@ def prompt_cache_extra_args(
     if is_responses_api_model(raw, settings):
         api_base = (settings.llm.api_base or "").strip().lower()
         if not api_base or "api.openai.com" in api_base:
-            return {"prompt_cache_key": f"synapse:{role.lower()}"}
+            cache_key = (
+                f"synapse:{role.lower()}:{session_key}"
+                if session_key
+                else f"synapse:{role.lower()}"
+            )
+            return {"prompt_cache_key": cache_key}
 
     return None
 
@@ -109,6 +115,7 @@ def make_model_settings(
     *,
     role: RoleType = "BREACH",
     model_name: str | None = None,
+    session_key: str | None = None,
 ) -> ModelSettings:
     """Build SDK ``ModelSettings`` for *role* from application settings."""
     cfg = settings or load_settings()
@@ -136,7 +143,9 @@ def make_model_settings(
         tool_choice=tool_choice,
         extra_headers=_build_extra_headers(cfg, target_model),
         extra_body=extra_body,
-        extra_args=prompt_cache_extra_args(target_model, cfg, role=role),
+        extra_args=prompt_cache_extra_args(
+            target_model, cfg, role=role, session_key=session_key
+        ),
         retry=DEFAULT_MODEL_RETRY,
     )
 

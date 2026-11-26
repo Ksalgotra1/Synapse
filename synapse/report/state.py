@@ -154,6 +154,51 @@ def resolve_run_dir(
     )
 
 
+_SAFE_RESUME_EGRESS_KEYS: tuple[str, ...] = (
+    "network_policy",
+    "allow_registries",
+    "allow_domains",
+    "exclude_paths",
+    "max_rps",
+    "allow_oob",
+    "enable_raw_sockets",
+    "docker_network",
+)
+_SAFE_RESUME_TOP_KEYS: tuple[str, ...] = (
+    "role",
+    "single_agent",
+    "skills",
+    "instruction",
+    "is_whitebox",
+    "is_diff_scoped",
+    "diff_scope",
+    "model_name",
+    "max_turns",
+    "max_agents",
+    "max_concurrency",
+    "disable_dedupe",
+)
+
+
+def _sanitize_resume_config(raw: Mapping[str, Any] | None) -> dict[str, Any]:
+    if not isinstance(raw, Mapping):
+        return {}
+    cleaned: dict[str, Any] = {}
+    for key in _SAFE_RESUME_TOP_KEYS:
+        if key in raw and raw[key] is not None:
+            cleaned[key] = list(raw[key]) if key == "skills" else raw[key]
+    rt_raw = raw.get("runtime")
+    if isinstance(rt_raw, Mapping):
+        rt_clean = {
+            k: rt_raw[k]
+            for k in _SAFE_RESUME_EGRESS_KEYS
+            if k in rt_raw and rt_raw[k] is not None
+        }
+        if rt_clean:
+            cleaned["runtime"] = rt_clean
+    return cleaned
+
+
 class ReportState:
     """Thread-safe artifact manager for findings, GATE verdicts, PRs, and reports."""
 
@@ -166,6 +211,7 @@ class ReportState:
         targets: Sequence[Mapping[str, Any]] = (),
         workspace_mounts: Sequence[Mapping[str, Any]] = (),
         scan_mode: str = "standard",
+        resume_config: Mapping[str, Any] | None = None,
     ) -> None:
         self.run_dir = Path(run_dir)
         self.run_id = run_id
@@ -194,8 +240,30 @@ class ReportState:
         self._created_at = datetime.now(UTC).isoformat()
         self._status = "running"
         self._executive_summary: str | None = None
+        self._resume_config: dict[str, Any] = _sanitize_resume_config(resume_config)
 
         self._load_existing()
+
+    @property
+    def resume_config(self) -> dict[str, Any]:
+        """Sanitized non-secret mission settings captured for ``--resume``."""
+        with self._lock:
+            return dict(self._resume_config)
+
+    def update_resume_config(self, config: Mapping[str, Any]) -> None:
+        """Persist sanitized non-secret mission launch metadata into ``run.json``."""
+        sanitized = _sanitize_resume_config(config)
+        if not sanitized:
+            return
+        with self._lock:
+            self._resume_config = sanitized
+            atomic_write_json(
+                self.run_json_path,
+                self._build_run_meta_locked(
+                    status=self._status,
+                    executive_summary=self._executive_summary,
+                ),
+            )
 
     def filing_lock(self) -> asyncio.Lock:
         """Return the per-event-loop async lock serializing dedupe + finding persistence."""
@@ -259,6 +327,7 @@ class ReportState:
             targets=targets_seq,
             workspace_mounts=mounts_seq,
             scan_mode=str(meta.get("scan_mode") or "standard"),
+            resume_config=meta.get("resume_config"),
         )
 
     def _load_run_json_meta(self) -> None:
@@ -278,6 +347,8 @@ class ReportState:
             self.workspace_mounts = sanitize_workspace_mounts(
                 [m for m in raw_mounts if isinstance(m, Mapping)]
             )
+        if not self._resume_config and isinstance(meta.get("resume_config"), dict):
+            self._resume_config = _sanitize_resume_config(meta["resume_config"])
         if isinstance(meta.get("created_at"), str) and meta["created_at"]:
             self._created_at = meta["created_at"]
         if isinstance(meta.get("status"), str) and meta["status"]:
@@ -378,6 +449,8 @@ class ReportState:
         }
         if resolved_summary is not None:
             meta["executive_summary"] = resolved_summary
+        if self._resume_config:
+            meta["resume_config"] = dict(self._resume_config)
         return meta
 
     def severity_counts(self) -> dict[str, int]:

@@ -7,23 +7,28 @@ import json
 import logging
 import threading
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from synapse.agent.factory import build_synapse_agent
 from synapse.agent.prompt import classify_target_modes
 from synapse.core.execution import AgentLoopResult, AgentRunContext, run_agent_loop
 from synapse.core.hooks import SUBAGENT_BUDGET_RESERVE
 from synapse.core.inputs import build_child_task_input
-from synapse.core.sessions import clone_session_history, create_agent_session
+from synapse.core.sessions import (
+    clone_session_history,
+    create_agent_session,
+    sanitize_session_for_resume,
+)
 from synapse.report.writer import atomic_write_json
 from synapse.tools.registry import build_mission_tools, has_web_search_credentials
 
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Sequence
 
     from agents import SQLiteSession
     from agents.models.interface import ModelProvider
@@ -228,12 +233,210 @@ class AgentCoordinator:
         self._next_child_seq = 1
 
     def _persist_locked(self) -> None:
+        inboxes_payload = {
+            aid: [m.to_dict() for m in msgs]
+            for aid, msgs in self._inboxes.items()
+            if msgs
+        }
         payload = {
             "run_id": self.run_id,
             "updated_at": datetime.now(UTC).isoformat(),
+            "root_id": self._root_id,
+            "next_child_seq": self._next_child_seq,
             "agents": [node.to_dict() for node in self._nodes.values()],
+            "inboxes": inboxes_payload,
         }
         atomic_write_json(self.agents_json_path, payload)
+
+    def restore_from_disk(self) -> tuple[AgentNode, SQLiteSession]:
+        """Rehydrate coordinator graph, mailboxes, and root session for ``--resume``."""
+        if not self.agents_json_path.is_file():
+            raise FileNotFoundError(
+                f"Cannot resume scan {self.run_id!r}: missing {self.agents_json_path}."
+            )
+        agents_db = self.run_dir / "state" / "agents.db"
+        if not agents_db.is_file():
+            raise FileNotFoundError(
+                f"Cannot resume scan {self.run_id!r}: missing session DB at {agents_db}."
+            )
+        raw = json.loads(self.agents_json_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise TypeError(f"Malformed agents snapshot at {self.agents_json_path}.")
+        raw_agents = raw.get("agents")
+        if not isinstance(raw_agents, list) or not raw_agents:
+            raise ValueError(f"No agent records present in {self.agents_json_path}.")
+
+        valid_statuses = ("queued", "running", "waiting", "completed", "failed", "stopped")
+        with self._lock:
+            self._nodes.clear()
+            self._inboxes.clear()
+            self._sessions.clear()
+            self._wait_specs.clear()
+            self._root_id = str(raw.get("root_id") or "") or None
+            for item in raw_agents:
+                if not isinstance(item, Mapping):
+                    continue
+                aid = str(item.get("agent_id") or "").strip()
+                if not aid:
+                    continue
+                raw_role = str(item.get("role") or "BREACH").upper()
+                role_typed = cast(
+                    "RoleType",
+                    raw_role if raw_role in ("CORE", "BREACH", "MEND", "GATE") else "BREACH",
+                )
+                raw_status = str(item.get("status") or "stopped").lower()
+                st_typed = cast(
+                    "AgentStatus",
+                    raw_status if raw_status in valid_statuses else "stopped",
+                )
+                parent_id = item.get("parent_id")
+                if parent_id is None and self._root_id is None:
+                    self._root_id = aid
+                node = AgentNode(
+                    agent_id=aid,
+                    name=str(item.get("name") or aid),
+                    role=role_typed,
+                    parent_id=str(parent_id) if parent_id is not None else None,
+                    depth=int(item.get("depth") or 0),
+                    task=str(item.get("task") or ""),
+                    skills=[str(s) for s in (item.get("skills") or ()) if str(s).strip()],
+                    status=st_typed,
+                    inherit_context=bool(item.get("inherit_context", False)),
+                    report_id=str(item["report_id"]) if item.get("report_id") else None,
+                    created_at=str(item.get("created_at") or datetime.now(UTC).isoformat()),
+                    updated_at=str(item.get("updated_at") or datetime.now(UTC).isoformat()),
+                    error=str(item["error"]) if item.get("error") else None,
+                    summary=str(item["summary"]) if item.get("summary") else None,
+                )
+                self._nodes[aid] = node
+                self._inboxes[aid] = []
+                self._ensure_wake_event_locked(aid)
+
+            if self._root_id is None or self._root_id not in self._nodes:
+                raise RuntimeError(
+                    f"Cannot resume scan {self.run_id!r}: agents.json has no root agent."
+                )
+
+            self._restore_inboxes_locked(raw.get("inboxes"))
+
+            stored_seq = int(raw.get("next_child_seq") or 0)
+            self._next_child_seq = max(stored_seq, len(self._nodes))
+
+            root_node = self._nodes[self._root_id]
+            root_node.status = "running"
+            root_node.error = None
+            root_node.updated_at = datetime.now(UTC).isoformat()
+            root_session = create_agent_session(self.run_dir, root_node.agent_id)
+            self._sessions[root_node.agent_id] = root_session
+            self._persist_locked()
+            return root_node, root_session
+
+    def _restore_inboxes_locked(self, raw_inboxes: Any) -> None:
+        if not isinstance(raw_inboxes, Mapping):
+            return
+        for aid, msgs in raw_inboxes.items():
+            if aid not in self._inboxes or not isinstance(msgs, list):
+                continue
+            self._inboxes[aid] = [
+                InboxMessage(
+                    message_id=str(m.get("message_id") or f"msg-{uuid.uuid4().hex[:8]}"),
+                    sender_id=str(m.get("sender_id") or "system"),
+                    sender_name=str(m.get("sender_name") or "SYNAPSE"),
+                    sender_role=str(m.get("sender_role") or "CORE"),
+                    target_id=str(m.get("target_id") or aid),
+                    message=str(m.get("message") or ""),
+                    message_type=str(m.get("message_type") or "information"),
+                    priority=str(m.get("priority") or "normal"),
+                    created_at=str(m.get("created_at") or datetime.now(UTC).isoformat()),
+                )
+                for m in msgs
+                if isinstance(m, Mapping)
+            ]
+
+    async def respawn_active_children(self) -> list[str]:
+        """Revive non-terminal child subagents from persisted graph state on ``--resume``."""
+        with self._lock:
+            candidates = [
+                node
+                for aid, node in self._nodes.items()
+                if aid != self._root_id and node.status in ("queued", "running", "waiting")
+            ]
+
+        respawned: list[str] = []
+        for node in candidates:
+            child_session = create_agent_session(self.run_dir, node.agent_id)
+            await sanitize_session_for_resume(child_session)
+            has_history = bool(await child_session.get_items())
+            with self._lock:
+                self._sessions[node.agent_id] = child_session
+                parent_node = self._nodes.get(node.parent_id or "")
+                parent_name = parent_node.name if parent_node is not None else "SYNAPSE Core"
+
+            allow_graph = node.role in ("BREACH", "MEND") and node.depth < self.max_agent_depth
+            extra_tools = build_mission_tools(
+                role=node.role,
+                single_agent=not allow_graph,
+                interactive=self.interactive,
+                has_web_search=self._has_web_search,
+                settings=self.settings,
+            )
+            child_agent = build_synapse_agent(
+                name=node.name,
+                role=node.role,
+                skills=list(node.skills),
+                scan_mode=self.scan_mode,
+                is_whitebox=self.is_whitebox,
+                is_diff_scoped=self.is_diff_scoped,
+                has_web_target=self.has_web_target,
+                is_hybrid_mode=self.is_hybrid_mode,
+                model_name=self.model_override,
+                extra_tools=extra_tools,
+                mcp_servers=self.mcp_servers if node.role == "BREACH" else (),
+                extra_context=self.mcp_notes if node.role == "BREACH" else None,
+                settings=self.settings,
+                run_as=self.run_as,
+                interactive=self.interactive,
+                include_proxy_tools=(node.role in ("BREACH", "MEND")),
+            )
+            if has_history:
+                child_input = (
+                    "Mission resumed after interruption. Continue your assignment from your "
+                    "saved session history and call `agent_finish` when done."
+                )
+            else:
+                child_input = build_child_task_input(
+                    task=node.task,
+                    parent_name=parent_name,
+                    role=node.role,
+                    targets=self.targets,
+                    workspace_mounts=self.workspace_mounts,
+                    report_id=node.report_id,
+                    inherited_context=False,
+                    excluded_paths=self.settings.runtime.exclude_paths,
+                    max_rps=self.settings.runtime.max_rps,
+                )
+            if self.event_bus is not None:
+                self.event_bus.emit(
+                    "agent_lifecycle",
+                    agent_id=node.agent_id,
+                    agent_name=node.name,
+                    role=node.role,
+                    data={
+                        "status": node.status,
+                        "parent_id": node.parent_id,
+                        "depth": node.depth,
+                        "skills": list(node.skills),
+                        "resumed": True,
+                    },
+                )
+            task_handle = asyncio.create_task(
+                self._run_child_task(node, child_agent, child_session, child_input),
+                name=f"synapse-{node.agent_id}",
+            )
+            with self._lock:
+                self._tasks[node.agent_id] = task_handle
+            respawned.append(node.agent_id)
+        return respawned
 
     def _ensure_wake_event_locked(self, agent_id: str) -> asyncio.Event:
         evt = self._wake_events.get(agent_id)

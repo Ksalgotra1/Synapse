@@ -34,7 +34,12 @@ from synapse.core.hooks import (
 )
 from synapse.core.inputs import make_model_settings
 from synapse.core.sessions import scrub_context_images
-from synapse.llm.compaction import is_context_overflow, maybe_compact_session
+from synapse.llm.compaction import (
+    build_blackboard_anchor,
+    is_context_overflow,
+    maybe_compact_session,
+)
+from synapse.llm.pricing import extract_provider_reported_cost, streamed_provider_costs
 from synapse.llm.reasoning_stream import (
     KeyPoolManager,
     ProviderRefusalError,
@@ -124,6 +129,8 @@ class AgentRunContext:
     _agent_output_tokens: int = field(default=0, init=False, repr=False)
     _agent_reasoning_tokens: int = field(default=0, init=False, repr=False)
     _agent_cost_usd: float = field(default=0.0, init=False, repr=False)
+    _last_input_tokens: int = field(default=0, init=False, repr=False)
+    _compaction_failures: list[int] = field(default_factory=lambda: [0], init=False, repr=False)
 
     def to_tool_context(self) -> dict[str, Any]:
         """Return mapping exposed to ``@function_tool`` functions via ``ctx.context``."""
@@ -184,6 +191,7 @@ def _emit_event(
         "agent_lifecycle",
         "tool_call",
         "tool_result",
+        "context_compacted",
     ],
     data: dict[str, Any],
 ) -> None:
@@ -276,8 +284,16 @@ def _record_completed_usage(
     out_tokens = int(getattr(usage, "output_tokens", 0) or 0)
     in_details = getattr(usage, "input_tokens_details", None)
     cached_tokens = int(getattr(in_details, "cached_tokens", 0) or 0) if in_details else 0
+    cache_write_tokens = (
+        int(getattr(in_details, "cache_write_tokens", 0) or 0) if in_details else 0
+    )
     out_details = getattr(usage, "output_tokens_details", None)
     reason_tokens = int(getattr(out_details, "reasoning_tokens", 0) or 0) if out_details else 0
+
+    observed_cost = extract_provider_reported_cost(resp) or streamed_provider_costs.take(
+        getattr(resp, "id", None)
+    )
+    ctx._last_input_tokens = in_tokens
 
     cost = 0.0
     if ctx.ledger is not None:
@@ -285,8 +301,10 @@ def _record_completed_usage(
             model=model_name,
             input_tokens=in_tokens,
             cached_input_tokens=cached_tokens,
+            cache_write_tokens=cache_write_tokens,
             output_tokens=out_tokens,
             reasoning_tokens=reason_tokens,
+            observed_cost_usd=observed_cost,
         )
     ctx._agent_requests += 1
     ctx._agent_input_tokens += in_tokens
@@ -303,6 +321,7 @@ def _record_completed_usage(
             status="ok",
             input_tokens=in_tokens,
             cached_input_tokens=cached_tokens,
+            cache_write_tokens=cache_write_tokens,
             output_tokens=out_tokens,
             reasoning_tokens=reason_tokens,
             cost_usd=cost,
@@ -475,6 +494,65 @@ async def _recover_quota_or_transient(
     return True, policy_retried, resume_msg
 
 
+async def _compact_with_context(
+    *,
+    sqlite_session: SQLiteSession,
+    cfg: Settings,
+    run_ctx: AgentRunContext,
+    force: bool,
+    model_name: str | None = None,
+    model_provider: ModelProvider | None = None,
+    agent: SandboxAgent[Any] | None = None,
+    sandbox_session: BaseSandboxSession | None = None,
+) -> bool:
+    tools_text = ""
+    instructions = ""
+    if agent is not None:
+        raw_inst = getattr(agent, "instructions", None)
+        instructions = raw_inst if isinstance(raw_inst, str) else ""
+        parts = []
+        for tool in getattr(agent, "tools", []) or []:
+            t_name = getattr(tool, "name", "")
+            t_desc = getattr(tool, "description", "") or ""
+            t_schema = getattr(tool, "params_json_schema", "") or ""
+            parts.append(f"{t_name} {t_desc} {t_schema}")
+        tools_text = "\n".join(parts)
+
+    anchor = build_blackboard_anchor(
+        role=run_ctx.role,
+        agent_id=run_ctx.agent_id,
+        report_state=run_ctx.report_state,
+        coverage_store=run_ctx.coverage_store,
+        todos_store=run_ctx.todos_store,
+        notes_store=run_ctx.notes_store,
+        threat_model_store=run_ctx.threat_model_store,
+        coordinator=run_ctx.coordinator,
+    )
+    spill_writer = _make_spill_writer(sandbox_session)
+    resolved_model = model_name or run_ctx.model_name
+    compacted = await maybe_compact_session(
+        sqlite_session,
+        context_settings=cfg.context,
+        force=force,
+        model=resolved_model,
+        provider=model_provider,
+        instructions=instructions,
+        tools_text=tools_text,
+        role=run_ctx.role,
+        last_input_tokens=run_ctx._last_input_tokens or None,
+        blackboard_anchor=anchor,
+        spill_writer=spill_writer,
+        ledger=run_ctx.ledger,
+        request_logger=run_ctx.request_logger,
+        agent_id=run_ctx.agent_id,
+        failure_counter=run_ctx._compaction_failures,
+        on_compacted=lambda payload: _emit_event(run_ctx, "context_compacted", payload),
+    )
+    if compacted:
+        run_ctx._last_input_tokens = 0
+    return compacted
+
+
 async def _attempt_recovery(
     exc: Exception,
     *,
@@ -485,6 +563,10 @@ async def _attempt_recovery(
     policy_retried: bool,
     pool: KeyPoolManager,
     last_leased_key: str | None,
+    model_provider: ModelProvider | None = None,
+    model_name: str | None = None,
+    agent: SandboxAgent[Any] | None = None,
+    sandbox_session: BaseSandboxSession | None = None,
 ) -> tuple[bool, bool, str | None]:
     """Return ``(should_retry, next_policy_retried, next_input)`` for an execution error."""
     if attempt >= _MAX_TRANSIENT_ATTEMPTS:
@@ -504,7 +586,16 @@ async def _attempt_recovery(
     if (
         is_context_overflow(exc)
         and sqlite_session is not None
-        and await maybe_compact_session(sqlite_session, context_settings=cfg.context, force=True)
+        and await _compact_with_context(
+            sqlite_session=sqlite_session,
+            cfg=cfg,
+            run_ctx=run_ctx,
+            force=True,
+            model_name=model_name,
+            model_provider=model_provider,
+            agent=agent,
+            sandbox_session=sandbox_session,
+        )
     ):
         return (
             True,
@@ -901,7 +992,16 @@ async def _run_with_transient_retries(
         if sqlite_session is not None:
             max_imgs = 0 if not run_ctx.supports_images else cfg.runtime.max_context_images
             await scrub_context_images(sqlite_session, max_images=max_imgs)
-            await maybe_compact_session(sqlite_session, context_settings=cfg.context)
+            await _compact_with_context(
+                sqlite_session=sqlite_session,
+                cfg=cfg,
+                run_ctx=run_ctx,
+                force=False,
+                model_name=model_name,
+                model_provider=model_provider,
+                agent=agent,
+                sandbox_session=sandbox_session,
+            )
 
         run_cfg = RunConfig(
             model_provider=model_provider,
@@ -957,6 +1057,10 @@ async def _run_with_transient_retries(
                 last_leased_key=(
                     last_leased_key[0] or getattr(model_provider, "last_leased_key", None)
                 ),
+                model_provider=model_provider,
+                model_name=model_name,
+                agent=agent,
+                sandbox_session=sandbox_session,
             )
             if retry:
                 if next_input is not None:
@@ -1105,7 +1209,12 @@ def _prepare_loop_runtime(
         return key
 
     model_provider = provider or SynapseProvider(cfg, key_provider=_lease)
-    model_settings = make_model_settings(cfg, role=run_ctx.role, model_name=model_name)
+    model_settings = make_model_settings(
+        cfg,
+        role=run_ctx.role,
+        model_name=model_name,
+        session_key=f"{run_ctx.run_id}:{run_ctx.agent_id}",
+    )
     run_ctx.extra["_max_turns"] = max_turns
     if run_ctx.budget_controller is None and cfg.llm.max_budget_usd is not None:
         run_ctx.budget_controller = MissionBudgetController(

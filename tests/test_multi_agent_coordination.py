@@ -21,7 +21,7 @@ from openai.types.responses import (
     ResponseTextDeltaEvent,
 )
 
-from synapse.config.settings import RuntimeSettings, Settings
+from synapse.config.settings import LlmSettings, RuntimeSettings, Settings
 from synapse.core.agents import AgentCoordinator
 from synapse.core.execution import AgentLoopResult
 from synapse.core.inputs import build_child_task_input, build_initial_task_input
@@ -1153,3 +1153,287 @@ async def test_root_finalization_emits_single_completed_lifecycle_event(tmp_path
     ]
     assert [ev["data"]["status"] for ev in core_lifecycle] == ["completed", "failed"]
     assert coord.get_node("core-root").summary == "All checks done."  # type: ignore[union-attr]
+
+
+@pytest.mark.asyncio
+async def test_sanitize_session_for_resume_strips_dangling_and_keeps_matched(
+    tmp_path: Path,
+) -> None:
+    from synapse.core.sessions import sanitize_session_for_resume
+
+    session = create_agent_session(tmp_path / "run_san", "agent-san")
+    try:
+        await session.add_items(
+            [
+                {"role": "user", "content": "scan"},
+                {
+                    "type": "function_call",
+                    "call_id": "ok_1",
+                    "name": "exec_command",
+                    "arguments": "{}",
+                },
+                {"type": "function_call_output", "call_id": "ok_1", "output": "ok"},
+                {
+                    "role": "assistant",
+                    "content": "checking",
+                    "tool_calls": [
+                        {
+                            "id": "chat_ok",
+                            "type": "function",
+                            "function": {"name": "a", "arguments": "{}"},
+                        },
+                        {
+                            "id": "chat_bad",
+                            "type": "function",
+                            "function": {"name": "b", "arguments": "{}"},
+                        },
+                    ],
+                },
+                {"role": "tool", "tool_call_id": "chat_ok", "content": "done"},
+                {
+                    "type": "function_call",
+                    "call_id": "dangling_1",
+                    "name": "exec_command",
+                    "arguments": "{}",
+                },
+                {
+                    "type": "reasoning",
+                    "id": "rs_orphan",
+                    "summary": [{"type": "summary_text", "text": "..."}],
+                },
+            ]  # type: ignore[arg-type]
+        )
+        dropped = await sanitize_session_for_resume(session)
+        assert dropped == 3
+        kept = list(await session.get_items())
+        assert len(kept) == 5
+        assert kept[1]["call_id"] == "ok_1"  # type: ignore[typeddict-item]
+        assert len(kept[3]["tool_calls"]) == 1  # type: ignore[typeddict-item]
+        assert kept[3]["tool_calls"][0]["id"] == "chat_ok"  # type: ignore[typeddict-item]
+    finally:
+        session.close()
+
+
+@pytest.mark.asyncio
+async def test_crash_resume_single_and_multi_agent_roundtrip(tmp_path: Path) -> None:
+    from synapse.llm.request_log import RequestLogger
+
+    # 1) Single-agent resume hydrates prior spend, sanitizes calls, and enforces budget.
+    single_dir = tmp_path / "run_single_resume"
+    single_state = ReportState(single_dir, run_id="single-resume", scan_mode="standard")
+    single_state.add_finding(
+        {"title": "Prior XSS", "severity": "medium", "cwe": "CWE-79"},
+        agent_id="breach-root",
+        agent_name="SYNAPSE BREACH",
+        role="BREACH",
+    )
+    single_log = RequestLogger(single_dir)
+    single_log.log(
+        agent_id="breach-root",
+        role="BREACH",
+        model="gpt-5",
+        latency_ms=10.0,
+        status="ok",
+        input_tokens=100,
+        output_tokens=20,
+        cost_usd=1.20,
+    )
+    single_sess = create_agent_session(single_dir, "breach-root")
+    await single_sess.add_items(
+        [
+            {"role": "user", "content": "INITIAL_PROMPT_DO_NOT_DUP"},
+            {
+                "type": "function_call",
+                "call_id": "done_1",
+                "name": "exec_command",
+                "arguments": "{}",
+            },
+            {"type": "function_call_output", "call_id": "done_1", "output": "ok"},
+            {
+                "type": "function_call",
+                "call_id": "crash_1",
+                "name": "exec_command",
+                "arguments": "{}",
+            },
+            {"type": "reasoning", "id": "rs_crash", "summary": []},
+        ]  # type: ignore[arg-type]
+    )
+    single_sess.close()
+
+    seen_single_inputs: list[str] = []
+
+    def _single_handler(agent_name: str, turn: int, user_input: Any) -> list[Any]:
+        _ = (agent_name, turn)
+        seen_single_inputs.append(str(user_input))
+        return _tool_response_events(
+            "res_s1",
+            [("agent_finish", {"summary": "Resumed single finished", "findings_summary": "1"})],
+        )
+
+    ws_single = tmp_path / "ws_single"
+    ws_single.mkdir()
+    res_single = await run_synapse_scan(
+        targets=[{"type": "local_code", "name": "app", "path": str(ws_single)}],
+        run_dir=single_dir,
+        run_id="single-resume",
+        workspace_mounts=[
+            {"name": "app", "container_path": "/workspace/app", "host_path": str(ws_single)}
+        ],
+        role="BREACH",
+        single_agent=True,
+        is_whitebox=True,
+        settings=Settings(llm=LlmSettings(max_budget_usd=1.10)),
+        session_bundle={"session": _InMemorySandboxSession(tmp_path)},
+        provider=_FakeProvider(_ScriptedRouterModel(_single_handler)),
+        resume=True,
+    )
+    assert res_single.status == "stopped"
+    assert res_single.total_cost_usd >= 1.20
+    assert res_single.findings_count == 1
+    assert not seen_single_inputs
+
+    # Verify with sufficient budget it resumes without duplicating initial prompt.
+    res_single_ok = await run_synapse_scan(
+        targets=[{"type": "local_code", "name": "app", "path": str(ws_single)}],
+        run_dir=single_dir,
+        run_id="single-resume",
+        workspace_mounts=[
+            {"name": "app", "container_path": "/workspace/app", "host_path": str(ws_single)}
+        ],
+        role="BREACH",
+        single_agent=True,
+        is_whitebox=True,
+        settings=Settings(llm=LlmSettings(max_budget_usd=5.0)),
+        session_bundle={"session": _InMemorySandboxSession(tmp_path)},
+        provider=_FakeProvider(_ScriptedRouterModel(_single_handler)),
+        resume=True,
+    )
+    assert res_single_ok.status == "completed"
+    assert any("Mission resumed after interruption" in txt for txt in seen_single_inputs)
+
+    # 2) Multi-agent crash resume: restores graph, skips done, respawns active/queued.
+    multi_dir = tmp_path / "run_multi_resume"
+    ws_multi = tmp_path / "ws_multi"
+    ws_multi.mkdir()
+    ReportState(multi_dir, run_id="multi-resume", scan_mode="standard")
+    seed_bus = MissionEventBus(multi_dir, run_id="multi-resume")
+    seed_coord = AgentCoordinator(
+        run_id="multi-resume",
+        run_dir=multi_dir,
+        settings=Settings(),
+        event_bus=seed_bus,
+        provider=_FakeProvider(_ScriptedRouterModel(lambda _n, _t, _i: [])),
+    )
+    core_sess = create_agent_session(multi_dir, "core-root")
+    await core_sess.add_items([{"role": "user", "content": "root task"}])  # type: ignore[arg-type]
+    seed_coord.register_root(
+        agent_id="core-root",
+        name="SYNAPSE Core",
+        role="CORE",
+        task="root task",
+        session=core_sess,
+    )
+    done_node = seed_coord._nodes["breach-done"] = seed_coord.get_node("core-root").__class__(
+        agent_id="breach-done",
+        name="BREACH Done",
+        role="BREACH",
+        parent_id="core-root",
+        depth=1,
+        task="already finished",
+        status="completed",
+        summary="done previously",
+    )
+    seed_coord._inboxes[done_node.agent_id] = []
+    seed_coord._nodes["breach-active"] = seed_coord.get_node("core-root").__class__(
+        agent_id="breach-active",
+        name="BREACH Active",
+        role="BREACH",
+        parent_id="core-root",
+        depth=1,
+        task="active task",
+        skills=["vulnerabilities/idor"],
+        status="running",
+    )
+    seed_coord._inboxes["breach-active"] = []
+    seed_coord._nodes["breach-queued"] = seed_coord.get_node("core-root").__class__(
+        agent_id="breach-queued",
+        name="BREACH Queued",
+        role="BREACH",
+        parent_id="core-root",
+        depth=1,
+        task="queued task",
+        skills=["vulnerabilities/xss"],
+        status="queued",
+    )
+    seed_coord._inboxes["breach-queued"] = []
+    seed_coord._next_child_seq = 3
+    seed_coord.send_message(
+        sender_id="breach-done",
+        target_agent_id="core-root",
+        message="Found endpoint /api/items before interruption",
+    )
+    seed_coord._persist_locked()
+    active_sess = create_agent_session(multi_dir, "breach-active")
+    await active_sess.add_items(
+        [
+            {"role": "user", "content": "active earlier"},
+            {
+                "type": "function_call",
+                "call_id": "hang_1",
+                "name": "exec_command",
+                "arguments": "{}",
+            },
+        ]  # type: ignore[arg-type]
+    )
+    active_sess.close()
+    core_sess.close()
+    seed_bus.close()
+
+    invoked_agents: list[str] = []
+
+    def _multi_resume_handler(agent_name: str, turn: int, user_input: Any) -> list[Any]:
+        _ = (turn, user_input)
+        invoked_agents.append(agent_name)
+        if agent_name == "SYNAPSE Core":
+            if turn == 1:
+                return _tool_response_events(
+                    "core_res_1",
+                    [("wait_for_agents", {"reason": "Await respawned BREACH children"})],
+                )
+            return _tool_response_events(
+                "core_res_2",
+                [("finish_scan", {"executive_summary": "Resumed multi-agent scan complete."})],
+            )
+        return _tool_response_events(
+            f"child_{agent_name}_{turn}",
+            [
+                (
+                    "agent_finish",
+                    {"summary": f"{agent_name} resumed & completed", "findings_summary": "0"},
+                )
+            ],
+        )
+
+    res_multi = await run_synapse_scan(
+        targets=[{"type": "local_code", "name": "app", "path": str(ws_multi)}],
+        run_dir=multi_dir,
+        run_id="multi-resume",
+        workspace_mounts=[
+            {"name": "app", "container_path": "/workspace/app", "host_path": str(ws_multi)}
+        ],
+        role="CORE",
+        single_agent=False,
+        is_whitebox=True,
+        session_bundle={"session": _InMemorySandboxSession(tmp_path)},
+        provider=_FakeProvider(_ScriptedRouterModel(_multi_resume_handler)),
+        resume=True,
+    )
+    assert res_multi.status == "completed"
+    assert res_multi.agents_count == 4
+    assert "BREACH Done" not in invoked_agents
+    assert "BREACH Active" in invoked_agents
+    assert "BREACH Queued" in invoked_agents
+    assert "SYNAPSE Core" in invoked_agents
+    snap = json.loads((multi_dir / "state" / "agents.json").read_text(encoding="utf-8"))
+    assert snap["root_id"] == "core-root"
+    assert snap["next_child_seq"] >= 3

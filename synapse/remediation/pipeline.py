@@ -975,6 +975,7 @@ async def remediate_finding(
         run_as=run_as,
         interactive=False,
         include_proxy_tools=True,
+        scratch_root=scratch_info.scratch_dir,
     )
     mend_session = create_agent_session(report_state.run_dir, mend_id)
     attempts: list[RemediationAttempt] = []

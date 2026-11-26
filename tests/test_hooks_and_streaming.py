@@ -140,7 +140,7 @@ async def test_usage_budget_hooks_stop_subagent_reserve_pause_and_soft_turns(
     tmp_path: Path,
 ) -> None:
     bus = MissionEventBus(tmp_path, run_id="r-hooks")
-    ledger = TokenCostLedger()
+    ledger = TokenCostLedger(LlmSettings(input_cost_per_mtok=2.0))
     ctrl = MissionBudgetController(max_budget_usd=1.0, budget_policy="stop")
     hooks = UsageBudgetHooks(ctrl, max_turns=10, soft_turn_limit=10)
     agent = build_synapse_agent(name="root", role="CORE", run_as=None)
@@ -227,7 +227,8 @@ async def test_usage_budget_hooks_stop_subagent_reserve_pause_and_soft_turns(
 
 async def test_pause_resume_parks_and_completes_agent_loop(tmp_path: Path) -> None:
     bus = MissionEventBus(tmp_path, run_id="r-pause")
-    ledger = TokenCostLedger()
+    llm_cfg = LlmSettings(input_cost_per_mtok=2.0)
+    ledger = TokenCostLedger(llm_cfg)
     ctrl = MissionBudgetController(max_budget_usd=0.50, budget_policy="pause")
     session = create_agent_session(tmp_path, "breach-pause")
     agent = build_synapse_agent(name="breach-pause", role="BREACH", run_as=None)
@@ -270,7 +271,7 @@ async def test_pause_resume_parks_and_completes_agent_loop(tmp_path: Path) -> No
         role="BREACH",
         event_bus=bus,
         ledger=ledger,
-        settings=Settings(),
+        settings=Settings(llm=llm_cfg),
         budget_controller=ctrl,
     )
 
@@ -577,7 +578,7 @@ async def test_coordinator_reserve_guard_stop_snapshot_and_finish_scan_reconcile
     run_dir = tmp_path / "run_reconcile"
     report_state = ReportState(run_dir, run_id="run-reconcile")
     coverage_store = CoverageStore(run_dir)
-    ledger = TokenCostLedger()
+    ledger = TokenCostLedger(LlmSettings(input_cost_per_mtok=2.0))
     ctrl = MissionBudgetController(max_budget_usd=5.0, budget_policy="stop")
 
     coord = AgentCoordinator(

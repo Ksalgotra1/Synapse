@@ -1137,3 +1137,534 @@ async def test_per_agent_metrics_isolation_and_local_error_skip(
     bus.close()
     assert err_res.status == "failed"
     assert not (err_dir / "llm_requests.jsonl").exists()
+
+
+def test_dynamic_pricing_openrouter_stream_and_ledger_hydration(
+    monkeypatch: Any,
+    tmp_path: Path,
+) -> None:
+    import litellm
+    from litellm.llms.openrouter.chat import transformation as or_trans
+
+    from synapse.config.settings import LlmSettings
+    from synapse.llm.pricing import (
+        StreamedProviderCosts,
+        estimate_model_cost_usd,
+        extract_provider_reported_cost,
+        install_openrouter_stream_cost_capture,
+        litellm_per_token_rates,
+        openrouter_stream_cost,
+        resolve_litellm_model,
+        streamed_provider_costs,
+    )
+    from synapse.llm.request_log import RequestLogger, TokenCostLedger, summarize_request_log
+
+    resolve_litellm_model.cache_clear()
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "test-tiered-model",
+        {
+            "input_cost_per_token": 3e-6,
+            "input_cost_per_token_above_200k_tokens": 6e-6,
+            "output_cost_per_token": 15e-6,
+            "output_cost_per_token_above_200k_tokens": 22.5e-6,
+            "cache_read_input_token_cost": 3e-7,
+            "cache_read_input_token_cost_above_200k_tokens": 6e-7,
+            "cache_creation_input_token_cost": 3.75e-6,
+        },
+    )
+
+    assert resolve_litellm_model("gpt-5") == "gpt-5"
+    assert resolve_litellm_model("chatgpt/gpt-5") == "gpt-5"
+    assert resolve_litellm_model("openrouter/openai/gpt-5") == "gpt-5"
+    assert resolve_litellm_model("litellm/test-tiered-model") == "test-tiered-model"
+    assert resolve_litellm_model("nonexistent-model-xyz") is None
+
+    std_rates = litellm_per_token_rates("test-tiered-model", input_tokens=10_000)
+    hi_rates = litellm_per_token_rates("openrouter/test-tiered-model", input_tokens=250_000)
+    assert std_rates == (3e-6, 3e-7, 3.75e-6, 15e-6)
+    assert hi_rates == (6e-6, 6e-7, 3.75e-6, 22.5e-6)
+
+    cost_std, src_std = estimate_model_cost_usd(
+        model="test-tiered-model",
+        input_tokens=1_000,
+        cached_input_tokens=400,
+        cache_write_tokens=200,
+        output_tokens=100,
+    )
+    expected_std = (400 * 3e-6) + (400 * 3e-7) + (200 * 3.75e-6) + (100 * 15e-6)
+    assert src_std == "litellm"
+    assert abs(cost_std - expected_std) < 1e-12
+
+    cost_ov, src_ov = estimate_model_cost_usd(
+        model="test-tiered-model",
+        input_tokens=1_000,
+        output_tokens=100,
+        llm_settings=LlmSettings(input_cost_per_mtok=10.0, output_cost_per_mtok=40.0),
+    )
+    assert src_ov == "override"
+    assert abs(cost_ov - (1_000 * 10e-6 + 100 * 40e-6)) < 1e-12
+
+    cost_prov, src_prov = estimate_model_cost_usd(
+        model="test-tiered-model",
+        input_tokens=1_000,
+        output_tokens=100,
+        llm_settings=LlmSettings(input_cost_per_mtok=10.0),
+        observed_cost_usd=0.42,
+    )
+    assert src_prov == "provider"
+    assert abs(cost_prov - 0.42) < 1e-12
+
+    assert abs((openrouter_stream_cost({"cost": 0.012}) or 0.0) - 0.012) < 1e-12
+    assert (
+        abs(
+            (
+                openrouter_stream_cost(
+                    {
+                        "cost": 0.002,
+                        "is_byok": True,
+                        "cost_details": {"upstream_inference_cost": 0.05},
+                    }
+                )
+                or 0.0
+            )
+            - 0.052
+        )
+        < 1e-12
+    )
+    assert (
+        abs(
+            (
+                extract_provider_reported_cost({"_hidden_params": {"response_cost": 0.123}})
+                or 0.0
+            )
+            - 0.123
+        )
+        < 1e-12
+    )
+
+    local_cache = StreamedProviderCosts(max_entries=64)
+    local_cache.remember("resp_or_1", {"cost": 0.031})
+    assert abs((local_cache.take("resp_or_1") or 0.0) - 0.031) < 1e-12
+    assert local_cache.take("resp_or_1") is None
+
+    streamed_provider_costs.clear()
+    assert install_openrouter_stream_cost_capture() is True
+    cfg_instance = or_trans.OpenrouterConfig()
+    iterator = cfg_instance.get_model_response_iterator(streaming_response=None, sync_stream=True)
+    iterator.chunk_parser(
+        {
+            "id": "gen-stream-99",
+            "model": "openai/gpt-5",
+            "created": 1,
+            "choices": [],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "cost": 0.0275},
+        }
+    )
+    assert abs((streamed_provider_costs.take("gen-stream-99") or 0.0) - 0.0275) < 1e-12
+
+    run_dir = tmp_path / "run_ledger"
+    req_log = RequestLogger(run_dir)
+    ledger = TokenCostLedger(LlmSettings())
+    c1 = ledger.record(
+        model="test-tiered-model",
+        input_tokens=1_000,
+        cached_input_tokens=400,
+        cache_write_tokens=200,
+        output_tokens=100,
+    )
+    c2 = ledger.record(
+        model="test-tiered-model",
+        input_tokens=500,
+        output_tokens=50,
+        observed_cost_usd=0.25,
+    )
+    req_log.log(
+        agent_id="a1",
+        role="BREACH",
+        model="test-tiered-model",
+        latency_ms=12.0,
+        status="ok",
+        input_tokens=1_000,
+        cached_input_tokens=400,
+        cache_write_tokens=200,
+        output_tokens=100,
+        cost_usd=c1,
+    )
+    req_log.log(
+        agent_id="a1",
+        role="BREACH",
+        model="test-tiered-model",
+        latency_ms=8.0,
+        status="ok",
+        input_tokens=500,
+        output_tokens=50,
+        cost_usd=c2,
+    )
+    summary = summarize_request_log(run_dir)
+    hydrated = TokenCostLedger(LlmSettings())
+    hydrated.hydrate(summary)
+    snap = hydrated.snapshot()
+    assert snap.requests == 2
+    assert snap.input_tokens == 1_500
+    assert snap.cached_input_tokens == 400
+    assert snap.cache_write_tokens == 200
+    assert snap.output_tokens == 150
+    assert abs(snap.total_cost_usd - (c1 + 0.25)) < 1e-9
+
+
+def test_context_budget_and_rate_limit_overflow_exclusion() -> None:
+    from litellm.exceptions import BadRequestError, ContextWindowExceededError, RateLimitError
+
+    from synapse.llm.compaction import is_context_overflow
+    from synapse.llm.context_budget import context_window, count_tokens, output_limit
+
+    assert context_window("gpt-5") >= 100_000
+    assert output_limit("gpt-5") > 0
+    assert context_window("unknown-xyz-model", fallback=64_000) == 64_000
+    assert output_limit("unknown-xyz-model", default=4_096) == 4_096
+    assert count_tokens("gpt-5", "hello security world") > 0
+
+    rate_err = RateLimitError("Too many requests", llm_provider="openai", model="gpt-5")
+    quota_bad = BadRequestError(
+        "insufficient_quota: billing hard limit reached",
+        llm_provider="openai",
+        model="gpt-5",
+    )
+    rate_bad = BadRequestError(
+        "Rate limit exceeded for requests per min",
+        llm_provider="openai",
+        model="gpt-5",
+    )
+    ctx_exc = ContextWindowExceededError(
+        "This model's maximum context length is 128000 tokens",
+        llm_provider="openai",
+        model="gpt-5",
+    )
+    ctx_bad = BadRequestError(
+        "prompt is too long: 210000 tokens > 200000 maximum",
+        llm_provider="openai",
+        model="gpt-5",
+    )
+
+    assert is_context_overflow(rate_err) is False
+    assert is_context_overflow(quota_bad) is False
+    assert is_context_overflow(rate_bad) is False
+    assert is_context_overflow(ctx_exc) is True
+    assert is_context_overflow(ctx_bad) is True
+
+
+async def test_three_tier_compaction_microcompact_cot_cas_and_breaker(tmp_path: Path) -> None:
+    from agents import Model, ModelProvider
+    from openai.types.responses import ResponseOutputMessage, ResponseOutputText
+
+    from synapse.config.settings import ContextSettings, LlmSettings, Settings
+    from synapse.core.execution import AgentRunContext, _compact_with_context
+    from synapse.core.sessions import create_agent_session, replace_session_items
+    from synapse.llm.compaction import (
+        MAX_CONSECUTIVE_COMPACTION_FAILURES,
+        build_blackboard_anchor,
+        maybe_compact_session,
+        microcompact_items,
+    )
+    from synapse.llm.request_log import RequestLogger, TokenCostLedger
+    from synapse.report.state import ReportState
+    from synapse.tools.blackboard import CoverageStore, NotesStore, TodosStore
+
+    # Tier 1 Microcompaction: spills bulky stale outputs while protecting key tools + tail.
+    spill_writes: list[tuple[str, str]] = []
+
+    async def _spill(prefix: str, text: str) -> str:
+        path = f"/workspace/.synapse-tool-output/{prefix}.txt"
+        spill_writes.append((path, text))
+        return path
+
+    t1_items: list[dict[str, Any]] = [
+        {"role": "user", "content": "Initial target instruction"},
+        {
+            "type": "function_call",
+            "call_id": "c_old_exec",
+            "name": "exec_command",
+            "arguments": "{}",
+        },
+        {
+            "type": "function_call_output",
+            "call_id": "c_old_exec",
+            "output": "A" * 2_000 + "\nTAIL_LINE",
+        },
+        {
+            "type": "function_call",
+            "call_id": "c_old_rep",
+            "name": "create_vulnerability_report",
+            "arguments": "{}",
+        },
+        {
+            "type": "function_call_output",
+            "call_id": "c_old_rep",
+            "output": "R" * 2_000,
+        },
+        {"type": "function_call", "call_id": "c_recent", "name": "exec_command", "arguments": "{}"},
+        {"type": "function_call_output", "call_id": "c_recent", "output": "Z" * 1_600},
+    ]
+    masked_items, masked_count = await microcompact_items(
+        t1_items,
+        keep_tokens=600,
+        min_chars=1_200,
+        model="gpt-5",
+        spill_writer=_spill,
+    )
+    assert masked_count == 1
+    assert len(spill_writes) == 1
+    assert "[Microcompacted `exec_command` output:" in masked_items[2]["output"]
+    assert spill_writes[0][0] in masked_items[2]["output"]
+    assert masked_items[4]["output"] == "R" * 2_000  # Protected reporting output intact.
+    assert masked_items[6]["output"] == "Z" * 1_600  # Recent tail kept untouched.
+
+    # Tier 2 LLM Structured CoT Summary + Incremental Merge + Blackboard Anchor + Telemetry.
+    run_dir = tmp_path / "run_t2"
+    rstate = ReportState(run_dir, run_id="t2")
+    rstate.add_finding(
+        {"title": "IDOR in /api/orders", "severity": "high", "cwe": "CWE-639"},
+        agent_id="b1",
+        agent_name="B1",
+        role="BREACH",
+    )
+    cov = CoverageStore(run_dir)
+    cov.record(
+        surface="/api/orders",
+        outcome="reported",
+        evidence="confirmed via req-42",
+        category="idor",
+        agent_id="b1",
+        agent_name="B1",
+        role="BREACH",
+    )
+    todos = TodosStore(run_dir)
+    todos.create(agent_id="b1", title="Verify /api/admin/users")
+    notes = NotesStore(run_dir)
+    notes.create(
+        title="Demo Creds",
+        content="bob:pass",
+        category="credential",
+        tags=None,
+        agent_id="b1",
+        agent_name="B1",
+        role="BREACH",
+    )
+    anchor = build_blackboard_anchor(
+        role="BREACH",
+        agent_id="b1",
+        report_state=rstate,
+        coverage_store=cov,
+        todos_store=todos,
+        notes_store=notes,
+    )
+    assert "<live-mission-state>" in anchor
+    assert "IDOR in /api/orders" in anchor
+    assert "Verify /api/admin/users" in anchor
+
+    seen_summary_prompts: list[str] = []
+
+    class _SummaryModel(Model):
+        def __init__(self, should_fail: bool = False) -> None:
+            self.should_fail = should_fail
+
+        async def get_response(
+            self,
+            system_instructions: str | None,
+            input: Any,  # noqa: A002
+            *args: Any,
+            **kwargs: Any,
+        ) -> ModelResponse:
+            if self.should_fail:
+                raise RuntimeError("summary endpoint down")
+            seen_summary_prompts.append(str(input))
+            idx = len(seen_summary_prompts)
+            txt = (
+                "<analysis>SECRET_COT_DO_NOT_LEAK</analysis>\n"
+                "<summary>\n"
+                "## Objective & Scope\nTest /api\n"
+                "## Vulnerabilities & Findings (with Caido Request IDs)\nreq-42 /api/orders\n"
+                "## Credentials, Sessions & Tokens\nbob:pass\n"
+                "## System, Routes & Recon Map\n/api/orders, /api/admin/users\n"
+                "## Work State\n- Active: testing admin\n"
+                "## Failed Attempts & Dead Ends\nnone\n"
+                "## Modified Files, Patches & Verification Checks\nnone\n"
+                "## Spill Files & Artifacts\n/workspace/.synapse-tool-output/mc.txt\n"
+                f"## Next Concrete Step\nStep {idx}\n"
+                "</summary>"
+            )
+            msg = ResponseOutputMessage(
+                id=f"sum_{idx}",
+                type="message",
+                role="assistant",
+                status="completed",
+                content=[ResponseOutputText(type="output_text", text=txt, annotations=[])],
+            )
+            return ModelResponse(
+                output=[msg],
+                usage=Usage(requests=1, input_tokens=200, output_tokens=80, total_tokens=280),
+                response_id=f"resp_sum_{idx}",
+            )
+
+        async def stream_response(self, *args: Any, **kwargs: Any) -> AsyncIterator[Any]:
+            raise NotImplementedError
+            yield  # pragma: no cover
+
+    class _ProviderWrap(ModelProvider):
+        def __init__(self, mdl: Model) -> None:
+            self._mdl = mdl
+
+        def get_model(self, _model_name: str | None) -> Model:
+            return self._mdl
+
+    session = create_agent_session(run_dir, "t2-agent")
+    try:
+        await session.add_items(t1_items)  # type: ignore[arg-type]
+        events_out: list[dict[str, Any]] = []
+        ledger = TokenCostLedger(LlmSettings())
+        req_logger = RequestLogger(run_dir)
+        cfg = Settings(
+            context=ContextSettings(
+                keep_tokens=400,
+                fallback_context_tokens=1_200,
+                compact_buffer_tokens=200,
+                microcompact_enabled=False,
+            )
+        )
+        ok = await maybe_compact_session(
+            session,
+            context_settings=cfg.context,
+            model="custom-small-model",
+            provider=_ProviderWrap(_SummaryModel()),
+            last_input_tokens=1_500,
+            blackboard_anchor=anchor,
+            ledger=ledger,
+            request_logger=req_logger,
+            agent_id="b1",
+            on_compacted=events_out.append,
+        )
+        assert ok is True
+        assert events_out and events_out[0]["tier"] == 2
+        assert ledger.snapshot().requests == 1
+        assert '"status": "compaction"' in (run_dir / "llm_requests.jsonl").read_text(
+            encoding="utf-8"
+        )
+        compacted_items = await session.get_items()
+        ckpt_text = str(compacted_items[1]["content"])  # type: ignore[index]
+        assert "SECRET_COT_DO_NOT_LEAK" not in ckpt_text
+        assert "req-42 /api/orders" in ckpt_text
+        assert "<live-mission-state>" in ckpt_text
+
+        # Second compaction merges previous checkpoint cleanly without live-mission-state loop.
+        await session.add_items(
+            [
+                {"role": "assistant", "content": "Checking admin"},
+                {"role": "user", "content": "Next payload " * 60},
+            ]  # type: ignore[arg-type]
+        )
+        ok_merge = await maybe_compact_session(
+            session,
+            context_settings=cfg.context,
+            model="custom-small-model",
+            provider=_ProviderWrap(_SummaryModel()),
+            last_input_tokens=1_600,
+            blackboard_anchor=anchor,
+        )
+        assert ok_merge is True
+        assert len(seen_summary_prompts) == 2
+        assert "req-42 /api/orders" in seen_summary_prompts[1]
+
+        # CAS guard aborts rewrite when session length changed concurrently.
+        cur_items = list(await session.get_items())
+        assert (
+            await replace_session_items(
+                session,
+                [{"role": "user", "content": "x"}],
+                expected_len=999,
+            )
+            is False
+        )
+        assert list(await session.get_items()) == cur_items
+
+        # _compact_with_context resets _last_input_tokens after success.
+        rctx = AgentRunContext(
+            run_id="t2",
+            run_dir=run_dir,
+            agent_id="b1",
+            agent_name="B1",
+            role="BREACH",
+            model_name="custom-small-model",
+            report_state=rstate,
+        )
+        rctx._last_input_tokens = 9_999
+        did_ctx_compact = await _compact_with_context(
+            sqlite_session=session,
+            cfg=cfg,
+            run_ctx=rctx,
+            force=True,
+            model_name="custom-small-model",
+            model_provider=_ProviderWrap(_SummaryModel()),
+        )
+        assert did_ctx_compact is True
+        assert rctx._last_input_tokens == 0
+
+        # 3-failure circuit breaker skips failing summary provider; force=True still rescues.
+        call_counter = [0]
+
+        class _CountingFailModel(_SummaryModel):
+            def __init__(self) -> None:
+                super().__init__(should_fail=True)
+
+            async def get_response(self, *args: Any, **kwargs: Any) -> ModelResponse:
+                call_counter[0] += 1
+                return await super().get_response(*args, **kwargs)
+
+        fail_prov = _ProviderWrap(_CountingFailModel())
+        failures = [0]
+        await session.add_items(
+            [{"role": "user", "content": f"pad {i} " * 40} for i in range(6)]  # type: ignore[arg-type]
+        )
+        for _ in range(MAX_CONSECUTIVE_COMPACTION_FAILURES):
+            res_fail = await maybe_compact_session(
+                session,
+                context_settings=cfg.context,
+                model="custom-small-model",
+                provider=fail_prov,
+                last_input_tokens=1_500,
+                failure_counter=failures,
+            )
+            assert res_fail is False
+        assert failures[0] == MAX_CONSECUTIVE_COMPACTION_FAILURES
+        assert call_counter[0] == MAX_CONSECUTIVE_COMPACTION_FAILURES
+
+        # 4th routine attempt skips provider immediately due to tripped circuit breaker.
+        assert (
+            await maybe_compact_session(
+                session,
+                context_settings=cfg.context,
+                model="custom-small-model",
+                provider=fail_prov,
+                last_input_tokens=1_500,
+                failure_counter=failures,
+            )
+            is False
+        )
+        assert call_counter[0] == MAX_CONSECUTIVE_COMPACTION_FAILURES
+
+        # Emergency overflow fallback (force=True) still rescues session deterministically.
+        before_rescue = len(await session.get_items())
+        assert (
+            await maybe_compact_session(
+                session,
+                context_settings=ContextSettings(keep_tokens=200, microcompact_enabled=False),
+                model="custom-small-model",
+                provider=fail_prov,
+                force=True,
+                failure_counter=failures,
+            )
+            is True
+        )
+        assert len(await session.get_items()) < before_rescue
+    finally:
+        session.close()
