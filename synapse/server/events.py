@@ -36,6 +36,7 @@ EventType = Literal[
     "user_input_requested",
     "egress_blocked",
     "budget_status",
+    "context_compacted",
     "mission_status",
 ]
 
@@ -55,6 +56,7 @@ EVENT_TYPES: tuple[EventType, ...] = (
     "user_input_requested",
     "egress_blocked",
     "budget_status",
+    "context_compacted",
     "mission_status",
 )
 

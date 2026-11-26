@@ -106,6 +106,10 @@ class _LocalFsSandboxSession(BaseSandboxSession):
             exit_code=int(proc.returncode or 0),
         )
 
+    async def mkdir(self, path: Path, *, parents: bool = False, user: Any = None) -> None:
+        mapped = Path(self._translate(str(path)))
+        mapped.mkdir(parents=parents, exist_ok=True)
+
     async def read(self, path: Path, *, user: Any = None) -> io.IOBase:
         mapped = Path(self._translate(str(path)))
         return io.BytesIO(mapped.read_bytes())
@@ -1765,3 +1769,134 @@ async def test_remediate_findings_short_circuits_on_quota_exhaustion(tmp_path: P
     assert results[1].decision == "error"
     assert "Skipped: upstream LLM quota/auth exhausted" in results[1].reason
     assert calls == 0
+
+
+async def test_mend_apply_patch_scratch_flow_verified_by_gate(tmp_path: Path) -> None:
+    from openai.types.responses import ResponseCustomToolCall
+
+    ws_root = tmp_path / "ws_patch_e2e"
+    repo = ws_root / "demo"
+    _init_sample_git_repo(repo)
+    original_src = (repo / "app.py").read_text(encoding="utf-8")
+    run_dir = tmp_path / "run_patch_e2e"
+    state = _seed_finding(run_dir, repo)
+    scratch_root = tmp_path / "scratch_patch_e2e"
+    sandbox = _LocalFsSandboxSession(ws_root, scratch_root)
+
+    patch_text = (
+        "*** Begin Patch\n"
+        "*** Update File: app.py\n"
+        "@@ -1,2 +1,4 @@\n"
+        " def load_item(db, item_id):\n"
+        "+    if item_id is None:\n"
+        "+        raise ValueError('item_id required')\n"
+        "     return db.get(item_id)\n"
+        "*** End Patch"
+    )
+
+    def _patch_handler(agent_name: str, turn: int, user_input: Any) -> list[Any]:
+        if agent_name.startswith("MEND"):
+            if turn == 1:
+                call = ResponseCustomToolCall(
+                    id="ctc_mend_1",
+                    call_id="call_mend_patch_1",
+                    name="apply_patch",
+                    input=patch_text,
+                    type="custom_tool_call",
+                )
+                resp = Response.model_construct(
+                    id="resp_mend_patch_1",
+                    created_at=1.0,
+                    model="gpt-5",
+                    object="response",
+                    output=[call],
+                    parallel_tool_calls=False,
+                    tool_choice="none",
+                    tools=[],
+                    usage={"input_tokens": 50, "output_tokens": 20, "total_tokens": 70},
+                )
+                return [
+                    ResponseOutputItemDoneEvent(
+                        type="response.output_item.done",
+                        item=call,
+                        output_index=0,
+                        sequence_number=1,
+                    ),
+                    ResponseCompletedEvent(
+                        type="response.completed",
+                        response=resp,
+                        sequence_number=2,
+                    ),
+                ]
+            if turn == 2:
+                return _tool_turn(
+                    "mend_chk",
+                    [
+                        (
+                            "record_mend_checks",
+                            {
+                                "checks": [
+                                    {
+                                        "kind": "test",
+                                        "command": "python3 -c 'import app; print(True)'",
+                                        "description": "smoke import",
+                                    }
+                                ],
+                                "skipped_checks": [
+                                    {"kind": "typecheck", "reason": "No typechecker configured."}
+                                ],
+                            },
+                        )
+                    ],
+                )
+            return _tool_turn(
+                "mend_fin",
+                [("agent_finish", {"summary": "Applied minimal guard in scratch via apply_patch"})],
+            )
+
+        sha_m = re.search(r"Authoritative diff_sha256:\s*([0-9a-f]{64})", str(user_input))
+        assert sha_m is not None
+        return _tool_turn(
+            f"gate_{agent_name}",
+            [
+                (
+                    "agent_finish",
+                    {
+                        "summary": json.dumps(
+                            {
+                                "decision": "approve",
+                                "diff_sha256": sha_m.group(1),
+                                "reason": "Guard validated on isolated scratch diff",
+                                "scope": "app.py",
+                            }
+                        )
+                    },
+                )
+            ],
+        )
+
+    model = _RoleTurnModel(_patch_handler)
+    res = await remediate_finding(
+        "vuln-0001",
+        report_state=state,
+        session_bundle={"session": sandbox},
+        settings=Settings(remediation=RemediationSettings(max_gate_retries=0)),
+        provider=_StaticProvider(model),  # type: ignore[arg-type]
+        cleanup_scratch=False,
+    )
+    if state.event_bus is not None:
+        state.event_bus.close()
+
+    mend_tools = next(
+        tools for name, tools in model.tools_by_agent.items() if name.startswith("MEND")
+    )
+    assert "apply_patch" in mend_tools
+    assert res.approved is True
+    assert bool(res.diff_sha256) and "app.py" in (res.scope or "")
+    assert (repo / "app.py").read_text(encoding="utf-8") == original_src
+    assert "item_id required" in (scratch_root / "vuln-0001" / "app.py").read_text(
+        encoding="utf-8"
+    )
+    stored = state.get_finding("vuln-0001")
+    assert stored is not None
+    assert stored["gate_approved"] is True

@@ -287,7 +287,7 @@ class DedupeSettings(BaseSettings):
 
 
 class ContextSettings(BaseSettings):
-    """Context-window management: per-tool-output caps and history compaction."""
+    """Context-window management: per-tool-output caps and 3-tier history compaction."""
 
     model_config = _BASE_CONFIG
 
@@ -300,6 +300,19 @@ class ContextSettings(BaseSettings):
         default=200_000, gt=0, alias="SYNAPSE_CONTEXT_FALLBACK_TOKENS"
     )
     summary_max_tokens: int = Field(default=4_096, gt=0, alias="SYNAPSE_CONTEXT_SUMMARY_TOKENS")
+    microcompact_enabled: bool = Field(default=True, alias="SYNAPSE_CONTEXT_MICROCOMPACT")
+    microcompact_trigger_ratio: float = Field(
+        default=0.72,
+        gt=0.1,
+        lt=0.98,
+        alias="SYNAPSE_CONTEXT_MICROCOMPACT_RATIO",
+    )
+    microcompact_min_chars: int = Field(
+        default=1_200,
+        ge=256,
+        alias="SYNAPSE_CONTEXT_MICROCOMPACT_MIN_CHARS",
+    )
+    compaction_model: str | None = Field(default=None, alias="SYNAPSE_COMPACTION_MODEL")
     tool_output_max_tokens: int = Field(
         default=8_000, gt=0, alias="SYNAPSE_TOOL_OUTPUT_MAX_TOKENS"
     )

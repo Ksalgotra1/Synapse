@@ -9,6 +9,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from synapse.llm.pricing import (
+    estimate_model_cost_usd,
+    fallback_per_token_rates,
+    litellm_per_token_rates,
+)
 from synapse.utils.redaction import redact_text
 from synapse.utils.secret_files import append_secret_line
 
@@ -17,48 +22,27 @@ if TYPE_CHECKING:
     from synapse.config.settings import LlmSettings
 
 
-# Default per-1M token USD pricing (input, cached_input, output) when overrides are unset.
-_MODEL_PRICING_PER_MTOK: tuple[tuple[str, tuple[float, float, float]], ...] = (
-    ("gpt-5", (2.00, 0.50, 8.00)),
-    ("gpt-4.1", (2.00, 0.50, 8.00)),
-    ("gpt-4o", (2.50, 1.25, 10.00)),
-    ("o3", (2.00, 0.50, 8.00)),
-    ("o4-mini", (1.10, 0.275, 4.40)),
-    ("claude-sonnet-4", (3.00, 0.30, 15.00)),
-    ("claude-opus-4", (15.00, 1.50, 75.00)),
-    ("claude-haiku", (0.80, 0.08, 4.00)),
-    ("gemini-2.5-pro", (1.25, 0.31, 10.00)),
-    ("gemini-2.5-flash", (0.15, 0.0375, 0.60)),
-    ("deepseek-reasoner", (0.55, 0.14, 2.19)),
-    ("deepseek-chat", (0.27, 0.07, 1.10)),
-)
-
-
 def _pricing_for_model(
     model: str | None,
     llm_settings: LlmSettings | None,
 ) -> tuple[float, float, float]:
-    default_in = 2.0
-    default_cached = 0.5
-    default_out = 8.0
-    if model:
-        lowered = model.lower()
-        for prefix, rates in _MODEL_PRICING_PER_MTOK:
-            if prefix in lowered:
-                default_in, default_cached, default_out = rates
-                break
+    """Return effective MTok rates ``(input, cached_input, output)`` for *model*."""
+    rates = litellm_per_token_rates(model, input_tokens=0) or fallback_per_token_rates(model)
+    in_r, cached_r, _write_r, out_r = (r * 1_000_000.0 for r in rates)
     if llm_settings is None:
-        return default_in, default_cached, default_out
+        return in_r, cached_r, out_r
     return (
-        llm_settings.input_cost_per_mtok
-        if llm_settings.input_cost_per_mtok is not None
-        else default_in,
-        llm_settings.cached_input_cost_per_mtok
-        if llm_settings.cached_input_cost_per_mtok is not None
-        else default_cached,
-        llm_settings.output_cost_per_mtok
-        if llm_settings.output_cost_per_mtok is not None
-        else default_out,
+        llm_settings.input_cost_per_mtok if llm_settings.input_cost_per_mtok is not None else in_r,
+        (
+            llm_settings.cached_input_cost_per_mtok
+            if llm_settings.cached_input_cost_per_mtok is not None
+            else cached_r
+        ),
+        (
+            llm_settings.output_cost_per_mtok
+            if llm_settings.output_cost_per_mtok is not None
+            else out_r
+        ),
     )
 
 
@@ -70,6 +54,7 @@ class TokenCostSnapshot:
     output_tokens: int
     reasoning_tokens: int
     total_cost_usd: float
+    cache_write_tokens: int = 0
 
 
 class TokenCostLedger:
@@ -81,9 +66,21 @@ class TokenCostLedger:
         self.requests = 0
         self.input_tokens = 0
         self.cached_input_tokens = 0
+        self.cache_write_tokens = 0
         self.output_tokens = 0
         self.reasoning_tokens = 0
         self.total_cost_usd = 0.0
+
+    def hydrate(self, snapshot: TokenCostSnapshot) -> None:
+        """Seed cumulative counters from a previously persisted run snapshot."""
+        with self._lock:
+            self.requests = max(0, int(snapshot.requests))
+            self.input_tokens = max(0, int(snapshot.input_tokens))
+            self.cached_input_tokens = max(0, int(snapshot.cached_input_tokens))
+            self.cache_write_tokens = max(0, int(snapshot.cache_write_tokens))
+            self.output_tokens = max(0, int(snapshot.output_tokens))
+            self.reasoning_tokens = max(0, int(snapshot.reasoning_tokens))
+            self.total_cost_usd = max(0.0, float(snapshot.total_cost_usd))
 
     def record(
         self,
@@ -91,21 +88,27 @@ class TokenCostLedger:
         model: str | None,
         input_tokens: int = 0,
         cached_input_tokens: int = 0,
+        cache_write_tokens: int = 0,
         output_tokens: int = 0,
         reasoning_tokens: int = 0,
+        observed_cost_usd: float | None = None,
     ) -> float:
         """Record one completed response's token counts and return its USD cost."""
-        uncached_input = max(0, input_tokens - max(0, cached_input_tokens))
-        rate_in, rate_cached, rate_out = _pricing_for_model(model, self._llm_settings)
-        cost = (
-            (uncached_input / 1_000_000.0) * rate_in
-            + (max(0, cached_input_tokens) / 1_000_000.0) * rate_cached
-            + (max(0, output_tokens) / 1_000_000.0) * rate_out
+        cost, _source = estimate_model_cost_usd(
+            model=model,
+            input_tokens=input_tokens,
+            cached_input_tokens=cached_input_tokens,
+            cache_write_tokens=cache_write_tokens,
+            output_tokens=output_tokens,
+            reasoning_tokens=reasoning_tokens,
+            llm_settings=self._llm_settings,
+            observed_cost_usd=observed_cost_usd,
         )
         with self._lock:
             self.requests += 1
             self.input_tokens += max(0, input_tokens)
             self.cached_input_tokens += max(0, cached_input_tokens)
+            self.cache_write_tokens += max(0, cache_write_tokens)
             self.output_tokens += max(0, output_tokens)
             self.reasoning_tokens += max(0, reasoning_tokens)
             self.total_cost_usd += cost
@@ -121,6 +124,7 @@ class TokenCostLedger:
                 output_tokens=self.output_tokens,
                 reasoning_tokens=self.reasoning_tokens,
                 total_cost_usd=round(self.total_cost_usd, 6),
+                cache_write_tokens=self.cache_write_tokens,
             )
 
 
@@ -142,6 +146,7 @@ class RequestLogger:
         status: str,
         input_tokens: int = 0,
         cached_input_tokens: int = 0,
+        cache_write_tokens: int = 0,
         output_tokens: int = 0,
         reasoning_tokens: int = 0,
         cost_usd: float = 0.0,
@@ -157,6 +162,7 @@ class RequestLogger:
             "status": status,
             "input_tokens": input_tokens,
             "cached_input_tokens": cached_input_tokens,
+            "cache_write_tokens": cache_write_tokens,
             "output_tokens": output_tokens,
             "reasoning_tokens": reasoning_tokens,
             "cost_usd": round(cost_usd, 6),
@@ -177,11 +183,12 @@ def summarize_request_log(run_dir: Path | str) -> TokenCostSnapshot:
     """Aggregate accumulated request/token/cost metrics from ``llm_requests.jsonl``."""
     log_path = Path(run_dir) / "llm_requests.jsonl"
     if not log_path.is_file():
-        return TokenCostSnapshot(0, 0, 0, 0, 0, 0.0)
+        return TokenCostSnapshot(0, 0, 0, 0, 0, 0.0, 0)
 
     requests = 0
     in_tok = 0
     cached_tok = 0
+    cache_write_tok = 0
     out_tok = 0
     reason_tok = 0
     total_cost = 0.0
@@ -198,6 +205,7 @@ def summarize_request_log(run_dir: Path | str) -> TokenCostSnapshot:
         requests += 1
         in_tok += max(0, int(parsed.get("input_tokens") or 0))
         cached_tok += max(0, int(parsed.get("cached_input_tokens") or 0))
+        cache_write_tok += max(0, int(parsed.get("cache_write_tokens") or 0))
         out_tok += max(0, int(parsed.get("output_tokens") or 0))
         reason_tok += max(0, int(parsed.get("reasoning_tokens") or 0))
         total_cost += max(0.0, float(parsed.get("cost_usd") or 0.0))
@@ -208,4 +216,5 @@ def summarize_request_log(run_dir: Path | str) -> TokenCostSnapshot:
         output_tokens=out_tok,
         reasoning_tokens=reason_tok,
         total_cost_usd=round(total_cost, 6),
+        cache_write_tokens=cache_write_tok,
     )

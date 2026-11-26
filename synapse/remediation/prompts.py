@@ -140,9 +140,10 @@ def build_mend_prompt(
         ),
         (
             "2. Trace the vulnerability in source, enumerate sibling paths and callers, and "
-            f"edit files inside `{scratch_info.scratch_dir}` via `exec_command` (prefer "
-            "deterministic Python `Path` read/assert/write edits over hand-crafted `git apply` "
-            "heredocs) for a minimal repository-native fix plus a focused regression test."
+            f"edit files inside `{scratch_info.scratch_dir}` (prefer `apply_patch` with "
+            "repo-relative paths inside scratch, or deterministic Python `Path` read/assert/write "
+            "edits via `exec_command`) for a minimal repository-native fix plus a focused "
+            "regression test."
         ),
         (
             "3. Stage ONLY newly created source/test files explicitly with "

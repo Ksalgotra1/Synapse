@@ -6,7 +6,7 @@ import json
 import logging
 import shlex
 import weakref
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal
 
 from agents import FunctionTool, ToolsToFinalOutputResult, function_tool
 from agents.sandbox import SandboxAgent
@@ -20,8 +20,9 @@ from synapse.agent.prompt import (
     resolve_preloaded_skill_names,
     resolve_tool_flags,
 )
+from synapse.agent.scratch_patch import ScratchApplyPatchCapability
 from synapse.config.loader import load_settings
-from synapse.config.models import DEFAULT_MODEL
+from synapse.config.models import DEFAULT_MODEL, is_responses_api_model
 from synapse.config.tool_call_arguments import (
     describe_malformed_arguments,
     repair_json_arguments,
@@ -38,7 +39,6 @@ if TYPE_CHECKING:
 
     from agents.agent import ToolsToFinalOutputFunction
     from agents.run_context import RunContextWrapper
-    from agents.sandbox.capabilities.filesystem import FilesystemToolSet
     from agents.sandbox.capabilities.shell import ShellToolSet
     from agents.tool import FunctionToolResult, Tool
     from agents.tool_context import ToolContext
@@ -209,13 +209,6 @@ def _configure_shell_tools(
 
 def _format_safe_tool_error(tool_name: str, exc: Exception) -> str:
     msg = str(exc).strip() or type(exc).__name__
-    if tool_name == "apply_patch" and (
-        "escape root" in msg.lower() or "outside" in msg.lower()
-    ):
-        return (
-            f"{tool_name} error: {msg} "
-            "(apply_patch only edits workspace files; use exec_command for /tmp scripts.)"
-        )
     return f"{tool_name} error: {msg}"
 
 
@@ -254,73 +247,6 @@ class ViewImageCapability(Capability):
         if self.configure_tool is not None:
             self.configure_tool(tool)
         return [tool]
-
-
-def _configure_filesystem_tools(
-    toolset: FilesystemToolSet,
-    *,
-    context_settings: ContextSettings,
-    use_responses_api: bool,
-) -> None:
-    max_lines = context_settings.tool_output_max_lines
-    max_bytes = context_settings.tool_output_max_bytes
-    _wrap_view_image_tool(toolset.view_image, context_settings=context_settings)
-    orig_patch = toolset.apply_patch
-    orig_patch_invoke = orig_patch.on_invoke_tool
-
-    async def bounded_patch_invoke(ctx: ToolContext[Any], raw_input: str) -> str:
-        try:
-            result = await orig_patch_invoke(ctx, raw_input)
-        except Exception as exc:  # noqa: BLE001
-            return _format_safe_tool_error("apply_patch", exc)
-        return await bound_and_store(str(result), max_lines=max_lines, max_bytes=max_bytes)
-
-    if use_responses_api:
-        orig_patch.on_invoke_tool = bounded_patch_invoke
-        return
-
-    patch_schema: dict[str, Any] = {
-        "type": "object",
-        "properties": {
-            "patch": {
-                "type": "string",
-                "description": (
-                    "Patch text framed with '*** Begin Patch' and '*** End Patch' using "
-                    "'*** Add File:', '*** Update File:', or '*** Delete File:', or a JSON "
-                    "operation object."
-                ),
-            }
-        },
-        "required": ["patch"],
-        "additionalProperties": False,
-    }
-
-    async def function_patch_invoke(ctx: ToolContext[Any], raw_input: str) -> str:
-        repaired, _ = repair_json_arguments(raw_input)
-        try:
-            payload = json.loads(repaired)
-        except ValueError:
-            patch_str = raw_input
-        else:
-            if isinstance(payload, dict) and isinstance(payload.get("patch"), str):
-                patch_str = payload["patch"]
-            elif isinstance(payload, dict) and "type" in payload and "path" in payload:
-                patch_str = json.dumps(payload, ensure_ascii=False)
-            else:
-                patch_str = repaired
-        return await bounded_patch_invoke(ctx, patch_str)
-
-    toolset.apply_patch = cast(
-        "Any",
-        FunctionTool(
-            name="apply_patch",
-            description=orig_patch.description,
-            params_json_schema=patch_schema,
-            on_invoke_tool=function_patch_invoke,
-            strict_json_schema=False,
-            needs_approval=False,
-        ),
-    )
 
 
 _COERCED_TOOL_IDS: set[int] = set()
@@ -402,6 +328,7 @@ def build_synapse_agent(
     run_as: str | None = None,
     interactive: bool = False,
     include_proxy_tools: bool = True,
+    scratch_root: str | None = None,
 ) -> SandboxAgent[Any]:
     """Construct a configured ``SandboxAgent`` for *role* on the unified engine."""
     cfg = settings or load_settings()
@@ -425,6 +352,15 @@ def build_synapse_agent(
                 )
             )
         )
+    has_scratch_patch = role == "MEND" and bool(scratch_root and scratch_root.strip())
+    if has_scratch_patch and scratch_root is not None:
+        capabilities.append(
+            ScratchApplyPatchCapability(
+                scratch_root=scratch_root.strip(),
+                context_settings=cfg.context,
+                use_responses_api=is_responses_api_model(target_model, cfg),
+            )
+        )
 
     finish_tool: FunctionTool = finish_scan if role == "CORE" else agent_finish
     raw_tools: list[Tool] = [think, finish_tool, load_skill]
@@ -441,6 +377,7 @@ def build_synapse_agent(
         {t.name for t in raw_tools}
         | {"exec_command", "write_stdin"}
         | ({"view_image"} if has_view_image else set())
+        | ({"apply_patch"} if has_scratch_patch else set())
     )
     tool_flags = resolve_tool_flags(registered_tool_names, role=role)
     system_prompt = render_system_prompt(

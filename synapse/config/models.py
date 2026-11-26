@@ -33,6 +33,7 @@ from synapse.config.loader import load_settings
 from synapse.config.tool_call_arguments import repair_input
 from synapse.config.tool_call_ids import TurnCallIdRewriter, dedupe_input
 from synapse.config.tool_call_limits import TurnToolCallLimiter
+from synapse.llm.pricing import install_openrouter_stream_cost_capture
 from synapse.llm.reasoning_stream import (
     FAIL_FAST_RETRY_AFTER_SECONDS,
     MAX_RETRY_AFTER_SECONDS,
@@ -630,6 +631,8 @@ class SynapseProvider(MultiProvider):
         api_base = self.settings.llm.api_base
 
         if uses_litellm(target, api_base):
+            if "openrouter" in target.lower() or (api_base and "openrouter" in api_base.lower()):
+                install_openrouter_stream_cost_capture()
             return LitellmModel(
                 model=normalize_litellm_model_name(target), base_url=api_base, api_key=resolved_key
             )

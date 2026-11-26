@@ -18,9 +18,9 @@ from synapse.core.agents import AgentCoordinator
 from synapse.core.execution import AgentLoopResult, AgentRunContext, run_agent_loop
 from synapse.core.hooks import MissionBudgetController
 from synapse.core.inputs import build_initial_task_input
-from synapse.core.sessions import create_agent_session
+from synapse.core.sessions import create_agent_session, sanitize_session_for_resume
 from synapse.llm.reasoning_stream import KeyPoolManager
-from synapse.llm.request_log import RequestLogger, TokenCostLedger
+from synapse.llm.request_log import RequestLogger, TokenCostLedger, summarize_request_log
 from synapse.report.state import ReportState
 from synapse.runtime.mcp_loader import ManagedMCPPool
 from synapse.server.events import MissionEventBus
@@ -270,6 +270,7 @@ def _emit_mission_started(
     scan_mode: str,
     single_agent: bool,
     targets: Sequence[Mapping[str, Any]],
+    resumed: bool = False,
 ) -> None:
     bus.emit(
         "mission_status",
@@ -277,12 +278,55 @@ def _emit_mission_started(
         agent_name="SYNAPSE",
         role=role,
         data={
-            "status": "started",
+            "status": "resumed" if resumed else "started",
+            "resumed": resumed,
             "scan_mode": scan_mode,
             "single_agent": single_agent,
             "targets": [dict(t) for t in targets],
         },
     )
+
+
+def _build_resume_config_snapshot(
+    *,
+    role: RoleType,
+    single_agent: bool,
+    skills: Sequence[str],
+    instruction: str | None,
+    is_whitebox: bool,
+    is_diff_scoped: bool,
+    diff_scope: str | None,
+    model_name: str | None,
+    max_turns: int,
+    max_agents: int | None,
+    max_concurrency: int | None,
+    disable_dedupe: bool,
+    cfg: Settings,
+) -> dict[str, Any]:
+    return {
+        "role": role,
+        "single_agent": bool(single_agent),
+        "skills": [str(s) for s in skills if str(s).strip()],
+        "instruction": instruction,
+        "is_whitebox": bool(is_whitebox),
+        "is_diff_scoped": bool(is_diff_scoped or diff_scope),
+        "diff_scope": diff_scope,
+        "model_name": model_name,
+        "max_turns": int(max_turns),
+        "max_agents": max_agents,
+        "max_concurrency": max_concurrency,
+        "disable_dedupe": bool(disable_dedupe),
+        "runtime": {
+            "network_policy": cfg.runtime.network_policy,
+            "allow_registries": cfg.runtime.allow_registries,
+            "allow_domains": list(cfg.runtime.allow_domains),
+            "exclude_paths": list(cfg.runtime.exclude_paths),
+            "max_rps": cfg.runtime.max_rps,
+            "allow_oob": cfg.runtime.allow_oob,
+            "enable_raw_sockets": cfg.runtime.enable_raw_sockets,
+            "docker_network": cfg.runtime.docker_network,
+        },
+    }
 
 
 def _init_mission_stores(
@@ -364,6 +408,142 @@ async def _cleanup_mission_runtime(
     return agents_count
 
 
+async def _setup_scan_graph(
+    *,
+    resolved_run_id: str,
+    resolved_run_dir: Path,
+    cfg: Settings,
+    bus: MissionEventBus,
+    report_state: ReportState,
+    threat_model_store: ThreatModelStore,
+    notes_store: NotesStore,
+    todos_store: TodosStore,
+    coverage_store: CoverageStore,
+    req_logger: RequestLogger,
+    active_ledger: TokenCostLedger,
+    active_provider: ModelProvider,
+    key_pool: KeyPoolManager,
+    budget_controller: MissionBudgetController,
+    effective_user_input_callback: Any,
+    session_bundle: dict[str, Any] | None,
+    caido_client: Any,
+    targets: Sequence[Mapping[str, Any]],
+    workspace_mounts: Sequence[Mapping[str, Any]],
+    scan_mode: str,
+    role: RoleType,
+    single_agent: bool,
+    is_whitebox: bool,
+    is_diff_scoped: bool,
+    diff_scope: str | None,
+    model_name: str | None,
+    max_turns: int,
+    max_agents: int | None,
+    max_concurrency: int | None,
+    disable_dedupe: bool,
+    interactive: bool,
+    run_as: str | None,
+    mcp_pool: ManagedMCPPool,
+    initial_input: str,
+    resume: bool,
+) -> tuple[AgentCoordinator | None, Any, str, str, RoleType]:
+    root_id = f"{role.lower()}-root"
+    root_name = "SYNAPSE Core" if role == "CORE" else f"SYNAPSE {role}"
+    coordinator: AgentCoordinator | None = None
+    if not single_agent:
+        has_web, is_hybrid = classify_target_modes(targets, is_whitebox=is_whitebox)
+        coordinator = AgentCoordinator(
+            run_id=resolved_run_id,
+            run_dir=resolved_run_dir,
+            settings=cfg,
+            event_bus=bus,
+            report_state=report_state,
+            threat_model_store=threat_model_store,
+            notes_store=notes_store,
+            todos_store=todos_store,
+            coverage_store=coverage_store,
+            session_bundle=session_bundle,
+            caido_client=caido_client,
+            ledger=active_ledger,
+            request_logger=req_logger,
+            targets=targets,
+            workspace_mounts=workspace_mounts,
+            scan_mode=scan_mode,
+            is_whitebox=is_whitebox,
+            is_diff_scoped=bool(is_diff_scoped or diff_scope),
+            has_web_target=has_web,
+            is_hybrid_mode=is_hybrid,
+            interactive=interactive,
+            user_input_callback=effective_user_input_callback,
+            provider=active_provider,
+            key_pool=key_pool,
+            model_override=model_name,
+            disable_dedupe=disable_dedupe,
+            max_turns=max_turns,
+            max_agents=max_agents,
+            max_concurrency=max_concurrency,
+            run_as=run_as,
+            mcp_servers=mcp_pool.servers,
+            mcp_notes=mcp_pool.prompt_notes(),
+            budget_controller=budget_controller,
+        )
+        if resume:
+            restored_root, root_session = coordinator.restore_from_disk()
+            root_id, root_name = restored_root.agent_id, restored_root.name
+            role = restored_root.role
+        else:
+            root_session = create_agent_session(resolved_run_dir, root_id)
+            coordinator.register_root(
+                agent_id=root_id,
+                name=root_name,
+                role=role,
+                task=initial_input,
+                session=root_session,
+            )
+    else:
+        root_session = create_agent_session(resolved_run_dir, root_id)
+
+    if resume:
+        await sanitize_session_for_resume(root_session)
+        if coordinator is not None:
+            await coordinator.respawn_active_children()
+
+    return coordinator, root_session, root_id, root_name, role
+
+
+def _prepare_run_bus_and_ledger(
+    *,
+    resolved_run_dir: Path,
+    resolved_run_id: str,
+    resume: bool,
+    cfg: Settings,
+    event_bus: MissionEventBus | None,
+    ledger: TokenCostLedger | None,
+    mission_handle: LiveMissionHandle | None,
+) -> tuple[MissionEventBus, TokenCostLedger]:
+    if resume:
+        agents_db = resolved_run_dir / "state" / "agents.db"
+        if not agents_db.is_file():
+            raise FileNotFoundError(
+                f"Cannot resume scan {resolved_run_id!r}: missing session database at {agents_db}."
+            )
+    else:
+        resolved_run_dir.mkdir(parents=True, exist_ok=True)
+
+    bus = event_bus or (
+        mission_handle.event_bus
+        if mission_handle is not None
+        else MissionEventBus(resolved_run_dir, run_id=resolved_run_id)
+    )
+    active_ledger = ledger or (
+        mission_handle.ledger if mission_handle is not None else TokenCostLedger(cfg.llm)
+    )
+    if resume and active_ledger.snapshot().requests == 0:
+        active_ledger.hydrate(summarize_request_log(resolved_run_dir))
+    if mission_handle is not None:
+        mission_handle.status = "running"
+    return bus, active_ledger
+
+
 async def run_synapse_scan(
     *,
     targets: Sequence[Mapping[str, Any]],
@@ -393,31 +573,30 @@ async def run_synapse_scan(
     run_as: str | None = None,
     ledger: TokenCostLedger | None = None,
     mission_handle: LiveMissionHandle | None = None,
+    resume: bool = False,
 ) -> ScanRunResult:
-    """Execute a complete single- or multi-agent SYNAPSE scan and persist final reports."""
+    """Execute a fresh or resumed SYNAPSE security mission and persist final reports."""
     cfg = settings or load_settings()
     resolved_run_id = run_id or (
         mission_handle.run_id if mission_handle is not None else f"run-{uuid.uuid4().hex[:8]}"
     )
     resolved_run_dir = Path(run_dir)
-    resolved_run_dir.mkdir(parents=True, exist_ok=True)
-
-    bus = event_bus or (
-        mission_handle.event_bus
-        if mission_handle is not None
-        else MissionEventBus(resolved_run_dir, run_id=resolved_run_id)
+    bus, active_ledger = _prepare_run_bus_and_ledger(
+        resolved_run_dir=resolved_run_dir,
+        resolved_run_id=resolved_run_id,
+        resume=resume,
+        cfg=cfg,
+        event_bus=event_bus,
+        ledger=ledger,
+        mission_handle=mission_handle,
     )
-    active_ledger = ledger or (
-        mission_handle.ledger if mission_handle is not None else TokenCostLedger(cfg.llm)
-    )
-    if mission_handle is not None:
-        mission_handle.status = "running"
     _emit_mission_started(
         bus,
         role=role,
         scan_mode=scan_mode,
         single_agent=single_agent,
         targets=targets,
+        resumed=resume,
     )
 
     (
@@ -435,16 +614,30 @@ async def run_synapse_scan(
         workspace_mounts=workspace_mounts,
         scan_mode=scan_mode,
     )
+    if not resume:
+        report_state.update_resume_config(
+            _build_resume_config_snapshot(
+                role=role,
+                single_agent=single_agent,
+                skills=skills,
+                instruction=instruction,
+                is_whitebox=is_whitebox,
+                is_diff_scoped=is_diff_scoped,
+                diff_scope=diff_scope,
+                model_name=model_name,
+                max_turns=max_turns,
+                max_agents=max_agents,
+                max_concurrency=max_concurrency,
+                disable_dedupe=disable_dedupe,
+                cfg=cfg,
+            )
+        )
     effective_model, key_pool, owned_provider, active_provider = _init_mission_provider(
         cfg,
         role=role,
         model_name=model_name,
         provider=provider,
     )
-    root_id, root_name = f"{role.lower()}-root", (
-        "SYNAPSE Core" if role == "CORE" else f"SYNAPSE {role}"
-    )
-    root_session = create_agent_session(resolved_run_dir, root_id)
     budget_controller = _resolve_budget_controller(mission_handle, cfg)
     effective_user_input_callback = user_input_callback or (
         mission_handle.make_user_input_callback()
@@ -463,51 +656,44 @@ async def run_synapse_scan(
             mcp_connections=mcp_pool.connection_summaries(),
             excluded_paths=cfg.runtime.exclude_paths,
         )
-        coordinator: AgentCoordinator | None = None
         agents_count = 1
-        if not single_agent:
-            coordinator = AgentCoordinator(
-                run_id=resolved_run_id,
-                run_dir=resolved_run_dir,
-                settings=cfg,
-                event_bus=bus,
-                report_state=report_state,
-                threat_model_store=threat_model_store,
-                notes_store=notes_store,
-                todos_store=todos_store,
-                coverage_store=coverage_store,
-                session_bundle=session_bundle,
-                caido_client=caido_client,
-                ledger=active_ledger,
-                request_logger=req_logger,
-                targets=targets,
-                workspace_mounts=workspace_mounts,
-                scan_mode=scan_mode,
-                is_whitebox=is_whitebox,
-                is_diff_scoped=bool(is_diff_scoped or diff_scope),
-                has_web_target=classify_target_modes(targets, is_whitebox=is_whitebox)[0],
-                is_hybrid_mode=classify_target_modes(targets, is_whitebox=is_whitebox)[1],
-                interactive=interactive,
-                user_input_callback=effective_user_input_callback,
-                provider=active_provider,
-                key_pool=key_pool,
-                model_override=model_name,
-                disable_dedupe=disable_dedupe,
-                max_turns=max_turns,
-                max_agents=max_agents,
-                max_concurrency=max_concurrency,
-                run_as=run_as,
-                mcp_servers=mcp_pool.servers,
-                mcp_notes=mcp_pool.prompt_notes(),
-                budget_controller=budget_controller,
-            )
-            coordinator.register_root(
-                agent_id=root_id,
-                name=root_name,
-                role=role,
-                task=initial_input,
-                session=root_session,
-            )
+        coordinator, root_session, root_id, root_name, role = await _setup_scan_graph(
+            resolved_run_id=resolved_run_id,
+            resolved_run_dir=resolved_run_dir,
+            cfg=cfg,
+            bus=bus,
+            report_state=report_state,
+            threat_model_store=threat_model_store,
+            notes_store=notes_store,
+            todos_store=todos_store,
+            coverage_store=coverage_store,
+            req_logger=req_logger,
+            active_ledger=active_ledger,
+            active_provider=active_provider,
+            key_pool=key_pool,
+            budget_controller=budget_controller,
+            effective_user_input_callback=effective_user_input_callback,
+            session_bundle=session_bundle,
+            caido_client=caido_client,
+            targets=targets,
+            workspace_mounts=workspace_mounts,
+            scan_mode=scan_mode,
+            role=role,
+            single_agent=single_agent,
+            is_whitebox=is_whitebox,
+            is_diff_scoped=is_diff_scoped,
+            diff_scope=diff_scope,
+            model_name=model_name,
+            max_turns=max_turns,
+            max_agents=max_agents,
+            max_concurrency=max_concurrency,
+            disable_dedupe=disable_dedupe,
+            interactive=interactive,
+            run_as=run_as,
+            mcp_pool=mcp_pool,
+            initial_input=initial_input,
+            resume=resume,
+        )
 
         _attach_live_mission_handle(
             mission_handle,
@@ -583,6 +769,13 @@ async def run_synapse_scan(
 
         egress_client = session_bundle.get("egress_client") if session_bundle else None
         egress_poll_task = _start_egress_poller(egress_client, bus)
+        has_saved_history = resume and bool(await root_session.get_items())
+        loop_input = (
+            "Mission resumed after interruption. Review your saved session history, reconcile "
+            "`list_reports` / `view_agent_graph` / unread messages if coordinating, and continue."
+            if has_saved_history
+            else initial_input
+        )
 
         root_result: AgentLoopResult | None = None
         root_exc_error: str | None = None
@@ -591,7 +784,7 @@ async def run_synapse_scan(
             root_result = await run_agent_loop(
                 agent=root_agent,
                 run_ctx=root_ctx,
-                initial_input=initial_input,
+                initial_input=loop_input,
                 session_bundle=session_bundle,
                 sqlite_session=root_session,
                 max_turns=max_turns,
