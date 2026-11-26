@@ -416,7 +416,7 @@ class MissionManager:
                 mission_handle=handle,
             )
             auto_rem = bool(req.auto_remediate or cfg.remediation.auto_remediate)
-            if auto_rem and scan_result.findings_count > 0:
+            if auto_rem and scan_result.status == "completed" and scan_result.findings_count > 0:
                 await self._run_warm_auto_remediate(
                     managed=managed,
                     req=req,
@@ -1092,7 +1092,7 @@ class MissionManager:
         report_id: str,
         req: CreatePRRequest,
     ) -> CreatePRResponse:
-        """Stage a local ``synapse/fix-<id>`` branch or publish a GitHub PR cleanly."""
+        """Stage a local ``fix/<slug>`` branch or publish a GitHub PR cleanly."""
         safe_mid = validate_safe_identifier(mission_id, label="mission_id")
         safe_rid = validate_safe_identifier(report_id, label="report_id")
         run_dir = self.resolve_mission_dir(safe_mid)

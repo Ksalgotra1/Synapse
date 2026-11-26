@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from synapse.agent.factory import build_synapse_agent, get_agent_preloaded_skills
+from synapse.agent.prompt import classify_target_modes
 from synapse.config.loader import load_settings
 from synapse.config.models import DEFAULT_MODEL, SynapseProvider
 from synapse.core.agents import AgentCoordinator
@@ -484,6 +485,8 @@ async def run_synapse_scan(
                 scan_mode=scan_mode,
                 is_whitebox=is_whitebox,
                 is_diff_scoped=bool(is_diff_scoped or diff_scope),
+                has_web_target=classify_target_modes(targets, is_whitebox=is_whitebox)[0],
+                is_hybrid_mode=classify_target_modes(targets, is_whitebox=is_whitebox)[1],
                 interactive=interactive,
                 user_input_callback=effective_user_input_callback,
                 provider=active_provider,
@@ -537,6 +540,8 @@ async def run_synapse_scan(
             scan_mode=scan_mode,
             is_whitebox=is_whitebox,
             is_diff_scoped=bool(is_diff_scoped or diff_scope),
+            has_web_target=classify_target_modes(targets, is_whitebox=is_whitebox)[0],
+            is_hybrid_mode=classify_target_modes(targets, is_whitebox=is_whitebox)[1],
             model_name=model_name,
             extra_tools=extra_tools,
             mcp_servers=mcp_pool.servers if role in ("CORE", "BREACH") else (),

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import difflib
 import os
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -51,6 +52,13 @@ ALLOWED_SKILL_CATEGORIES_BY_ROLE: dict[RoleType, frozenset[str]] = {
 _SKILL_NAME_ALIASES: dict[str, str] = {
     "bfla": "vulnerabilities/broken_function_level_authorization",
     "vulnerabilities/bfla": "vulnerabilities/broken_function_level_authorization",
+    "api_security": "vulnerabilities/broken_function_level_authorization",
+    "vulnerabilities/api_security": "vulnerabilities/broken_function_level_authorization",
+    "authentication": "vulnerabilities/authentication_jwt",
+    "vulnerabilities/authentication": "vulnerabilities/authentication_jwt",
+    "agent-browser": "tooling/agent_browser",
+    "agent_browser": "tooling/agent_browser",
+    "browser": "tooling/agent_browser",
     "deserialization": "vulnerabilities/insecure_deserialization",
     "vulnerabilities/deserialization": "vulnerabilities/insecure_deserialization",
     "path_traversal": "vulnerabilities/path_traversal_lfi_rfi",
@@ -185,7 +193,10 @@ def _validate_in_catalog(
     for raw in skills:
         canonical = _resolve_in_catalog(raw, catalog)
         if canonical is None or canonical not in catalog:
-            raise ValueError(f"Unknown skill: {raw!r}")
+            allowed_names = sorted(name for name, m in catalog.items() if m.category in allowed)
+            close = difflib.get_close_matches(raw.strip(), allowed_names, n=3, cutoff=0.45)
+            hint = f" Closest matches: {', '.join(close)}." if close else ""
+            raise ValueError(f"Unknown skill: {raw!r}.{hint}")
         meta = catalog[canonical]
         if meta.category not in allowed:
             raise ValueError(
@@ -304,6 +315,45 @@ def render_skills_catalog_xml(
     return "\n".join(lines)
 
 
+def render_delegatable_skills_catalog_xml(
+    target_role: RoleType = "BREACH",
+    *,
+    skills_dir: Path | None = None,
+    include_internal: bool = False,
+    exclude_skills: Collection[str] = (),
+    catalog: dict[str, SkillMetadata] | None = None,
+) -> str:
+    """Render compact grouped skill directory for orchestrator ``create_agent(skills=[...])``."""
+    excluded = set(exclude_skills)
+    available = get_available_skills(
+        target_role, skills_dir=skills_dir, catalog=catalog
+    ).values()
+    entries = [
+        entry
+        for entry in available
+        if (include_internal or entry.category not in INTERNAL_SKILL_CATEGORIES)
+        and entry.name not in excluded
+    ]
+    by_cat: dict[str, list[SkillMetadata]] = {}
+    for entry in entries:
+        by_cat.setdefault(entry.category, []).append(entry)
+
+    lines = [
+        f'<delegatable_skills target_role="{target_role}" count="{len(entries)}">',
+        (
+            f"Valid `{target_role}` skills you can assign via `create_agent(skills=[...])` "
+            "(pick 1-3 per specialist, max 5; use exact `category/slug` names):"
+        ),
+    ]
+    for category in sorted(by_cat):
+        lines.append(f"## {category}")
+        for entry in by_cat[category]:
+            short_desc = entry.description.split(". Use ", 1)[0].strip()
+            lines.append(f"- `{entry.name}`: {short_desc}")
+    lines.append("</delegatable_skills>")
+    return "\n".join(lines)
+
+
 __all__ = [
     "ALLOWED_SKILL_CATEGORIES_BY_ROLE",
     "DEFAULT_SKILL_TOOL_FLAGS",
@@ -321,6 +371,7 @@ __all__ = [
     "load_skill_content",
     "load_skill_resource",
     "register_skill_dir",
+    "render_delegatable_skills_catalog_xml",
     "render_skills_catalog_xml",
     "resolve_skill_name",
     "skill_search_dirs",

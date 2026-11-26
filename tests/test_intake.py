@@ -116,7 +116,19 @@ def test_assign_workspace_subdirs_collect_and_rewrite_localhost(tmp_path: Path) 
 
     sources = collect_local_sources(targets)
     assert len(sources) == 2
-    assert sources[0]["protect_metadata"] is True
+    assert sources[0]["read_only"] is True
+    assert sources[0]["protect_metadata"] is False
+
+    pure_code_targets = [
+        {
+            "type": "local_code",
+            "original": str(app1),
+            "details": {"target_path": str(app1), "workspace_subdir": "service"},
+        },
+    ]
+    pure_sources = collect_local_sources(pure_code_targets)
+    assert pure_sources[0]["read_only"] is False
+    assert pure_sources[0]["protect_metadata"] is True
 
     rewrite_localhost_targets(targets, "host.docker.internal")
     assert targets[2]["details"]["target_url"] == "http://host.docker.internal:8080/api"

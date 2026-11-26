@@ -407,11 +407,40 @@ def submit_gate_verdict(
     )
 
 
+def _store_finish_context(
+    ctx: RunContextWrapper[Any],
+    *,
+    clean_summary: str,
+    clean_pr_title: str | None,
+    clean_pr_body: str | None,
+    findings_count: int,
+) -> dict[str, Any]:
+    if isinstance(ctx.context, dict):
+        ctx.context["_finish_summary"] = clean_summary
+        if clean_pr_title is not None:
+            ctx.context["_finish_pr_title"] = clean_pr_title
+        if clean_pr_body is not None:
+            ctx.context["_finish_pr_body"] = clean_pr_body
+    payload: dict[str, Any] = {
+        "status": "finished",
+        "success": True,
+        "summary": clean_summary,
+        "findings_count": int(findings_count),
+    }
+    if clean_pr_title is not None:
+        payload["pr_title"] = clean_pr_title
+    if clean_pr_body is not None:
+        payload["pr_body"] = clean_pr_body
+    return payload
+
+
 @function_tool
 def agent_finish(
     ctx: RunContextWrapper[Any],
     summary: str,
     findings_count: int = 0,
+    pr_title: str | None = None,
+    pr_body: str | None = None,
 ) -> str:
     """Complete a BREACH, MEND, or GATE agent assignment and hand back the summary."""
     inner, agent_id, agent_name, role = _actor_meta(ctx)
@@ -472,18 +501,14 @@ def agent_finish(
                 bound_report_id=bound_report_id,
             )
 
-    if isinstance(ctx.context, dict):
-        ctx.context["_finish_summary"] = clean_summary
-
-    return json.dumps(
-        {
-            "status": "finished",
-            "success": True,
-            "summary": clean_summary,
-            "findings_count": int(findings_count),
-        },
-        ensure_ascii=False,
+    payload = _store_finish_context(
+        ctx,
+        clean_summary=clean_summary,
+        clean_pr_title=clean_optional(pr_title),
+        clean_pr_body=clean_optional(pr_body),
+        findings_count=findings_count,
     )
+    return json.dumps(payload, ensure_ascii=False)
 
 
 @function_tool

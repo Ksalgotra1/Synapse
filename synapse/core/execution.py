@@ -563,6 +563,9 @@ async def _drain_stream_events(
     finish_confirmed = False
     async for stream_event in stream_res.stream_events():
         if isinstance(stream_event, RawResponsesStreamEvent):
+            ev_type = getattr(stream_event.data, "type", None)
+            if ev_type == "response.created":
+                clock[0] = time.monotonic()
             r_delta, t_delta = extract_stream_deltas(stream_event)
             if r_delta:
                 _emit_event(
@@ -572,7 +575,7 @@ async def _drain_stream_events(
                 )
             if t_delta:
                 _emit_event(run_ctx, "assistant_delta", {"delta": t_delta})
-            if getattr(stream_event.data, "type", None) == "response.completed":
+            if ev_type == "response.completed":
                 _record_completed_usage(
                     run_ctx,
                     stream_event,
@@ -591,6 +594,7 @@ async def _drain_stream_events(
                 tname = call_id_to_name.get(str(item.call_id or ""), "")
                 if _is_confirmed_finish(tname, str(item.output), run_ctx.role):
                     finish_confirmed = True
+                clock[0] = time.monotonic()
     return finish_confirmed
 
 
@@ -646,6 +650,8 @@ def _start_steer_watcher(
 _PERSISTENT_TOOL_CTX_KEYS: tuple[str, ...] = (
     "_gate_verdict",
     "_finish_summary",
+    "_finish_pr_title",
+    "_finish_pr_body",
     "_declared_checks",
     "_skipped_checks",
     "_hook_state",
@@ -1181,7 +1187,12 @@ async def _resume_after_budget_pause(
 
 def _emit_stopped_on_cancel(run_ctx: AgentRunContext) -> str:
     err = "Stopped by parent or mission shutdown."
-    _emit_event(run_ctx, "agent_lifecycle", {"status": "stopped", "error": err})
+    reqs, _in_t, _cached_t, _out_t, _reason_t, cost = _snapshot_metrics(run_ctx)
+    _emit_event(
+        run_ctx,
+        "agent_lifecycle",
+        {"status": "stopped", "error": err, "cost_usd": cost, "requests": reqs},
+    )
     return err
 
 

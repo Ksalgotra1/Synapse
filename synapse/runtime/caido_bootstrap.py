@@ -93,7 +93,7 @@ async def configure_caido_upstream_proxy(
     *,
     proxy_host: str,
     proxy_port: int,
-    denylist: Sequence[str] = ("localhost", "127.0.0.1"),
+    denylist: Sequence[str] = ("localhost", "127.0.0.1", "target.local"),
 ) -> str:
     """Configure Caido's upstream HTTP proxy toward the dual-homed egress gateway."""
     data = await client.graphql.mutation(

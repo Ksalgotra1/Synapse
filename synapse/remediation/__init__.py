@@ -7,6 +7,7 @@ from synapse.remediation.github_pr import (
     GovernanceReport,
     PRPublishResult,
     PRStageResult,
+    build_clean_pr_branch_name,
     build_github_app_jwt,
     git_auth_env,
     inspect_repo_governance,
@@ -14,6 +15,8 @@ from synapse.remediation.github_pr import (
     publish_github_pr,
     render_pr_body,
     resolve_github_access_token,
+    sanitize_public_pr_text,
+    sanitize_public_pr_title,
     stage_fix_branch_and_proposal,
 )
 from synapse.remediation.pipeline import (
@@ -57,6 +60,7 @@ __all__ = [
     "RemediationAttempt",
     "RemediationResult",
     "ScratchWorkspaceInfo",
+    "build_clean_pr_branch_name",
     "build_gate_prompt",
     "build_github_app_jwt",
     "build_mend_prompt",
@@ -77,6 +81,8 @@ __all__ = [
     "resolve_github_access_token",
     "resolve_workspace_subdir_for_finding",
     "run_harness_checks",
+    "sanitize_public_pr_text",
+    "sanitize_public_pr_title",
     "snapshot_attempt_patch",
     "stage_fix_branch_and_proposal",
 ]

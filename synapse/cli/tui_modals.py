@@ -12,6 +12,7 @@ from textual.screen import ModalScreen
 from textual.widgets import Button, Label, Markdown, Static
 
 from synapse.cli.tui_banner import format_severity_pill, format_unified_diff
+from synapse.remediation.github_pr import build_clean_pr_branch_name
 
 
 if TYPE_CHECKING:
@@ -91,6 +92,13 @@ class FindingDetailModal(ModalScreen[str | None]):
         self.patch_diff = patch_diff
         super().__init__()
 
+    def _resolve_branch_and_status(self, rid: str, title: str) -> tuple[str, str]:
+        pr_title_hint = str(self.finding.get("fix_pr_title") or "").strip()
+        default_branch = build_clean_pr_branch_name(pr_title_hint, title, rid)
+        branch = str((self.pr_record or {}).get("branch") or default_branch)
+        pr_status = str((self.pr_record or {}).get("status") or "not staged")
+        return branch, pr_status
+
     def compose(self) -> ComposeResult:
         rid = str(self.finding.get("report_id") or "vuln-0000")
         sev = str(self.finding.get("severity") or "info")
@@ -109,8 +117,7 @@ class FindingDetailModal(ModalScreen[str | None]):
             or self.finding.get("diff_sha256")
             or "-"
         )
-        branch = str((self.pr_record or {}).get("branch") or f"synapse/fix-{rid}")
-        pr_status = str((self.pr_record or {}).get("status") or "not staged")
+        branch, pr_status = self._resolve_branch_and_status(rid, title)
 
         header_txt = Text()
         header_txt.append_text(format_severity_pill(sev))
@@ -202,7 +209,7 @@ class FindingDetailModal(ModalScreen[str | None]):
 
 
 class PRPublishModal(ModalScreen[dict[str, Any] | None]):
-    """Confirm staging local ``synapse/fix-<id>`` branch or publishing GitHub PR."""
+    """Confirm staging local clean fix branch or publishing GitHub PR."""
 
     BINDINGS: ClassVar[list[Binding | tuple[str, str] | tuple[str, str, str]]] = [
         Binding("escape", "cancel", "Cancel")
@@ -214,7 +221,7 @@ class PRPublishModal(ModalScreen[dict[str, Any] | None]):
         background: #05070B 78%;
     }
     #pr-modal-card {
-        width: 68;
+        width: 72;
         height: auto;
         background: #131926;
         border: round #38BDF8;
@@ -230,10 +237,18 @@ class PRPublishModal(ModalScreen[dict[str, Any] | None]):
     }
     """
 
-    def __init__(self, *, report_id: str, title: str, diff_sha256: str) -> None:
+    def __init__(
+        self,
+        *,
+        report_id: str,
+        title: str,
+        diff_sha256: str,
+        branch_name: str = "",
+    ) -> None:
         self.report_id = report_id
         self.finding_title = title
         self.diff_sha256 = diff_sha256
+        self.branch_name = branch_name or build_clean_pr_branch_name("", title, report_id)
         super().__init__()
 
     def compose(self) -> ComposeResult:
@@ -241,14 +256,14 @@ class PRPublishModal(ModalScreen[dict[str, Any] | None]):
             yield Label(f"Per-Exploit Branch & PR \u2014 {self.report_id}", classes="modal-title")
             yield Static(
                 f"Finding: {self.finding_title}\n"
-                f"Branch:  synapse/fix-{self.report_id}\n"
+                f"Branch:  {self.branch_name}\n"
                 f"GATE SHA-256: {self.diff_sha256[:16] or '-'}",
                 id="pr-modal-info",
             )
             with Horizontal(id="pr-modal-actions"):
                 yield Button("Stage Local Branch", id="btn-stage")
-                yield Button("Publish Open PR", id="btn-open-pr", variant="primary")
-                yield Button("Publish Draft PR", id="btn-draft-pr")
+                yield Button("Publish Draft PR (Recommended)", id="btn-draft-pr", variant="primary")
+                yield Button("Publish Open PR", id="btn-open-pr")
                 yield Button("Cancel", id="btn-cancel-pr")
 
     def on_button_pressed(self, event: Button.Pressed) -> None:

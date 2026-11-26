@@ -350,7 +350,9 @@ async def test_e2e_multistack_full_lifecycle(tmp_path: Path, stack: str) -> None
             json={"publish": False},
         )
         assert pr.status_code == 200
-        assert pr.json()["branch_name"] == "synapse/fix-vuln-0001"
+        branch_name = pr.json()["branch_name"]
+        assert branch_name.startswith("fix/")
+        assert "vuln-" not in branch_name
         assert pr.json()["staged_diff_sha256"] == diff_sha
 
         sarif = (await client.get(f"/api/missions/{mid}/sarif")).json()
@@ -371,7 +373,7 @@ async def test_e2e_multistack_full_lifecycle(tmp_path: Path, stack: str) -> None
 
     # Commit hash and diff integrity verified inside real git repository.
     committed_diff = subprocess.run(
-        ["git", "-C", str(repo), "show", "--format=", "--binary", "synapse/fix-vuln-0001"],
+        ["git", "-C", str(repo), "show", "--format=", "--binary", branch_name],
         check=True,
         capture_output=True,
     ).stdout
@@ -456,7 +458,8 @@ async def test_e2e_live_docker_caido_multistack_zero_leaks(tmp_path: Path) -> No
                         json={"publish": False},
                     )
                     assert pr.status_code == 200
-                    assert pr.json()["branch_name"] == "synapse/fix-vuln-0001"
+                    assert pr.json()["branch_name"].startswith("fix/")
+                    assert "vuln-" not in pr.json()["branch_name"]
             finally:
                 await mgr.shutdown()
     finally:

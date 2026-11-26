@@ -255,6 +255,7 @@ class SynapseDockerSandboxClient(DockerSandboxClient):
         if raw_sockets:
             _append_network_caps(create_kwargs)
 
+        create_kwargs.setdefault("extra_hosts", {})["target.local"] = "127.0.0.1"
         if self.synapse_internal_network:
             create_kwargs["network"] = self.synapse_internal_network
             create_kwargs.pop("ports", None)
@@ -267,7 +268,7 @@ class SynapseDockerSandboxClient(DockerSandboxClient):
                 ep = api_obj.create_endpoint_config(aliases=list(self.synapse_network_aliases))
                 create_kwargs["networking_config"] = {self.synapse_internal_network: ep}
         else:
-            create_kwargs.setdefault("extra_hosts", {})["host.docker.internal"] = "host-gateway"
+            create_kwargs["extra_hosts"]["host.docker.internal"] = "host-gateway"
             _apply_sandbox_network(create_kwargs)
 
     async def _create_container(

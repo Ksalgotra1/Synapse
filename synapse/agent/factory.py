@@ -390,6 +390,8 @@ def build_synapse_agent(
     scan_mode: str = "standard",
     is_whitebox: bool = True,
     is_diff_scoped: bool = False,
+    has_web_target: bool = False,
+    is_hybrid_mode: bool = False,
     model_name: str | None = None,
     extra_tools: Sequence[Tool] | None = None,
     mcp_servers: Sequence[Any] | None = None,
@@ -448,6 +450,8 @@ def build_synapse_agent(
         scan_mode=scan_mode,
         is_whitebox=is_whitebox,
         is_diff_scoped=is_diff_scoped,
+        has_web_target=has_web_target,
+        is_hybrid_mode=is_hybrid_mode,
         parallel_tool_calls=cfg.llm.parallel_tool_calls,
         interactive=interactive,
         available_tools=registered_tool_names,
@@ -478,6 +482,7 @@ def build_synapse_agent(
         scan_mode=scan_mode,
         is_whitebox=is_whitebox,
         is_diff_scoped=is_diff_scoped,
+        has_web_target=has_web_target,
     )
     _remember_agent_meta(agent, preloaded_names, tool_flags)
     return agent

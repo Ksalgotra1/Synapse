@@ -281,3 +281,36 @@ async def test_open_mode_still_drops_caps_and_deferred_runtime_updates(
         assert rt_doc["container_id"] == "cid-def"
     finally:
         await session_manager.cleanup(scan_id)
+
+
+async def test_target_local_extra_host_and_caido_upstream_denylist() -> None:
+    from synapse.runtime.caido_bootstrap import configure_caido_upstream_proxy
+    from synapse.runtime.docker_client import SynapseDockerSandboxClient
+
+    dummy_docker = SimpleNamespace(api=None)
+    bridge_client = SynapseDockerSandboxClient(docker_client=dummy_docker)  # type: ignore[arg-type]
+    bridge_kwargs: dict[str, Any] = {}
+    bridge_client._apply_security_and_network(bridge_kwargs)
+    assert bridge_kwargs["extra_hosts"]["target.local"] == "127.0.0.1"
+    assert bridge_kwargs["extra_hosts"]["host.docker.internal"] == "host-gateway"
+
+    internal_client = SynapseDockerSandboxClient(docker_client=dummy_docker)  # type: ignore[arg-type]
+    internal_client.synapse_internal_network = "synapse-net-1"
+    internal_kwargs: dict[str, Any] = {}
+    internal_client._apply_security_and_network(internal_kwargs)
+    assert internal_kwargs["extra_hosts"]["target.local"] == "127.0.0.1"
+
+    captured_vars: dict[str, Any] = {}
+
+    class _FakeGraphQL:
+        async def mutation(self, _doc: str, variables: dict[str, Any]) -> dict[str, Any]:
+            captured_vars.update(variables)
+            return {"createUpstreamProxyHttp": {"proxy": {"id": "p-1"}}}
+
+    proxy_id = await configure_caido_upstream_proxy(
+        SimpleNamespace(graphql=_FakeGraphQL()),  # type: ignore[arg-type]
+        proxy_host="synapse-egress",
+        proxy_port=3128,
+    )
+    assert proxy_id == "p-1"
+    assert "target.local" in captured_vars["input"]["denylist"]

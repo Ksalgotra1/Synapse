@@ -524,7 +524,7 @@ async def _run_scan(args: argparse.Namespace, console: Console) -> int:
             caido_client=session_bundle.get("caido_client"),
             ledger=ledger,
         )
-        if scan_result.findings_count > 0:
+        if scan_result.status == "completed" and scan_result.findings_count > 0:
             rem_results, pr_outcomes = await run_warm_post_scan_remediation(
                 args=args,
                 cfg=cfg,

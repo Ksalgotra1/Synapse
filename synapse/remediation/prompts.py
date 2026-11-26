@@ -18,9 +18,14 @@ if TYPE_CHECKING:
 
 
 _PR_BODY_HEADING_RE = re.compile(
-    r"(?:^|\n)(?:#{1,4}\s*(?:\d+\.\s*)?|\d+\.\s*\*{0,2}|\*{2})"
+    r"(?:^|\n)(?:#{1,4}\s*(?:\d+\.\s*)?|\d+\.\s*\*{0,2}|\*{2}|)"
     r"(?:Proposed\s+)?`?fix_pr_body`?(?:\*{0,2}\s*:?|:\s*\*{0,2})\s*\n+(.*)",
     re.IGNORECASE | re.DOTALL,
+)
+_PR_TITLE_LINE_RE = re.compile(
+    r"(?:^|\n)(?:#{1,4}\s*(?:\d+\.\s*)?|\d+\.\s*\*{0,2}|\*{2}|)"
+    r"(?:Proposed\s+)?`?fix_pr_title`?(?:\*{0,2}\s*:?|:\s*\*{0,2})[ \t]+([^\n]+)",
+    re.IGNORECASE,
 )
 _FENCED_BODY_RE = re.compile(r"^\s*```(?:markdown|md)?\s*\n(.*?)\n```\s*$", re.DOTALL)
 _MAX_DIFF_PREVIEW_CHARS = 18_000
@@ -55,6 +60,14 @@ def _compact_finding_packet(finding: Mapping[str, Any]) -> dict[str, Any]:
         "code_locations",
     )
     return {k: finding[k] for k in keys if k in finding and finding[k] not in (None, "", [])}
+
+
+def extract_fix_pr_title(mend_summary: str) -> str:
+    """Extract optional ``fix_pr_title`` line from MEND prose output if present."""
+    match = _PR_TITLE_LINE_RE.search(mend_summary or "")
+    if not match:
+        return ""
+    return match.group(1).strip().strip("`").strip()
 
 
 def extract_fix_pr_body(mend_summary: str) -> str:
@@ -154,10 +167,20 @@ def build_mend_prompt(
             f"sha256sum /tmp/mend-{scratch_info.report_id}.patch`"
         ),
         (
-            "5. Finish by calling `agent_finish(summary=...)` with your complete GATE handoff "
-            "packet (invariant, `diff_sha256`, sibling inventory, caller class, check log, "
-            "and `## Proposed fix_pr_body`). The pipeline attaches verified patches only after "
-            "independent GATE approval."
+            "5. Finish by calling `agent_finish(summary=..., pr_title=..., pr_body=...)`:\n"
+            "   - `summary`: internal GATE engineering & provenance packet (1-sentence invariant, "
+            "`diff_sha256`, sibling inventory, caller classification, and executed check log).\n"
+            "   - `pr_title`: crisp Conventional Commit open-source PR title "
+            "(e.g. `fix(security): prevent unauthenticated privilege assignment on signup`, "
+            "<= 78 chars, NO finding IDs or agent jargon).\n"
+            "   - `pr_body`: formal, maintainer-ready Markdown PR description written as if by a "
+            "human contributor (`## Summary`, optional `> [!IMPORTANT]` ONLY when concrete "
+            "operator steps like secret rotation or migrations apply, `## Changes` with concise "
+            "Before/After behavior table & modified files, and `## Verification` listing clean "
+            "repo-relative commands actually run plus an honest one-line CI note for unexecuted "
+            "checks). Strictly NEVER mention `MEND`, `GATE`, `BREACH`, `CORE`, `SYNAPSE`, "
+            "finding IDs (`vuln-...`), `diff_sha256`, scratch paths, or `/tmp/...` paths in "
+            "`pr_title` or `pr_body`."
         ),
     ]
     if env_block:
@@ -225,7 +248,10 @@ def build_mend_retry_prompt(
                 "produce an empty diff. Keep and iteratively refine the candidate patch in "
                 f"`{scratch_info.scratch_dir}`, re-run checks, call `record_mend_checks(...)`, "
                 f"recompute `git -C {scratch_info.scratch_dir} diff --binary --no-ext-diff "
-                f"{SYNAPSE_BASE_TAG} | sha256sum`, and call `agent_finish(summary=...)` once ready."
+                f"{SYNAPSE_BASE_TAG} | sha256sum`, and call "
+                "`agent_finish(summary=..., pr_title=..., pr_body=...)` with the updated "
+                "GATE packet in `summary` and clean open-source PR copy (zero internal jargon) "
+                "in `pr_title`/`pr_body`."
             ),
         ]
     )
@@ -240,6 +266,8 @@ def build_gate_prompt(
     *,
     advisory: str | None = None,
     harness_report: HarnessVerificationReport | None = None,
+    mend_pr_title: str = "",
+    mend_pr_body: str = "",
 ) -> str:
     """Render independent read-only GATE audit prompt with pinned SHA-256."""
     packet_json = json.dumps(_compact_finding_packet(finding), indent=2, ensure_ascii=False)
@@ -290,7 +318,8 @@ def build_gate_prompt(
             (
                 "3. Sibling completeness, security boundary closure, legitimate caller "
                 "preservation, real check execution (comparing `<harness_verified_checks>`), "
-                "and accurate `fix_pr_body`."
+                "and `<proposed_public_pr>` accuracy (verifying it makes no false check claims "
+                "and contains zero internal SYNAPSE/MEND/GATE/vuln-ID/SHA-256//tmp path jargon)."
             ),
             "",
             (
@@ -306,6 +335,11 @@ def build_gate_prompt(
             mend_summary.strip() or "(no MEND summary provided)",
             "</mend_handoff_untrusted>",
             "",
+            "<proposed_public_pr>",
+            f"PR Title: {mend_pr_title.strip() or '(not explicitly supplied)'}",
+            mend_pr_body.strip() or "(no explicit pr_body supplied)",
+            "</proposed_public_pr>",
+            "",
             "<captured_unified_diff>",
             diff_preview,
             "</captured_unified_diff>",
@@ -319,4 +353,5 @@ __all__ = [
     "build_mend_prompt",
     "build_mend_retry_prompt",
     "extract_fix_pr_body",
+    "extract_fix_pr_title",
 ]
