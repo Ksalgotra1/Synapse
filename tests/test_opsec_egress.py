@@ -31,6 +31,7 @@ from synapse.runtime.egress_policy import (
     offline_policy,
 )
 from synapse.runtime.egress_sidecar import EgressSidecarClient
+from synapse.tools.proxy import caido_api
 
 
 if TYPE_CHECKING:
@@ -577,6 +578,117 @@ async def test_docker_scoped_egress_zero_caps_and_zero_leaks(
         )
         assert curl_blocked.exit_code == 77
         assert "excluded_paths" in (curl_blocked.stderr or b"").decode("utf-8", errors="replace")
+    finally:
+        if bundle is not None:
+            await session_manager.cleanup(scan_id)
+
+    assert _docker_containers_for_image() == before_containers
+    assert _synapse_internal_networks() == before_nets
+
+
+@pytest.mark.docker
+async def test_docker_agent_browser_target_local_captured_by_caido(
+    tmp_path: Path,
+) -> None:
+    if not _docker_and_image_ready() and os.environ.get("SYNAPSE_REQUIRE_DOCKER") != "1":
+        pytest.skip("Docker or synapse-sandbox:latest image unavailable in current environment")
+
+    before_containers = _docker_containers_for_image()
+    before_nets = _synapse_internal_networks()
+    scan_id = f"browser-caido-{uuid.uuid4().hex[:8]}"
+
+    local_repo = tmp_path / "web"
+    local_repo.mkdir()
+    (local_repo / "probe.html").write_text(
+        (
+            "<!doctype html>\n"
+            "<html>\n"
+            "  <head><title>SYNAPSE Browser Probe</title></head>\n"
+            "  <body>\n"
+            '    <div id="probe">DOM_OK_MARKER</div>\n'
+            "    <script>document.getElementById('probe').dataset.js = 'executed';</script>\n"
+            "  </body>\n"
+            "</html>\n"
+        ),
+        encoding="utf-8",
+    )
+
+    cfg = Settings(runtime=RuntimeSettings(network_policy="scoped", allow_registries=False))
+    bundle: dict[str, Any] | None = None
+    try:
+        bundle = await session_manager.create_or_reuse(
+            scan_id,
+            image="synapse-sandbox:latest",
+            local_sources=[{"source_path": str(local_repo), "workspace_subdir": "web"}],
+            settings=cfg,
+            targets=[],
+        )
+        session = bundle["session"]
+        egress_client = bundle["egress_client"]
+        assert egress_client is not None
+        caido_client = await bundle["caido_client"].get()
+
+        browser_script = """
+set -euo pipefail
+rm -f /tmp/probe_port.txt
+python3 - <<'PY' >/tmp/probe_srv.log 2>&1 &
+import functools
+import http.server
+from pathlib import Path
+
+Handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory="/workspace/web")
+with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as srv:
+    Path("/tmp/probe_port.txt").write_text(str(srv.server_address[1]), encoding="utf-8")
+    srv.serve_forever()
+PY
+SRV_PID=$!
+cleanup() {
+    agent-browser --session probe-e2e close >/dev/null 2>&1 || true
+    kill "$SRV_PID" >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+
+for _ in $(seq 1 50); do
+    if [ -s /tmp/probe_port.txt ]; then
+        break
+    fi
+    sleep 0.1
+done
+PORT="$(cat /tmp/probe_port.txt)"
+test -n "$PORT"
+
+agent-browser --session probe-e2e open "http://target.local:${PORT}/probe.html"
+agent-browser --session probe-e2e wait --text "DOM_OK_MARKER"
+JS_RES="$(agent-browser --session probe-e2e eval "document.getElementById('probe')?.dataset?.js")"
+echo "BROWSER_JS_RES=${JS_RES}"
+"""
+        res = await session.exec("bash", "-lc", browser_script, timeout=90)
+        stdout = (res.stdout or b"").decode("utf-8", errors="replace")
+        stderr = (res.stderr or b"").decode("utf-8", errors="replace")
+        assert res.exit_code == 0, (
+            f"agent-browser probe failed (exit={res.exit_code}):\n"
+            f"STDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+        )
+        assert (
+            "BROWSER_JS_RES=" in stdout and "executed" in stdout.split("BROWSER_JS_RES=", 1)[1]
+        ), f"Unexpected browser JS eval output:\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+
+        conn = await caido_api.list_requests_with_client(caido_client, first=50)
+        captured: list[tuple[str, str, int | None]] = [
+            (
+                edge.node.request.host,
+                edge.node.request.path,
+                edge.node.response.status_code if edge.node.response is not None else None,
+            )
+            for edge in conn.edges
+        ]
+        assert any(
+            host == "target.local" and path == "/probe.html" and status == 200
+            for host, path, status in captured
+        ), f"Expected Caido to capture target.local /probe.html 200; got {captured}"
+
+        drained = await egress_client.drain_blocked()
+        assert not any("target.local" in str(ev.get("host")) for ev in drained), drained
     finally:
         if bundle is not None:
             await session_manager.cleanup(scan_id)
