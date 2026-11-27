@@ -381,6 +381,8 @@ async def test_remediate_finding_uses_typed_verdict_offline_phase_and_blast_advi
                                 "Fixed owner check.\n"
                                 "## Proposed fix_pr_body\nEnforce owner check."
                             ),
+                            "pr_title": "fix(security): enforce owner check in load",
+                            "pr_body": "## Summary\nEnforce owner check before loading resource.",
                             "findings_count": 1,
                         },
                     )

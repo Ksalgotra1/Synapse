@@ -420,7 +420,9 @@ def _make_full_lifecycle_provider(target_repo: Path) -> _RoleRoutingProvider:
                             "summary": (
                                 "Enforced ownership check.\n\n"
                                 "## Suggested PR Summary\nRequire matching owner."
-                            )
+                            ),
+                            "pr_title": "fix(security): enforce owner check in handler",
+                            "pr_body": "## Summary\nRequire matching owner in `handle()`.",
                         },
                         resp_id="r_m2",
                     ):

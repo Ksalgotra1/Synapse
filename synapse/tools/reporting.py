@@ -212,9 +212,27 @@ def _apply_http_evidence_cap(
         return (
             cast("ConfidenceLevel", effective),
             True,
-            "No Caido http_exchange_ids attached for HTTP finding; confidence capped at 'medium'.",
+            (
+                "No Caido http_exchange_ids attached for HTTP finding; "
+                "confidence capped at 'medium'. Call list_requests() to look up the "
+                "Caido request ID(s) and attach them via update_vulnerability_report("
+                "report_id=..., http_exchange_ids=[...], confidence='high')."
+            ),
         )
     return confidence, False, None
+
+
+def _cvss_zero_warning(score: float, vector: str) -> str | None:
+    if score != 0.0:
+        return None
+    return (
+        f"CVSS 3.1 evaluated to 0.0 ('info') because {vector} sets C:N/I:N/A:N "
+        "(zero Confidentiality, Integrity, or Availability impact). If this confirmed "
+        "weakness enables real security impact (e.g., phishing/open redirect, constrained "
+        "disclosure, or unauthorized state change), update the affected CIA metric(s) to "
+        "at least 'L' via update_vulnerability_report(...); keep 'info' only for strictly "
+        "zero-impact informational notes."
+    )
 
 
 def _reconcile_update_http_cap(
@@ -343,6 +361,9 @@ async def create_vulnerability_report(
         warnings.append(cap_warning)
 
     score, severity, vector = compute_cvss31(cvss_breakdown)
+    zero_warning = _cvss_zero_warning(score, vector)
+    if zero_warning:
+        warnings.append(zero_warning)
     candidate: dict[str, Any] = {
         "report_type": "vulnerability",
         "title": title.strip(),
@@ -601,6 +622,9 @@ async def update_vulnerability_report(
 
     if cvss_breakdown is not None:
         score, severity, vector = compute_cvss31(cvss_breakdown)
+        zero_warning = _cvss_zero_warning(score, vector)
+        if zero_warning:
+            warnings.append(zero_warning)
         patch.update(
             {
                 "cvss_score": score,

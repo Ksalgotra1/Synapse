@@ -575,6 +575,8 @@ async def test_mend_gate_direct_approval_and_sarif_fix_attachment(tmp_path: Path
                                 "Invariant: only owner reads item.\n"
                                 "## Proposed fix_pr_body\nScoped load_item by owner_id."
                             ),
+                            "pr_title": "fix(security): scope load_item by owner_id",
+                            "pr_body": "Scoped load_item by owner_id.",
                             "findings_count": 1,
                         },
                     )
@@ -693,7 +695,15 @@ async def test_mend_gate_bounded_retry_and_provenance_mutation_guards(
                         ]
                     },
                 ),
-                3: ("mr_3", "agent_finish", {"summary": "v1 patch"}),
+                3: (
+                    "mr_3",
+                    "agent_finish",
+                    {
+                        "summary": "v1 patch",
+                        "pr_title": "fix(security): scope load_item v1",
+                        "pr_body": "## Summary\nScoped load_item v1.",
+                    },
+                ),
                 4: (
                     "mr_4",
                     "exec_command",
@@ -716,7 +726,16 @@ async def test_mend_gate_bounded_retry_and_provenance_mutation_guards(
             if turn == 4:
                 retry_inputs.append(str(user_input))
             cid, tool_n, args = mend_actions.get(
-                turn, ("mr_6", "agent_finish", {"summary": "cleaned debug.log"})
+                turn,
+                (
+                    "mr_6",
+                    "agent_finish",
+                    {
+                        "summary": "cleaned debug.log",
+                        "pr_title": "fix(security): scope load_item cleanly",
+                        "pr_body": "## Summary\nScoped load_item cleanly.",
+                    },
+                ),
             )
             return _tool_turn(cid, [(tool_n, args)])
 
@@ -788,7 +807,19 @@ async def test_mend_gate_bounded_retry_and_provenance_mutation_guards(
                         )
                     ],
                 )
-            return _tool_turn(f"mt_{turn}", [("agent_finish", {"summary": "updated"})])
+            return _tool_turn(
+                f"mt_{turn}",
+                [
+                    (
+                        "agent_finish",
+                        {
+                            "summary": "updated",
+                            "pr_title": "fix(security): guard load_item",
+                            "pr_body": "## Summary\nGuard load_item.",
+                        },
+                    )
+                ],
+            )
         bogus = {
             "decision": "approve",
             "diff_sha256": "0" * 64,
@@ -850,7 +881,19 @@ async def test_mend_gate_bounded_retry_and_provenance_mutation_guards(
                         )
                     ],
                 )
-            return _tool_turn("mg_3", [("agent_finish", {"summary": "done"})])
+            return _tool_turn(
+                "mg_3",
+                [
+                    (
+                        "agent_finish",
+                        {
+                            "summary": "done",
+                            "pr_title": "fix(security): guard load_item",
+                            "pr_body": "## Summary\nGuard load_item.",
+                        },
+                    )
+                ],
+            )
         if turn == 1:
             return _tool_turn(
                 f"gmut_{turn}",
@@ -926,7 +969,19 @@ async def test_closure_nudge_crash_isolation_and_per_finding_cost_delta(tmp_path
                         )
                     ],
                 )
-            return _tool_turn("mn_4", [("agent_finish", {"summary": "done after nudge"})])
+            return _tool_turn(
+                "mn_4",
+                [
+                    (
+                        "agent_finish",
+                        {
+                            "summary": "done after nudge",
+                            "pr_title": "fix(security): guard load_item",
+                            "pr_body": "## Summary\nGuard load_item after planning.",
+                        },
+                    )
+                ],
+            )
         sha_m = re.search(r"Authoritative diff_sha256:\s*([0-9a-f]{64})", str(user_input))
         assert sha_m is not None
         verdict = {
@@ -1015,7 +1070,19 @@ async def test_mend_prompt_includes_oldest_environment_notes_only(tmp_path: Path
     def _capture_mend(agent_name: str, _turn: int, user_input: Any) -> list[Any]:
         if agent_name.startswith("MEND"):
             seen_mend_prompts.append(str(user_input))
-            return _tool_turn("m1", [("agent_finish", {"summary": "done"})])
+            return _tool_turn(
+                "m1",
+                [
+                    (
+                        "agent_finish",
+                        {
+                            "summary": "done",
+                            "pr_title": "fix(security): guard load_item",
+                            "pr_body": "## Summary\nGuard load_item.",
+                        },
+                    )
+                ],
+            )
         return _tool_turn("g1", [("agent_finish", {"summary": "{}"})])
 
     res = await remediate_finding(
@@ -1082,7 +1149,19 @@ async def test_harness_checks_bounce_pass_and_metadata(tmp_path: Path) -> None:
                     ],
                 )
             if turn == 3:
-                return _tool_turn("m3", [("agent_finish", {"summary": "attempt 1 ready"})])
+                return _tool_turn(
+                    "m3",
+                    [
+                        (
+                            "agent_finish",
+                            {
+                                "summary": "attempt 1 ready",
+                                "pr_title": "fix(security): guard load_item",
+                                "pr_body": "## Summary\nAttempt 1.",
+                            },
+                        )
+                    ],
+                )
             if turn == 4:
                 assert "Harness verification checks failed" in str(user_input)
                 return _tool_turn(
@@ -1102,7 +1181,19 @@ async def test_harness_checks_bounce_pass_and_metadata(tmp_path: Path) -> None:
                         )
                     ],
                 )
-            return _tool_turn("m5", [("agent_finish", {"summary": "attempt 2 ready"})])
+            return _tool_turn(
+                "m5",
+                [
+                    (
+                        "agent_finish",
+                        {
+                            "summary": "attempt 2 ready",
+                            "pr_title": "fix(security): guard load_item",
+                            "pr_body": "## Summary\nAttempt 2.",
+                        },
+                    )
+                ],
+            )
 
         gate_prompts.append(str(user_input))
         sha_m = re.search(r"Authoritative diff_sha256:\s*([0-9a-f]{64})", str(user_input))
@@ -1197,7 +1288,19 @@ async def test_run_harness_checks_detects_scratch_mutation_and_empty_regression(
                     ],
                 )
             if turn == 3:
-                return _tool_turn("m3", [("agent_finish", {"summary": "v1"})])
+                return _tool_turn(
+                    "m3",
+                    [
+                        (
+                            "agent_finish",
+                            {
+                                "summary": "v1",
+                                "pr_title": "fix(security): guard load_item",
+                                "pr_body": "## Summary\nInitial candidate.",
+                            },
+                        )
+                    ],
+                )
             if turn == 4:
                 return _tool_turn(
                     "m4",
@@ -1208,7 +1311,19 @@ async def test_run_harness_checks_detects_scratch_mutation_and_empty_regression(
                         )
                     ],
                 )
-            return _tool_turn("m5", [("agent_finish", {"summary": "accidentally reverted"})])
+            return _tool_turn(
+                "m5",
+                [
+                    (
+                        "agent_finish",
+                        {
+                            "summary": "accidentally reverted",
+                            "pr_title": "fix(security): guard load_item",
+                            "pr_body": "## Summary\nReverted.",
+                        },
+                    )
+                ],
+            )
         sha_m = re.search(r"Authoritative diff_sha256:\s*([0-9a-f]{64})", str(user_input))
         assert sha_m is not None
         verdict = {
@@ -1291,7 +1406,19 @@ async def test_require_harness_checks_and_non_cache_untracked_blocking(tmp_path:
                         )
                     ],
                 )
-            return _tool_turn("nc2", [("agent_finish", {"summary": "done without checks"})])
+            return _tool_turn(
+                "nc2",
+                [
+                    (
+                        "agent_finish",
+                        {
+                            "summary": "done without checks",
+                            "pr_title": "fix(security): guard load_item",
+                            "pr_body": "## Summary\nGuard load_item.",
+                        },
+                    )
+                ],
+            )
         return _tool_turn("ng1", [("agent_finish", {"summary": "{}"})])
 
     res = await remediate_finding(
@@ -1523,7 +1650,19 @@ async def test_harness_splits_offline_vs_scoped_poc_and_post_capture_inside_excl
                         )
                     ],
                 )
-            return _tool_turn("lk3", [("agent_finish", {"summary": "done"})])
+            return _tool_turn(
+                "lk3",
+                [
+                    (
+                        "agent_finish",
+                        {
+                            "summary": "done",
+                            "pr_title": "fix(security): guard load_item",
+                            "pr_body": "## Summary\nGuard load_item.",
+                        },
+                    )
+                ],
+            )
         sha_m = re.search(r"Authoritative diff_sha256:\s*([0-9a-f]{64})", str(user_input))
         assert sha_m is not None
         return _tool_turn(
@@ -1653,7 +1792,15 @@ async def test_verifier_rejects_prose_checks_decouples_prechecks_and_pipefail_co
                         ]
                     },
                 ),
-                3: ("d3", "agent_finish", {"summary": "v1"}),
+                3: (
+                    "d3",
+                    "agent_finish",
+                    {
+                        "summary": "v1",
+                        "pr_title": "fix(security): guard load_item v1",
+                        "pr_body": "## Summary\nv1",
+                    },
+                ),
             }
             for refine_turn in (4, 7):
                 mend_map[refine_turn] = (
@@ -1679,7 +1826,16 @@ async def test_verifier_rejects_prose_checks_decouples_prechecks_and_pipefail_co
                     },
                 )
             cid, tname, targs = mend_map.get(
-                turn, (f"df_{turn}", "agent_finish", {"summary": f"round-{turn}"})
+                turn,
+                (
+                    f"df_{turn}",
+                    "agent_finish",
+                    {
+                        "summary": f"round-{turn}",
+                        "pr_title": f"fix(security): guard load_item r{turn}",
+                        "pr_body": f"## Summary\nround-{turn}",
+                    },
+                ),
             )
             return _tool_turn(cid, [(tname, targs)])
 
@@ -1851,7 +2007,16 @@ async def test_mend_apply_patch_scratch_flow_verified_by_gate(tmp_path: Path) ->
                 )
             return _tool_turn(
                 "mend_fin",
-                [("agent_finish", {"summary": "Applied minimal guard in scratch via apply_patch"})],
+                [
+                    (
+                        "agent_finish",
+                        {
+                            "summary": "Applied minimal guard in scratch via apply_patch",
+                            "pr_title": "fix(security): require item_id in load_item",
+                            "pr_body": "## Summary\nValidate item_id in `load_item`.",
+                        },
+                    )
+                ],
             )
 
         sha_m = re.search(r"Authoritative diff_sha256:\s*([0-9a-f]{64})", str(user_input))
@@ -1900,3 +2065,498 @@ async def test_mend_apply_patch_scratch_flow_verified_by_gate(tmp_path: Path) ->
     stored = state.get_finding("vuln-0001")
     assert stored is not None
     assert stored["gate_approved"] is True
+
+
+async def test_cross_run_mend_continuity_verdict_history_monotonic_rounds_and_fresh_reset(
+    tmp_path: Path,
+) -> None:
+    from synapse.core.sessions import create_agent_session
+
+    ws_root = tmp_path / "ws_cont"
+    scratch_root = tmp_path / "scratch_cont"
+    repo = ws_root / "demo"
+    _init_sample_git_repo(repo)
+    sandbox = _LocalFsSandboxSession(ws_root, scratch_root)
+    run_dir = tmp_path / "run_cont"
+    state = _seed_finding(run_dir, repo)
+
+    mend_seen_inputs: list[str] = []
+    gate_rounds_seen: list[str] = []
+    call_phase = {"run": 1}
+
+    def _cont_handler(agent_name: str, turn: int, user_input: Any) -> list[Any]:
+        if agent_name.startswith("MEND"):
+            mend_seen_inputs.append(str(user_input))
+            if turn % 3 == 1:
+                tag = "r2" if call_phase["run"] == 2 else "r1"
+                return _tool_turn(
+                    f"c_{call_phase['run']}_{turn}",
+                    [
+                        (
+                            "exec_command",
+                            {"cmd": f"echo '# {tag}' >> /tmp/synapse-scratch/vuln-0001/app.py"},
+                        )
+                    ],
+                )
+            if turn % 3 == 2:
+                return _tool_turn(
+                    f"c_chk_{call_phase['run']}_{turn}",
+                    [
+                        (
+                            "record_mend_checks",
+                            {
+                                "checks": [
+                                    {
+                                        "kind": "test",
+                                        "command": "python3 -c 'print(1)'",
+                                        "description": "unit check",
+                                    }
+                                ]
+                            },
+                        )
+                    ],
+                )
+            return _tool_turn(
+                f"c_fin_{call_phase['run']}_{turn}",
+                [
+                    (
+                        "agent_finish",
+                        {
+                            "summary": f"attempt run {call_phase['run']}",
+                            "pr_title": "fix(security): guard load_item",
+                            "pr_body": "## Summary\nGuard load_item.",
+                        },
+                    )
+                ],
+            )
+
+        gate_rounds_seen.append(agent_name)
+        sha_m = re.search(r"Authoritative diff_sha256:\s*([0-9a-f]{64})", str(user_input))
+        assert sha_m is not None
+        decision = "withhold" if call_phase["run"] == 1 else "approve"
+        reason = (
+            "Scope creep into session object — preserve caller token fields"
+            if decision == "withhold"
+            else "Clean single-finding fix after continuing session"
+        )
+        return _tool_turn(
+            f"g_{call_phase['run']}_{turn}",
+            [
+                (
+                    "submit_gate_verdict",
+                    {
+                        "decision": decision,
+                        "diff_sha256": sha_m.group(1),
+                        "reason": reason,
+                        "scope": "app.py",
+                    },
+                )
+            ],
+        )
+
+    model = _RoleTurnModel(_cont_handler)
+    provider = _StaticProvider(model)
+
+    # Run 1: GATE withholds (max_gate_retries=0 ends first run cleanly with withhold).
+    res1 = await remediate_finding(
+        "vuln-0001",
+        report_state=state,
+        session_bundle={"session": sandbox},
+        settings=Settings(remediation=RemediationSettings(max_gate_retries=0)),
+        provider=provider,  # type: ignore[arg-type]
+    )
+    assert res1.approved is False
+    assert res1.attempts[0].mend_agent_id == "mend-vuln-0001"
+    assert gate_rounds_seen[-1].startswith("GATE-vuln-0001-r1")
+
+    # Run 2 (even with fresh empty session_bundle, e.g. process restart): continues
+    # deterministic `mend-vuln-0001` session with verbatim veto + fresh reset notice
+    # and allocates monotonic GATE round #2.
+    call_phase["run"] = 2
+    res2 = await remediate_finding(
+        "vuln-0001",
+        report_state=state,
+        session_bundle={"session": sandbox},
+        settings=Settings(remediation=RemediationSettings(max_gate_retries=0)),
+        provider=provider,  # type: ignore[arg-type]
+    )
+    assert res2.approved is True
+    assert res2.attempts[0].mend_agent_id == "mend-vuln-0001"
+    assert gate_rounds_seen[-1].startswith("GATE-vuln-0001-r2")
+    assert len(model.tools_by_agent) == 3  # 1 persistent MEND + GATE-r1 + GATE-r2
+
+    resume_input = mend_seen_inputs[3]  # turn 4 of persistent MEND session (start of Run 2)
+    assert "<remediation_resume>" in resume_input
+    assert "Fresh Scratch Reset" in resume_input
+    assert "preserve caller token fields" in resume_input
+
+    reloaded = ReportState.from_run_dir(run_dir)
+    history = reloaded.get_gate_verdict_history("vuln-0001")
+    assert [h["decision"] for h in history] == ["withhold", "approve"]
+    assert "preserve caller token fields" in history[0]["reason"]
+    assert (run_dir / "state" / "gate_verdict_history.json").is_file()
+
+    # fresh_session=True clears SQLiteSession history while still injecting <prior_gate_verdicts>.
+    pre_session = create_agent_session(run_dir, "mend-vuln-0001")
+    pre_count = len(await pre_session.get_items())
+    pre_session.close()
+    assert pre_count > 0
+
+    fresh_inputs: list[str] = []
+
+    def _fresh_handler(agent_name: str, turn: int, user_input: Any) -> list[Any]:
+        if agent_name.startswith("MEND"):
+            if turn == 1:
+                fresh_inputs.append(str(user_input))
+                return _tool_turn(
+                    "fr1",
+                    [
+                        (
+                            "exec_command",
+                            {"cmd": "echo '# fresh' >> /tmp/synapse-scratch/vuln-0001/app.py"},
+                        )
+                    ],
+                )
+            if turn == 2:
+                return _tool_turn(
+                    "fr2",
+                    [
+                        (
+                            "record_mend_checks",
+                            {
+                                "checks": [
+                                    {"kind": "test", "command": "python3 -c 'print(1)'"}
+                                ]
+                            },
+                        )
+                    ],
+                )
+            return _tool_turn(
+                "fr3",
+                [
+                    (
+                        "agent_finish",
+                        {
+                            "summary": "fresh ok",
+                            "pr_title": "fix(security): guard load_item",
+                            "pr_body": "## Summary\nFresh session fix.",
+                        },
+                    )
+                ],
+            )
+        gate_rounds_seen.append(agent_name)
+        sha_m = re.search(r"Authoritative diff_sha256:\s*([0-9a-f]{64})", str(user_input))
+        assert sha_m is not None
+        return _tool_turn(
+            "fg",
+            [
+                (
+                    "submit_gate_verdict",
+                    {
+                        "decision": "approve",
+                        "diff_sha256": sha_m.group(1),
+                        "reason": "Fresh approved",
+                        "scope": "app.py",
+                    },
+                )
+            ],
+        )
+
+    res3 = await remediate_finding(
+        "vuln-0001",
+        report_state=state,
+        session_bundle={"session": sandbox},
+        settings=Settings(remediation=RemediationSettings(max_gate_retries=0)),
+        provider=_StaticProvider(_RoleTurnModel(_fresh_handler)),  # type: ignore[arg-type]
+        fresh_session=True,
+    )
+    if state.event_bus is not None:
+        state.event_bus.close()
+    assert res3.approved is True
+    assert fresh_inputs and "<remediation_task>" in fresh_inputs[0]
+    assert "<prior_gate_verdicts>" in fresh_inputs[0]
+    assert gate_rounds_seen[-1].startswith("GATE-vuln-0001-r3")
+    assert len(ReportState.from_run_dir(run_dir).get_gate_verdict_history("vuln-0001")) == 3
+
+
+async def test_crash_safe_mend_session_resume_strips_dangling_calls(tmp_path: Path) -> None:
+    from synapse.core.sessions import create_agent_session
+
+    ws_root = tmp_path / "ws_crash"
+    scratch_root = tmp_path / "scratch_crash"
+    repo = ws_root / "demo"
+    _init_sample_git_repo(repo)
+    sandbox = _LocalFsSandboxSession(ws_root, scratch_root)
+    run_dir = tmp_path / "run_crash"
+    state = _seed_finding(run_dir, repo)
+
+    # Seed abrupt stream crash artifacts in persistent `mend-vuln-0001` session:
+    # matched message + dangling unmatched function_call + trailing orphan reasoning item.
+    crashed_session = create_agent_session(run_dir, "mend-vuln-0001")
+    await crashed_session.add_items(
+        [
+            {"role": "user", "content": "Initial prompt"},
+            {
+                "type": "function_call",
+                "id": "fc_dangling",
+                "call_id": "call_dangling_1",
+                "name": "exec_command",
+                "arguments": '{"cmd":"pwd"}',
+            },
+            {"type": "reasoning", "id": "rs_orphan", "summary": []},
+        ]
+    )
+    crashed_session.close()
+
+    def _recover_handler(agent_name: str, turn: int, user_input: Any) -> list[Any]:
+        if agent_name.startswith("MEND"):
+            if turn == 1:
+                return _tool_turn(
+                    "rc1",
+                    [
+                        (
+                            "exec_command",
+                            {"cmd": "echo '# recovered' >> /tmp/synapse-scratch/vuln-0001/app.py"},
+                        )
+                    ],
+                )
+            if turn == 2:
+                return _tool_turn(
+                    "rc2",
+                    [
+                        (
+                            "record_mend_checks",
+                            {
+                                "checks": [
+                                    {"kind": "test", "command": "python3 -c 'print(1)'"}
+                                ]
+                            },
+                        )
+                    ],
+                )
+            return _tool_turn(
+                "rc3",
+                [
+                    (
+                        "agent_finish",
+                        {
+                            "summary": "recovered ok",
+                            "pr_title": "fix(security): guard load_item",
+                            "pr_body": "## Summary\nRecovered fix.",
+                        },
+                    )
+                ],
+            )
+        sha_m = re.search(r"Authoritative diff_sha256:\s*([0-9a-f]{64})", str(user_input))
+        assert sha_m is not None
+        return _tool_turn(
+            "rg",
+            [
+                (
+                    "submit_gate_verdict",
+                    {
+                        "decision": "approve",
+                        "diff_sha256": sha_m.group(1),
+                        "reason": "Clean recovery",
+                        "scope": "app.py",
+                    },
+                )
+            ],
+        )
+
+    res = await remediate_finding(
+        "vuln-0001",
+        report_state=state,
+        session_bundle={"session": sandbox},
+        settings=Settings(remediation=RemediationSettings(max_gate_retries=0)),
+        provider=_StaticProvider(_RoleTurnModel(_recover_handler)),  # type: ignore[arg-type]
+    )
+    if state.event_bus is not None:
+        state.event_bus.close()
+
+    assert res.approved is True
+    post_sess = create_agent_session(run_dir, "mend-vuln-0001")
+    post_items = list(await post_sess.get_items())
+    post_sess.close()
+    assert not any(
+        isinstance(item, dict) and item.get("call_id") == "call_dangling_1" for item in post_items
+    )
+
+
+async def test_mend_pr_fields_one_shot_bounce_and_no_telemetry_leak(tmp_path: Path) -> None:
+    ws_root = tmp_path / "ws_bounce"
+    scratch_root = tmp_path / "scratch_bounce"
+    repo = ws_root / "demo"
+    _init_sample_git_repo(repo)
+    sandbox = _LocalFsSandboxSession(ws_root, scratch_root)
+
+    # Case A: Omitting pr_title/pr_body bounces once; supplying them flows cleanly to GATE.
+    run_a = tmp_path / "run_bounce_ok"
+    state_a = _seed_finding(run_a, repo)
+    gate_prompts_a: list[str] = []
+
+    def _bounce_ok(agent_name: str, turn: int, user_input: Any) -> list[Any]:
+        if agent_name.startswith("MEND"):
+            if turn == 1:
+                return _tool_turn(
+                    "bo1",
+                    [
+                        (
+                            "exec_command",
+                            {"cmd": "echo '# fix' >> /tmp/synapse-scratch/vuln-0001/app.py"},
+                        )
+                    ],
+                )
+            if turn == 2:
+                return _tool_turn(
+                    "bo2",
+                    [
+                        (
+                            "record_mend_checks",
+                            {
+                                "checks": [
+                                    {"kind": "test", "command": "python3 -c 'print(1)'"}
+                                ]
+                            },
+                        )
+                    ],
+                )
+            if turn == 3:
+                return _tool_turn(
+                    "bo3",
+                    [("agent_finish", {"summary": "INTERNAL_MEND_SHA_PACKET_DO_NOT_LEAK"})],
+                )
+            return _tool_turn(
+                "bo4",
+                [
+                    (
+                        "agent_finish",
+                        {
+                            "summary": "INTERNAL_MEND_SHA_PACKET_DO_NOT_LEAK",
+                            "pr_title": "fix(security): validate item ownership",
+                            "pr_body": "## Summary\nClean public PR explanation.",
+                        },
+                    )
+                ],
+            )
+        gate_prompts_a.append(str(user_input))
+        sha_m = re.search(r"Authoritative diff_sha256:\s*([0-9a-f]{64})", str(user_input))
+        assert sha_m is not None
+        return _tool_turn(
+            "bgo",
+            [
+                (
+                    "submit_gate_verdict",
+                    {
+                        "decision": "approve",
+                        "diff_sha256": sha_m.group(1),
+                        "reason": "PR metadata clean",
+                        "scope": "app.py",
+                    },
+                )
+            ],
+        )
+
+    res_a = await remediate_finding(
+        "vuln-0001",
+        report_state=state_a,
+        session_bundle={"session": sandbox},
+        settings=Settings(remediation=RemediationSettings(max_gate_retries=0)),
+        provider=_StaticProvider(_RoleTurnModel(_bounce_ok)),  # type: ignore[arg-type]
+    )
+    if state_a.event_bus is not None:
+        state_a.event_bus.close()
+
+    assert res_a.approved is True
+    assert "Clean public PR explanation." in gate_prompts_a[0]
+    stored_a = state_a.get_finding("vuln-0001")
+    assert stored_a is not None
+    assert stored_a["fix_pr_title"] == "fix(security): validate item ownership"
+
+    # Case B: Still omitting on second call finishes cleanly (1-shot bound) and never dumps
+    # raw internal summary into <proposed_public_pr>.
+    run_b = tmp_path / "run_bounce_still_empty"
+    state_b = _seed_finding(run_b, repo)
+    gate_prompts_b: list[str] = []
+
+    def _bounce_empty(agent_name: str, turn: int, user_input: Any) -> list[Any]:
+        if agent_name.startswith("MEND"):
+            if turn == 1:
+                return _tool_turn(
+                    "be1",
+                    [
+                        (
+                            "exec_command",
+                            {"cmd": "echo '# fix2' >> /tmp/synapse-scratch/vuln-0001/app.py"},
+                        )
+                    ],
+                )
+            if turn == 2:
+                return _tool_turn(
+                    "be2",
+                    [
+                        (
+                            "record_mend_checks",
+                            {
+                                "checks": [
+                                    {"kind": "test", "command": "python3 -c 'print(1)'"}
+                                ]
+                            },
+                        )
+                    ],
+                )
+            return _tool_turn(
+                f"be_{turn}",
+                [("agent_finish", {"summary": "INTERNAL_MEND_ONLY_SECRET_PACKET"})],
+            )
+        gate_prompts_b.append(str(user_input))
+        sha_m = re.search(r"Authoritative diff_sha256:\s*([0-9a-f]{64})", str(user_input))
+        assert sha_m is not None
+        return _tool_turn(
+            "bge",
+            [
+                (
+                    "submit_gate_verdict",
+                    {
+                        "decision": "withhold",
+                        "diff_sha256": sha_m.group(1),
+                        "reason": "Missing PR description",
+                        "scope": "pr_hygiene",
+                    },
+                )
+            ],
+        )
+
+    res_b = await remediate_finding(
+        "vuln-0001",
+        report_state=state_b,
+        session_bundle={"session": sandbox},
+        settings=Settings(remediation=RemediationSettings(max_gate_retries=0)),
+        provider=_StaticProvider(_RoleTurnModel(_bounce_empty)),  # type: ignore[arg-type]
+    )
+    if state_b.event_bus is not None:
+        state_b.event_bus.close()
+
+    assert res_b.decision == "withhold"
+    proposed_pr_block = gate_prompts_b[0].rsplit("<proposed_public_pr>", 1)[1].split(
+        "</proposed_public_pr>", 1
+    )[0]
+    assert "INTERNAL_MEND_ONLY_SECRET_PACKET" not in proposed_pr_block
+    assert "(no explicit pr_body supplied)" in proposed_pr_block
+
+
+async def test_record_mend_checks_empty_returns_offline_guidance() -> None:
+    from synapse.remediation.verifier import record_mend_checks
+
+    chk_ctx: ToolContext[Any] = ToolContext(
+        context={"role": "MEND"},
+        tool_name="record_mend_checks",
+        tool_call_id="mc-empty",
+        tool_arguments="{}",
+    )
+    res = json.loads(
+        await record_mend_checks.on_invoke_tool(chk_ctx, json.dumps({"checks": []}))
+    )
+    assert res["success"] is False
+    assert "git diff --check" in res["error"]
+    assert "skipped_checks" in res["error"]

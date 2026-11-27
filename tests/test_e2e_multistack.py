@@ -151,7 +151,13 @@ def _make_multistack_provider(
             return _fn_turn(
                 "mend_fin",
                 "agent_finish",
-                {"summary": f"Fixed ownership check in {filename}."},
+                {
+                    "summary": f"Fixed ownership check in {filename}.",
+                    "pr_title": f"fix(security): enforce ownership check in {filename}",
+                    "pr_body": (
+                        f"## Summary\nEnforce caller ownership equality check in `{filename}`."
+                    ),
+                },
                 "rm2",
             )
 

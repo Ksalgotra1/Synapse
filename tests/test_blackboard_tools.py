@@ -731,3 +731,93 @@ def test_create_vulnerability_report_schema_excludes_fix_fields() -> None:
     update_props = update_defs["CodeLocationInput"]["properties"]
     assert "fix_after" in update_props
     assert "fix_before" in update_props
+
+
+@pytest.mark.asyncio
+async def test_coverage_reported_without_report_id_emits_warning(tmp_path: Path) -> None:
+    cov_store = CoverageStore(tmp_path)
+    ctx = _tool_ctx(
+        {
+            "run_dir": str(tmp_path),
+            "agent_id": "breach-xss",
+            "agent_name": "BREACH XSS",
+            "role": "BREACH",
+            "coverage_store": cov_store,
+        }
+    )
+
+    rec_missing = json.loads(
+        await record_coverage.on_invoke_tool(
+            ctx,
+            json.dumps(
+                {
+                    "surface": "#/search?q=",
+                    "outcome": "reported",
+                    "evidence": "DOM XSS proved via agent-browser",
+                }
+            ),
+        )
+    )
+    assert rec_missing["success"] is True
+    assert any("without a linked report_id" in w for w in rec_missing.get("warnings", []))
+
+    rec_linked = json.loads(
+        await record_coverage.on_invoke_tool(
+            ctx,
+            json.dumps(
+                {
+                    "surface": "#/profile",
+                    "outcome": "reported",
+                    "evidence": "Filed report",
+                    "report_id": "vuln-0001",
+                }
+            ),
+        )
+    )
+    assert rec_linked["success"] is True
+    assert "warnings" not in rec_linked
+
+    upd_still_missing = json.loads(
+        await update_coverage.on_invoke_tool(
+            ctx,
+            json.dumps(
+                {
+                    "coverage_id": rec_missing["coverage_id"],
+                    "outcome": "reported",
+                    "evidence": "Still missing report_id",
+                }
+            ),
+        )
+    )
+    assert any("without a linked report_id" in w for w in upd_still_missing.get("warnings", []))
+
+    upd_linked = json.loads(
+        await update_coverage.on_invoke_tool(
+            ctx,
+            json.dumps(
+                {
+                    "coverage_id": rec_missing["coverage_id"],
+                    "outcome": "reported",
+                    "evidence": "Linked after filing",
+                    "report_id": "vuln-0002",
+                }
+            ),
+        )
+    )
+    assert upd_linked["report_id"] == "vuln-0002"
+    assert "warnings" not in upd_linked
+
+    upd_preserves_link = json.loads(
+        await update_coverage.on_invoke_tool(
+            ctx,
+            json.dumps(
+                {
+                    "coverage_id": rec_missing["coverage_id"],
+                    "outcome": "reported",
+                    "evidence": "Refined evidence notes",
+                }
+            ),
+        )
+    )
+    assert upd_preserves_link["report_id"] == "vuln-0002"
+    assert "warnings" not in upd_preserves_link

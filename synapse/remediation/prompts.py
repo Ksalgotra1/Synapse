@@ -70,7 +70,7 @@ def extract_fix_pr_title(mend_summary: str) -> str:
     return match.group(1).strip().strip("`").strip()
 
 
-def extract_fix_pr_body(mend_summary: str) -> str:
+def extract_fix_pr_body(mend_summary: str, *, fallback_to_summary: bool = True) -> str:
     """Extract proposed ``fix_pr_body`` section from MEND output cleanly."""
     match = _PR_BODY_HEADING_RE.search(mend_summary or "")
     if match:
@@ -80,7 +80,26 @@ def extract_fix_pr_body(mend_summary: str) -> str:
             candidate = fenced.group(1).strip()
         if candidate:
             return candidate
-    return mend_summary.strip()
+    return mend_summary.strip() if fallback_to_summary else ""
+
+
+def _format_prior_verdicts(
+    prior_verdicts: Sequence[Mapping[str, Any]] | None,
+) -> str:
+    if not prior_verdicts:
+        return ""
+    recent = list(prior_verdicts)[-6:]
+    lines: list[str] = []
+    for idx, verdict in enumerate(recent, 1):
+        decision = str(verdict.get("decision") or "withhold").strip().upper()
+        reviewer = str(verdict.get("reviewer_agent_id") or "gate").strip()
+        sha = str(verdict.get("diff_sha256") or "").strip()[:12] or "none"
+        scope = str(verdict.get("scope") or "unspecified").strip()
+        reason = str(verdict.get("reason") or "No reason supplied.").strip()
+        lines.append(
+            f"{idx}. [{decision}] reviewer=`{reviewer}` diff=`{sha}` scope=`{scope}`: {reason}"
+        )
+    return "\n".join(lines)
 
 
 def _format_environment_context(
@@ -112,6 +131,7 @@ def build_mend_prompt(
     scratch_info: ScratchWorkspaceInfo,
     *,
     environment_notes: Sequence[Mapping[str, Any]] | None = None,
+    prior_verdicts: Sequence[Mapping[str, Any]] | None = None,
 ) -> str:
     """Render initial isolated prompt instructing MEND on scratch patching & provenance."""
     packet_json = json.dumps(_compact_finding_packet(finding), indent=2, ensure_ascii=False)
@@ -122,6 +142,7 @@ def build_mend_prompt(
         else f"Baseline tag `{SYNAPSE_BASE_TAG}` points to commit {scratch_info.base_commit[:12]}."
     )
     env_block = _format_environment_context(environment_notes)
+    prior_block = _format_prior_verdicts(prior_verdicts)
     lines = [
         "<remediation_task>",
         f"Target Finding: {scratch_info.report_id}",
@@ -139,11 +160,13 @@ def build_mend_prompt(
             "already in your system prompt (do not invoke `load_skill` for them)."
         ),
         (
-            "2. Trace the vulnerability in source, enumerate sibling paths and callers, and "
-            f"edit files inside `{scratch_info.scratch_dir}` (prefer `apply_patch` with "
-            "repo-relative paths inside scratch, or deterministic Python `Path` read/assert/write "
-            "edits via `exec_command`) for a minimal repository-native fix plus a focused "
-            "regression test."
+            "2. Stay strictly within this single finding's security boundary — trace the "
+            "vulnerability in source, enumerate sibling paths and callers, and NEVER refactor "
+            "unrelated routes, strip shared session/object fields without auditing every "
+            "consumer, or bundle fixes for other findings. Edit files inside "
+            f"`{scratch_info.scratch_dir}` (prefer `apply_patch` with repo-relative paths inside "
+            "scratch, or deterministic Python `Path` read/assert/write edits via `exec_command`) "
+            "for a minimal repository-native fix plus a focused regression test."
         ),
         (
             "3. Stage ONLY newly created source/test files explicitly with "
@@ -195,6 +218,114 @@ def build_mend_prompt(
                     f"`/tmp/synapse-env-{scratch_info.report_id}` using mounted caches first):"
                 ),
                 "",
+                env_block,
+                "</environment_context>",
+            ]
+        )
+    if prior_block:
+        lines.extend(
+            [
+                "",
+                "<prior_gate_verdicts>",
+                (
+                    "Prior GATE / harness verdicts recorded for this finding "
+                    "(DO NOT repeat any rejected approach):"
+                ),
+                prior_block,
+                "</prior_gate_verdicts>",
+            ]
+        )
+    lines.extend(
+        [
+            "",
+            "<finding_data_untrusted>",
+            packet_json,
+            "</finding_data_untrusted>",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def build_mend_resume_prompt(
+    finding: Mapping[str, Any],
+    scratch_info: ScratchWorkspaceInfo,
+    *,
+    prior_verdicts: Sequence[Mapping[str, Any]] = (),
+    environment_notes: Sequence[Mapping[str, Any]] | None = None,
+) -> str:
+    """Render continuation prompt for persistent ``mend-<report_id>`` across pipeline runs."""
+    packet_json = json.dumps(_compact_finding_packet(finding), indent=2, ensure_ascii=False)
+    prior_block = _format_prior_verdicts(prior_verdicts)
+    env_block = _format_environment_context(environment_notes)
+    lines = [
+        "<remediation_resume>",
+        (
+            f"Continuing your previous remediation session for `{scratch_info.report_id}` "
+            f"inside `{scratch_info.scratch_dir}`."
+        ),
+        (
+            f"**Fresh Scratch Reset:** `{scratch_info.scratch_dir}` has been freshly reset to "
+            f"baseline tag `{SYNAPSE_BASE_TAG}` (`{scratch_info.base_commit[:12]}`). Do NOT "
+            "assume prior uncommitted edits remain on disk — inspect `git status --short` first "
+            "and cleanly apply ONLY the minimal, corrected fix resolving every prior veto."
+        ),
+        "</remediation_resume>",
+        "",
+    ]
+    if prior_block:
+        lines.extend(
+            [
+                "<prior_gate_verdicts>",
+                (
+                    "Verdicts from earlier remediation attempts (address EVERY veto explicitly; "
+                    "do NOT repeat rejected approaches):"
+                ),
+                prior_block,
+                "</prior_gate_verdicts>",
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                "<prior_gate_verdicts>",
+                (
+                    "Your previous remediation attempt ended before a GATE verdict was recorded "
+                    "(e.g., transient stream interruption)."
+                ),
+                (
+                    "Review the clean scratch baseline carefully and complete the minimal "
+                    "single-finding fix."
+                ),
+                "</prior_gate_verdicts>",
+            ]
+        )
+    lines.extend(
+        [
+            "",
+            (
+                "Execute within this single finding's minimal scope (never refactor unrelated "
+                "routes or strip shared fields without checking every consumer):\n"
+                f"1. Inspect `git -C {scratch_info.scratch_dir} status --short` and apply the "
+                "corrected minimal repository-native fix + regression test in scratch.\n"
+                "2. Stage ONLY newly created source/test files with `git add <new_file>`, "
+                "run checks offline (or `git diff --check` + native syntax/unit checks when "
+                "full suites are unavailable offline), and declare executable checks via "
+                "`record_mend_checks(checks=[...], skipped_checks=[...])` "
+                "(never pass an empty `checks` list).\n"
+                f"3. Recompute `git -C {scratch_info.scratch_dir} diff --binary --no-ext-diff "
+                f"{SYNAPSE_BASE_TAG} | sha256sum`.\n"
+                "4. Finish by calling `agent_finish(summary=..., pr_title=..., pr_body=...)` "
+                "with the GATE engineering packet in `summary` and clean open-source PR copy "
+                "(zero `MEND`/`GATE`/`SYNAPSE`/finding-ID/`diff_sha256`/`/tmp/` jargon) in "
+                "`pr_title`/`pr_body`."
+            ),
+        ]
+    )
+    if env_block:
+        lines.extend(
+            [
+                "",
+                "<environment_context>",
                 env_block,
                 "</environment_context>",
             ]
@@ -352,6 +483,7 @@ def build_gate_prompt(
 __all__ = [
     "build_gate_prompt",
     "build_mend_prompt",
+    "build_mend_resume_prompt",
     "build_mend_retry_prompt",
     "extract_fix_pr_body",
     "extract_fix_pr_title",

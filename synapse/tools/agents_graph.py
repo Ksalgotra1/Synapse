@@ -434,6 +434,45 @@ def _store_finish_context(
     return payload
 
 
+def _check_mend_pr_bounce(
+    inner: dict[str, Any],
+    ctx: RunContextWrapper[Any],
+    *,
+    role: str,
+    clean_pr_title: str | None,
+    clean_pr_body: str | None,
+) -> str | None:
+    if (
+        role != "MEND"
+        or not bool(inner.get("require_mend_pr_fields", False))
+        or inner.get("_mend_pr_missing_bounced_once")
+    ):
+        return None
+    missing_pr = [
+        name
+        for name, val in (("pr_title", clean_pr_title), ("pr_body", clean_pr_body))
+        if val is None
+    ]
+    if not missing_pr:
+        return None
+    if isinstance(ctx.context, dict):
+        ctx.context["_mend_pr_missing_bounced_once"] = True
+    return json.dumps(
+        {
+            "success": False,
+            "missing_fields": missing_pr,
+            "error": (
+                f"MEND must supply clean public PR fields ({', '.join(missing_pr)}) "
+                "to agent_finish(summary=..., pr_title=..., pr_body=...). Keep GATE "
+                "provenance in `summary`, put a Conventional Commit title (<=78 chars) "
+                "in `pr_title`, and put a maintainer-ready Markdown PR body in "
+                "`pr_body` (zero MEND/GATE/SYNAPSE/finding-ID/diff_sha256//tmp jargon)."
+            ),
+        },
+        ensure_ascii=False,
+    )
+
+
 @function_tool
 def agent_finish(
     ctx: RunContextWrapper[Any],
@@ -442,7 +481,12 @@ def agent_finish(
     pr_title: str | None = None,
     pr_body: str | None = None,
 ) -> str:
-    """Complete a BREACH, MEND, or GATE agent assignment and hand back the summary."""
+    """Complete a BREACH, MEND, or GATE agent assignment and hand back the summary.
+
+    For ``MEND``, supply both ``pr_title`` (Conventional Commit open-source PR title,
+    ``<= 78`` chars, zero internal jargon) and ``pr_body`` (maintainer-ready Markdown PR
+    description with zero internal terms like MEND/GATE/SYNAPSE/finding IDs/SHA-256//tmp).
+    """
     inner, agent_id, agent_name, role = _actor_meta(ctx)
     clean_summary = str(summary or "").strip()
     if not clean_summary:
@@ -501,11 +545,23 @@ def agent_finish(
                 bound_report_id=bound_report_id,
             )
 
+    clean_pr_title = clean_optional(pr_title)
+    clean_pr_body = clean_optional(pr_body)
+    bounce_err = _check_mend_pr_bounce(
+        inner,
+        ctx,
+        role=role,
+        clean_pr_title=clean_pr_title,
+        clean_pr_body=clean_pr_body,
+    )
+    if bounce_err is not None:
+        return bounce_err
+
     payload = _store_finish_context(
         ctx,
         clean_summary=clean_summary,
-        clean_pr_title=clean_optional(pr_title),
-        clean_pr_body=clean_optional(pr_body),
+        clean_pr_title=clean_pr_title,
+        clean_pr_body=clean_pr_body,
         findings_count=findings_count,
     )
     return json.dumps(payload, ensure_ascii=False)

@@ -66,12 +66,17 @@ or the impact spans all tenants rather than one.
   confirmed (internal-only exposure, a required privileged role, a
   narrow precondition).
 
-## Low / Informational
+## Low (CVSS 0.1-3.9)
 
-- Missing security headers, cookie flag issues, verbose errors.
+- Open redirect with no credential/token leakage (`AV:N/AC:L/PR:N/UI:R/S:U` with at least `C:L` or `I:L`, e.g., victim phishing/origin trust abuse — do NOT score `C:N/I:N/A:N` when real trust-boundary abuse is proven).
 - Self-XSS, or XSS requiring the victim to paste a payload.
-- Open redirect with no credential or token leakage.
-- Rate-limiting and enumeration issues without a demonstrated impact.
+- Limited information disclosure or constrained CSRF with minimal integrity impact (`I:L`).
+- Rate-limiting and enumeration issues with a demonstrated low-impact security effect.
+
+## Informational (CVSS 0.0)
+
+Reserve `C:N/I:N/A:N` (`0.0 Info`) strictly for zero-impact hardening observations:
+- Missing security headers, cookie flag nits, or verbose stack traces with no exploitable impact.
 - Defense-in-depth gaps with no reachable exploitation path.
 
 ## Usually NOT High or Critical
@@ -124,7 +129,11 @@ All of these must be true. If any is not, drop a level:
 ## Output
 
 Severity still comes from the CVSS vector — this rubric decides which
-vector is honest. When your intuitive rating and the computed CVSS
-severity disagree, re-examine the metrics: usually one of
-`privileges_required`, `attack_complexity`, or the impact triad was set
-optimistically. Fix the metric, do not override the result.
+vector is honest. Note that CVSS 3.1 evaluates `C:N/I:N/A:N` to `0.0` (`info`):
+if a confirmed finding has genuine (even constrained) security impact such
+as open redirect, limited disclosure, or constrained state change, set at
+least one CIA impact metric to `L` rather than leaving `C:N/I:N/A:N`. When
+your intuitive rating and the computed CVSS severity disagree, re-examine
+the metrics: usually one of `privileges_required`, `attack_complexity`, or
+the impact triad was set optimistically or all `N`. Fix the metric, do not
+override the result.

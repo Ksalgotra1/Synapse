@@ -152,7 +152,7 @@ RUN npm install -g retire@latest && \
 
 ENV AGENT_BROWSER_EXECUTABLE_PATH=/usr/bin/chromium
 ENV AGENT_BROWSER_USER_AGENT="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-ENV AGENT_BROWSER_ARGS="--disable-blink-features=AutomationControlled,--no-first-run,--no-default-browser-check,--lang=en-US"
+ENV AGENT_BROWSER_ARGS="--disable-blink-features=AutomationControlled,--no-first-run,--no-default-browser-check,--lang=en-US,--disable-background-networking,--disable-component-update,--disable-sync,--disable-domain-reliability,--metrics-recording-only,--no-pings,--disable-features=AutofillServerCommunication"
 ENV AGENT_BROWSER_SCREENSHOT_DIR=/tmp/agent-browser-screenshots
 ENV AGENT_BROWSER_IDLE_TIMEOUT_MS=180000
 USER root
