@@ -388,6 +388,10 @@ class RemediationSettings(BaseSettings):
         default=True,
         alias="SYNAPSE_REQUIRE_HARNESS_CHECKS",
     )
+    require_mend_pr_fields: bool = Field(
+        default=True,
+        alias="SYNAPSE_REQUIRE_MEND_PR_FIELDS",
+    )
 
 
 class GitHubSettings(BaseSettings):

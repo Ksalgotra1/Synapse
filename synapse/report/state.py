@@ -227,6 +227,7 @@ class ReportState:
         self.sarif_path = self.run_dir / "results.sarif"
         self.patches_dir = self.run_dir / "patches"
         self.gate_verdicts_path = self.run_dir / "state" / "gate_verdicts.json"
+        self.gate_verdict_history_path = self.run_dir / "state" / "gate_verdict_history.json"
         self.pr_records_path = self.run_dir / "state" / "pr_records.json"
 
         self._lock = threading.RLock()
@@ -235,6 +236,7 @@ class ReportState:
         )
         self._findings: list[dict[str, Any]] = []
         self._gate_verdicts: dict[str, dict[str, Any]] = {}
+        self._gate_verdict_history: dict[str, list[dict[str, Any]]] = {}
         self._pr_records: dict[str, dict[str, Any]] = {}
         self._next_seq = 1
         self._created_at = datetime.now(UTC).isoformat()
@@ -356,6 +358,30 @@ class ReportState:
         if isinstance(meta.get("executive_summary"), str):
             self._executive_summary = meta["executive_summary"]
 
+    def _load_gate_state(self) -> None:
+        if self.gate_verdicts_path.is_file():
+            try:
+                gv = json.loads(self.gate_verdicts_path.read_text(encoding="utf-8"))
+                if isinstance(gv, dict):
+                    self._gate_verdicts = gv
+            except ValueError:
+                self._gate_verdicts = {}
+
+        if self.gate_verdict_history_path.is_file():
+            try:
+                gvh = json.loads(self.gate_verdict_history_path.read_text(encoding="utf-8"))
+                if isinstance(gvh, dict):
+                    self._gate_verdict_history = {
+                        str(rid): [dict(entry) for entry in entries if isinstance(entry, dict)]
+                        for rid, entries in gvh.items()
+                        if isinstance(entries, list)
+                    }
+            except ValueError:
+                self._gate_verdict_history = {}
+        for rid, latest in self._gate_verdicts.items():
+            if isinstance(latest, dict) and not self._gate_verdict_history.get(rid):
+                self._gate_verdict_history[rid] = [dict(latest)]
+
     def _load_existing(self) -> None:
         self._load_run_json_meta()
 
@@ -371,13 +397,7 @@ class ReportState:
             if rid.startswith("vuln-") and rid[5:].isdigit():
                 self._next_seq = max(self._next_seq, int(rid[5:]) + 1)
 
-        if self.gate_verdicts_path.is_file():
-            try:
-                gv = json.loads(self.gate_verdicts_path.read_text(encoding="utf-8"))
-                if isinstance(gv, dict):
-                    self._gate_verdicts = gv
-            except ValueError:
-                self._gate_verdicts = {}
+        self._load_gate_state()
 
         if self.pr_records_path.is_file():
             try:
@@ -639,6 +659,8 @@ class ReportState:
         with self._lock:
             self._gate_verdicts[report_id] = verdict
             atomic_write_json(self.gate_verdicts_path, self._gate_verdicts)
+            self._gate_verdict_history.setdefault(report_id, []).append(dict(verdict))
+            atomic_write_json(self.gate_verdict_history_path, self._gate_verdict_history)
             if decision == "withhold":
                 stale_finding_keys = (
                     "diff_sha256",
@@ -687,6 +709,11 @@ class ReportState:
         with self._lock:
             found = self._gate_verdicts.get(report_id)
             return dict(found) if found is not None else None
+
+    def get_gate_verdict_history(self, report_id: str) -> list[dict[str, Any]]:
+        """Return chronological append-only GATE verdict history for *report_id*."""
+        with self._lock:
+            return [dict(item) for item in self._gate_verdict_history.get(report_id, ())]
 
     def has_gate_approval(self, report_id: str) -> bool:
         """Return True strictly when *report_id* holds a GATE ``approve`` verdict."""

@@ -749,6 +749,7 @@ _PERSISTENT_TOOL_CTX_KEYS: tuple[str, ...] = (
     LLM_TURN_KEY,
     "_last_reports_seen_ids",
     "_finish_stale_rejected_once",
+    "_mend_pr_missing_bounced_once",
     "_executive_summary",
 )
 

@@ -183,7 +183,13 @@ def _normalize_declared_checks(
     checks: Sequence[DeclaredCheckInput],
 ) -> tuple[list[dict[str, Any]], str | None]:
     if not checks:
-        return [], "Provide at least one runnable verification command."
+        return [], (
+            "checks cannot be empty: provide at least one runnable verification command. "
+            "When full runtime or test-suite dependencies are unavailable offline, declare "
+            "a concrete offline check against the patched files (such as `git diff --check`, "
+            "a native syntax/parse check, or a standalone unit test) in `checks` and list "
+            "unexecuted repo suites in `skipped_checks=[{kind, reason}]`."
+        )
     if len(checks) > _MAX_DECLARED_CHECKS:
         return [], f"At most {_MAX_DECLARED_CHECKS} verification checks may be recorded."
     normalized: list[dict[str, Any]] = []

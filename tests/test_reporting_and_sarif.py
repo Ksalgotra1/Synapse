@@ -930,3 +930,101 @@ async def test_reporting_cwe_validation_and_normalization(tmp_path: Path) -> Non
     )
     assert dep_bad["success"] is False
     assert "Invalid cwe" in dep_bad["error"]
+
+
+@pytest.mark.asyncio
+async def test_cvss_zero_and_http_evidence_cap_actionable_warnings(tmp_path: Path) -> None:
+    run_dir = tmp_path / "run_zero_warn"
+    state = ReportState(run_dir, run_id="zero-warn")
+    ctx = ToolContext(
+        context={
+            "role": "BREACH",
+            "agent_id": "b1",
+            "agent_name": "Breaker",
+            "report_state": state,
+        },
+        tool_name="create_vulnerability_report",
+        tool_call_id="zero-1",
+        tool_arguments="{}",
+    )
+    zero_payload = {
+        "title": "Unvalidated external redirect",
+        "description": "Redirect parameter forwards victims to arbitrary origins.",
+        "impact": "Enables credential phishing via trusted domain.",
+        "target": "http://127.0.0.1:8080",
+        "technical_analysis": "No allowlist check on redirect query param.",
+        "poc_description": "GET /redirect?to=https://attacker.invalid",
+        "poc_script_code": "curl -i 'http://127.0.0.1:8080/redirect?to=https://attacker.invalid'",
+        "remediation_steps": "Enforce same-origin or host allowlist check.",
+        "cvss_breakdown": {
+            "attack_vector": "N",
+            "attack_complexity": "L",
+            "privileges_required": "N",
+            "user_interaction": "R",
+            "scope": "U",
+            "confidentiality": "N",
+            "integrity": "N",
+            "availability": "N",
+        },
+        "counterevidence": "Confirmed redirect without token leakage.",
+        "confidence": "high",
+        "confidence_rationale": "Observed 302 Location header.",
+        "severity_change_conditions": "Escalates if token leaks in referrer.",
+        "cwe": "CWE-601",
+        "endpoint": "/redirect",
+        "method": "GET",
+    }
+    res_zero = json.loads(
+        await create_vulnerability_report.on_invoke_tool(ctx, json.dumps(zero_payload))
+    )
+    assert res_zero["success"] is True
+    assert res_zero["severity"] == "info"
+    assert res_zero["cvss_score"] == 0.0
+    assert any(
+        "C:N/I:N/A:N" in w and "update_vulnerability_report" in w for w in res_zero["warnings"]
+    )
+    assert any("list_requests()" in w for w in res_zero["warnings"])
+
+    upd_still_zero = json.loads(
+        await update_vulnerability_report.on_invoke_tool(
+            ctx,
+            json.dumps(
+                {
+                    "report_id": res_zero["report_id"],
+                    "cvss_breakdown": zero_payload["cvss_breakdown"],
+                }
+            ),
+        )
+    )
+    assert any("C:N/I:N/A:N" in w for w in upd_still_zero["warnings"])
+
+    upd_calibrated = json.loads(
+        await update_vulnerability_report.on_invoke_tool(
+            ctx,
+            json.dumps(
+                {
+                    "report_id": res_zero["report_id"],
+                    "cvss_breakdown": {**zero_payload["cvss_breakdown"], "integrity": "L"},
+                }
+            ),
+        )
+    )
+    assert upd_calibrated["severity"] in ("low", "medium")
+    assert upd_calibrated["cvss_score"] > 0.0
+    assert not any("C:N/I:N/A:N" in w for w in upd_calibrated["warnings"])
+
+    nonzero_payload = {
+        **zero_payload,
+        "title": "Low-impact redirect with integrity L",
+        "endpoint": "/redirect-low",
+        "cvss_breakdown": {
+            **zero_payload["cvss_breakdown"],
+            "privileges_required": "H",
+            "integrity": "L",
+        },
+    }
+    res_nonzero = json.loads(
+        await create_vulnerability_report.on_invoke_tool(ctx, json.dumps(nonzero_payload))
+    )
+    assert res_nonzero["severity"] == "low"
+    assert not any("C:N/I:N/A:N" in w for w in res_nonzero["warnings"])

@@ -40,6 +40,23 @@ def _resolve_run_dir(ctx: RunContextWrapper[Any]) -> Path:
     return Path(str(inner.get("run_dir") or "."))
 
 
+def _reported_coverage_warnings(
+    outcome: CoverageOutcome,
+    report_id: str | None,
+) -> list[str]:
+    if outcome == "reported" and not clean_optional(report_id):
+        return [
+            (
+                "Coverage recorded with outcome='reported' without a linked report_id. "
+                "File the finding first via create_vulnerability_report / "
+                "create_dependency_report, then link it via "
+                "update_coverage(coverage_id=..., outcome='reported', "
+                "report_id='<vuln-XXXX>', evidence=...) before exiting."
+            )
+        ]
+    return []
+
+
 class NotesStore:
     """Thread-safe shared scratchpad persisted at ``<run_dir>/state/notes.json``."""
 
@@ -597,7 +614,11 @@ def record_coverage(
         )
     except ValueError as exc:
         return json.dumps({"success": False, "error": str(exc)}, ensure_ascii=False)
-    return json.dumps({"success": True, **entry}, ensure_ascii=False)
+    payload: dict[str, Any] = {"success": True, **entry}
+    warnings = _reported_coverage_warnings(outcome, entry.get("report_id"))
+    if warnings:
+        payload["warnings"] = warnings
+    return json.dumps(payload, ensure_ascii=False)
 
 
 @function_tool
@@ -622,7 +643,11 @@ def update_coverage(
         )
     except (KeyError, ValueError) as exc:
         return json.dumps({"success": False, "error": str(exc)}, ensure_ascii=False)
-    return json.dumps({"success": True, **entry}, ensure_ascii=False)
+    payload: dict[str, Any] = {"success": True, **entry}
+    warnings = _reported_coverage_warnings(outcome, entry.get("report_id"))
+    if warnings:
+        payload["warnings"] = warnings
+    return json.dumps(payload, ensure_ascii=False)
 
 
 @function_tool

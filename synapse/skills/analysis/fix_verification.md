@@ -267,10 +267,10 @@ Rules that hold for every fix:
 
 - Do every remediation step the finding calls for, or name in
   `fix_verification` and `fix_pr_body` exactly what you left out and why.
-- Change only what closing the finding requires. No refactors, no
+- Change only what closing the finding requires (strictly single-finding scope — never strip shared fields or refactor unrelated routes without auditing every consumer). No
   reformatting of neighbours, no dependency upgrades, no regenerated
-  lockfile unless the fix adds a dependency, no new CI pipeline files, no
-  notes about the exploit in the owner's documentation.
+  lockfile unless adding a dependency, no new CI files, no exploit notes
+  in owner docs.
 - Never edit a migration that has already shipped. A schema change goes
   in a new migration.
 - Prefer the repository's existing helper or the platform's standard
@@ -375,11 +375,10 @@ Withhold and explain when:
   cannot validate.
 - A legitimate caller would have to change and no part of the fix
   refuses only the attacker (see "What the Fix Asks of Others"). Do **not**
-  withhold because a repository `README.md`, documentation page, or API
-  collection labels an exploitable mode or default as intentional or for
-  training; remediating the reported vulnerability refuses attackers even
-  if intentional-demo documentation says otherwise, unless repository tests
-  or core legitimate callers depend directly on that behavior.
+  withhold because `README.md`/docs call an exploit mode intentional, or
+  because tests/hooks explicitly asserted the
+  vulnerable behavior (updating those tests is part of the fix); preserve
+  only core legitimate callers and legitimate functionality tests.
 - The fix is only safe if a statement about a system outside the
   repository is true and you have no source for it.
 - You could not establish that the vulnerable path is real in the

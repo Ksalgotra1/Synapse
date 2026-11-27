@@ -7,6 +7,7 @@ import inspect
 import json
 import re
 import time
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
@@ -48,8 +49,6 @@ from synapse.tools.registry import build_mission_tools
 
 
 if TYPE_CHECKING:
-    from pathlib import Path
-
     from synapse.skills import RoleType
 
 
@@ -1351,6 +1350,30 @@ def test_mend_gate_isolation_and_secret_redaction_rules() -> None:
     assert "plaintext credentials" in gate_body
     assert "README.md" in gate_body
     assert "submit_gate_verdict" in gate_body
+    assert "explicitly asserted the vulnerable behavior" in gate_body
+
+    assert "pr_title" in mend_agent.instructions
+    assert "pr_body" in mend_agent.instructions
+    assert "asserted the\n  vulnerable behavior" in fix_ver_body
+
+    _, sev_body = load_skill_content("analysis/severity_calibration", "BREACH")
+    assert "## Low (CVSS 0.1-3.9)" in sev_body
+    assert "## Informational (CVSS 0.0)" in sev_body
+
+    _, ab_body = load_skill_content("tooling/agent_browser", "BREACH")
+    assert "Evidence Capture & Reporting Closure" in ab_body
+
+    dockerfile_text = (Path(__file__).resolve().parents[1] / "containers" / "Dockerfile").read_text(
+        encoding="utf-8"
+    )
+    assert "--disable-background-networking" in dockerfile_text
+    args_match = re.search(r'ENV AGENT_BROWSER_ARGS="([^"]+)"', dockerfile_text)
+    assert args_match is not None
+    browser_tokens = [tok.strip() for tok in args_match.group(1).split(",") if tok.strip()]
+    assert browser_tokens
+    assert all(tok.startswith("--") for tok in browser_tokens), (
+        f"Comma-split token missing '--' prefix in AGENT_BROWSER_ARGS: {browser_tokens}"
+    )
 
     _, py_body = load_skill_content("tooling/python", "BREACH")
     assert "/tmp/poc_<task-id>.py" in py_body

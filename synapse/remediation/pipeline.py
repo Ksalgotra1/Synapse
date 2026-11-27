@@ -16,12 +16,13 @@ from synapse.agent.factory import build_synapse_agent
 from synapse.config.loader import load_settings
 from synapse.config.models import DEFAULT_MODEL
 from synapse.core.execution import AgentRunContext, run_agent_loop
-from synapse.core.sessions import create_agent_session
+from synapse.core.sessions import create_agent_session, sanitize_session_for_resume
 from synapse.llm.reasoning_stream import KeyPoolManager, is_quota_or_auth_exhausted
 from synapse.llm.request_log import RequestLogger, TokenCostLedger
 from synapse.remediation.prompts import (
     build_gate_prompt,
     build_mend_prompt,
+    build_mend_resume_prompt,
     build_mend_retry_prompt,
     extract_fix_pr_body,
     extract_fix_pr_title,
@@ -184,7 +185,9 @@ def persist_approved_patch(
     _atomic_write_bytes(patch_path, capture.diff_bytes)
 
     resolved_pr_title = mend_pr_title.strip() or extract_fix_pr_title(mend_summary)
-    resolved_pr_body = mend_pr_body.strip() or extract_fix_pr_body(mend_summary)
+    resolved_pr_body = mend_pr_body.strip() or extract_fix_pr_body(
+        mend_summary, fallback_to_summary=False
+    )
 
     patch_meta: dict[str, Any] = {
         "report_id": report_id,
@@ -612,6 +615,8 @@ async def _run_single_attempt(
     last_attempt: RemediationAttempt | None,
     environment_notes: Sequence[Mapping[str, Any]] | None = None,
     prior_attempts: Sequence[RemediationAttempt] = (),
+    prior_verdicts: Sequence[Mapping[str, Any]] = (),
+    has_prior_session: bool = False,
     gate_round_alloc: Callable[[], int] | None = None,
     mend_id: str,
     mend_agent: Any,
@@ -630,11 +635,23 @@ async def _run_single_attempt(
     active_pool: KeyPoolManager,
     run_as: str | None,
 ) -> tuple[RemediationAttempt | None, DiffCaptureResult | None, str, str | None]:
-    mend_input = (
-        build_mend_prompt(finding, scratch_info, environment_notes=environment_notes)
-        if attempt_num == 1 or last_attempt is None
-        else build_mend_retry_prompt(last_attempt, scratch_info)
-    )
+    if attempt_num == 1 or last_attempt is None:
+        if has_prior_session:
+            mend_input = build_mend_resume_prompt(
+                finding,
+                scratch_info,
+                prior_verdicts=prior_verdicts,
+                environment_notes=environment_notes,
+            )
+        else:
+            mend_input = build_mend_prompt(
+                finding,
+                scratch_info,
+                environment_notes=environment_notes,
+                prior_verdicts=prior_verdicts,
+            )
+    else:
+        mend_input = build_mend_retry_prompt(last_attempt, scratch_info)
     mend_ctx = AgentRunContext(
         run_id=report_state.run_id,
         run_dir=report_state.run_dir,
@@ -649,6 +666,11 @@ async def _run_single_attempt(
         model_name=model_name,
         report_state=report_state,
         report_id=report_id,
+        extra={
+            "require_mend_pr_fields": bool(
+                getattr(cfg.remediation, "require_mend_pr_fields", True)
+            )
+        },
     )
     rw_gate = session_bundle.get("_egress_rw_gate")
     if not isinstance(rw_gate, SharedExclusiveGate):
@@ -675,7 +697,8 @@ async def _run_single_attempt(
         mend_ctx.extra.get("_finish_pr_title") or extract_fix_pr_title(mend_summary)
     ).strip()
     mend_pr_body = str(
-        mend_ctx.extra.get("_finish_pr_body") or extract_fix_pr_body(mend_summary)
+        mend_ctx.extra.get("_finish_pr_body")
+        or extract_fix_pr_body(mend_summary, fallback_to_summary=False)
     ).strip()
     pre_capture = await capture_scratch_diff(sandbox_session, scratch_info)
 
@@ -827,11 +850,23 @@ def _load_environment_notes(run_dir: Any) -> list[dict[str, Any]]:
 def _init_gate_round_allocator(
     session_bundle: dict[str, Any],
     report_id: str,
+    report_state: ReportState | None = None,
 ) -> Callable[[], int]:
     raw_round_map = session_bundle.get("_gate_round_counts")
     if not isinstance(raw_round_map, dict):
         raw_round_map = {}
         session_bundle["_gate_round_counts"] = raw_round_map
+    prior_llm_rounds = 0
+    if report_state is not None:
+        prior_llm_rounds = sum(
+            1
+            for verdict in report_state.get_gate_verdict_history(report_id)
+            if not str(verdict.get("reviewer_agent_id") or "").startswith(
+                ("gate-precheck-", "gate-harness-")
+            )
+        )
+    if prior_llm_rounds > int(raw_round_map.get(report_id, 0)):
+        raw_round_map[report_id] = prior_llm_rounds
 
     def _alloc() -> int:
         nxt = int(raw_round_map.get(report_id, 0)) + 1
@@ -903,6 +938,23 @@ def _finalize_approved_remediation(
     )
 
 
+async def _open_mend_session(
+    report_state: ReportState,
+    report_id: str,
+    mend_id: str,
+    *,
+    fresh_session: bool,
+) -> tuple[SQLiteSession, bool, list[dict[str, Any]]]:
+    mend_session = create_agent_session(report_state.run_dir, mend_id)
+    if fresh_session:
+        await mend_session.clear_session()
+    else:
+        await sanitize_session_for_resume(mend_session)
+    has_prior_session = bool(await mend_session.get_items())
+    prior_verdicts = report_state.get_gate_verdict_history(report_id)
+    return mend_session, has_prior_session, prior_verdicts
+
+
 async def remediate_finding(
     report_id: str,
     *,
@@ -922,6 +974,7 @@ async def remediate_finding(
     request_logger: RequestLogger | None = None,
     run_as: str | None = None,
     cleanup_scratch: bool = True,
+    fresh_session: bool = False,
 ) -> RemediationResult:
     """Execute bounded ``MEND <-> GATE`` evaluator-optimizer remediation for *report_id*."""
     cfg = settings or load_settings()
@@ -959,13 +1012,13 @@ async def remediate_finding(
         if max_precheck_retries is None
         else max(0, int(max_precheck_retries))
     )
-    alloc_gate_round = _init_gate_round_allocator(session_bundle, report_id)
+    alloc_gate_round = _init_gate_round_allocator(session_bundle, report_id, report_state)
     mend_tools = [
         tool
         for tool in build_mission_tools(role="MEND", single_agent=True, settings=cfg)
         if tool.name != "update_vulnerability_report"
     ]
-    mend_id = f"mend-{report_id}-{uuid.uuid4().hex[:6]}"
+    mend_id = f"mend-{report_id}"
     mend_agent = build_synapse_agent(
         name=f"MEND-{report_id}",
         role="MEND",
@@ -977,7 +1030,9 @@ async def remediate_finding(
         include_proxy_tools=True,
         scratch_root=scratch_info.scratch_dir,
     )
-    mend_session = create_agent_session(report_state.run_dir, mend_id)
+    mend_session, has_prior_session, prior_verdicts = await _open_mend_session(
+        report_state, report_id, mend_id, fresh_session=fresh_session
+    )
     attempts: list[RemediationAttempt] = []
     last_attempt: RemediationAttempt | None = None
 
@@ -1001,6 +1056,8 @@ async def remediate_finding(
                 last_attempt=last_attempt,
                 environment_notes=env_notes,
                 prior_attempts=attempts,
+                prior_verdicts=prior_verdicts,
+                has_prior_session=has_prior_session,
                 gate_round_alloc=alloc_gate_round,
                 mend_id=mend_id,
                 mend_agent=mend_agent,
@@ -1160,6 +1217,7 @@ __all__ = [
     "RemediationResult",
     "build_gate_prompt",
     "build_mend_prompt",
+    "build_mend_resume_prompt",
     "build_mend_retry_prompt",
     "persist_approved_patch",
     "remediate_finding",
