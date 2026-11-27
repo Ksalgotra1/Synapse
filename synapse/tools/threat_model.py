@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
 import uuid
 from datetime import UTC, datetime
@@ -17,6 +18,41 @@ from synapse.tools.nullish import clean_optional
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
+
+
+_SEGMENT_SPLIT_RE = re.compile(r"\s*(?:\+|\||;)\s*")
+_URL_TOKEN_RE = re.compile(r"[a-z][a-z0-9+.-]*://[^\s,;()\"'`]+", re.IGNORECASE)
+_PATH_TOKEN_RE = re.compile(r"(?:^|[\s(+;,\"'`])(/[A-Za-z0-9._/@:-]{2,})")
+
+
+def _normalize_token(raw: str) -> str:
+    cleaned = raw.strip().strip("()\"'`")
+    if len(cleaned) > 1 and cleaned.endswith("/"):
+        cleaned = cleaned.rstrip("/")
+    return cleaned.lower()
+
+
+def _extract_target_tokens(raw: str) -> set[str]:
+    text = str(raw or "").strip()
+    if not text:
+        return set()
+    tokens: set[str] = set()
+    full = _normalize_token(text)
+    if full and len(full) >= 4:
+        tokens.add(full)
+    for segment in _SEGMENT_SPLIT_RE.split(text):
+        seg_norm = _normalize_token(segment)
+        if seg_norm and len(seg_norm) >= 4 and seg_norm != "/":
+            tokens.add(seg_norm)
+    for match in _URL_TOKEN_RE.finditer(text):
+        tok = _normalize_token(match.group(0))
+        if tok and len(tok) >= 4:
+            tokens.add(tok)
+    for match in _PATH_TOKEN_RE.finditer(text):
+        tok = _normalize_token(match.group(1))
+        if tok and len(tok) >= 4 and tok != "/" and not tok.startswith("//"):
+            tokens.add(tok)
+    return tokens
 
 
 class ThreatModelStore:
@@ -53,6 +89,27 @@ class ThreatModelStore:
         with self._lock:
             entry = self._models.get(key)
             return dict(entry) if entry is not None else None
+
+    def resolve_key(self, target: str) -> tuple[str | None, list[str]]:
+        """Resolve *target* onto a unique canonical stored key when unambiguous."""
+        key = self._normalize_target(target)
+        with self._lock:
+            all_keys = list(self._models.keys())
+            if key in self._models:
+                return key, all_keys
+            query_norm = _normalize_token(key)
+            norm_matches = [k for k in all_keys if _normalize_token(k) == query_norm]
+            if len(norm_matches) == 1:
+                return norm_matches[0], all_keys
+            query_tokens = _extract_target_tokens(key)
+            if not query_tokens:
+                return None, all_keys
+            token_matches = [
+                k for k in all_keys if query_tokens & _extract_target_tokens(k)
+            ]
+            if len(token_matches) == 1:
+                return token_matches[0], all_keys
+            return None, all_keys
 
     def all_models(self) -> dict[str, dict[str, Any]]:
         """Return shallow copies of all threat models keyed by target."""
@@ -171,25 +228,76 @@ def _get_store(ctx: RunContextWrapper[Any]) -> ThreatModelStore:
 
 
 @function_tool
-def get_threat_model(ctx: RunContextWrapper[Any], target: str) -> str:
+def get_threat_model(ctx: RunContextWrapper[Any], target: str | None = None) -> str:
     """Retrieve the shared threat model and any pending amendments for a target."""
     cleaned_target = clean_optional(target)
-    if not cleaned_target:
-        return json.dumps({"success": False, "error": "target is required."})
     store = _get_store(ctx)
-    entry = store.get(cleaned_target)
+    if not cleaned_target:
+        models = store.all_models()
+        all_keys = list(models.keys())
+        if not models:
+            return json.dumps(
+                {
+                    "success": True,
+                    "exists": False,
+                    "target": "",
+                    "available_targets": [],
+                    "content": "",
+                    "amendments": [],
+                },
+                ensure_ascii=False,
+            )
+        if len(models) == 1:
+            only_entry = next(iter(models.values()))
+            return json.dumps(
+                {"success": True, "exists": True, "available_targets": all_keys, **only_entry},
+                ensure_ascii=False,
+            )
+        return json.dumps(
+            {
+                "success": True,
+                "exists": True,
+                "available_targets": all_keys,
+                "models": list(models.values()),
+            },
+            ensure_ascii=False,
+        )
+
+    resolved, all_keys = store.resolve_key(cleaned_target)
+    if resolved is None:
+        return json.dumps(
+            {
+                "success": True,
+                "exists": False,
+                "target": cleaned_target,
+                "available_targets": all_keys,
+                "content": "",
+                "amendments": [],
+            },
+            ensure_ascii=False,
+        )
+    entry = store.get(resolved)
     if entry is None:
         return json.dumps(
             {
                 "success": True,
                 "exists": False,
                 "target": cleaned_target,
+                "available_targets": all_keys,
                 "content": "",
                 "amendments": [],
             },
             ensure_ascii=False,
         )
-    return json.dumps({"success": True, "exists": True, **entry}, ensure_ascii=False)
+    payload: dict[str, Any] = {
+        "success": True,
+        "exists": True,
+        "available_targets": all_keys,
+        **entry,
+    }
+    if resolved != cleaned_target:
+        payload["requested_target"] = cleaned_target
+    return json.dumps(payload, ensure_ascii=False)
 
 
 @function_tool
@@ -197,6 +305,16 @@ def save_threat_model(ctx: RunContextWrapper[Any], target: str, content: str) ->
     """Create or replace the shared threat model for *target*, clearing folded amendments."""
     _, agent_id, agent_name, role = _ctx_meta(ctx)
     store = _get_store(ctx)
+    warnings: list[str] = []
+    cleaned = clean_optional(target)
+    if cleaned and store.get(cleaned) is None:
+        overlapping, _ = store.resolve_key(cleaned)
+        if overlapping is not None and overlapping != cleaned:
+            warnings.append(
+                f"Saved under new key {cleaned!r}, which overlaps existing threat model key "
+                f"{overlapping!r}. Prefer reusing {overlapping!r} (or amend_threat_model) so "
+                "all agents share one threat model."
+            )
     try:
         entry, cleared = store.save(
             target,
@@ -207,15 +325,15 @@ def save_threat_model(ctx: RunContextWrapper[Any], target: str, content: str) ->
         )
     except ValueError as exc:
         return json.dumps({"success": False, "error": str(exc)}, ensure_ascii=False)
-    return json.dumps(
-        {
-            "success": True,
-            "target": entry["target"],
-            "cleared_amendments": cleared,
-            "updated_at": entry["updated_at"],
-        },
-        ensure_ascii=False,
-    )
+    payload: dict[str, Any] = {
+        "success": True,
+        "target": entry["target"],
+        "cleared_amendments": cleared,
+        "updated_at": entry["updated_at"],
+    }
+    if warnings:
+        payload["warnings"] = warnings
+    return json.dumps(payload, ensure_ascii=False)
 
 
 @function_tool
@@ -223,9 +341,15 @@ def amend_threat_model(ctx: RunContextWrapper[Any], target: str, addendum: str) 
     """Append an attributed addendum to *target* without overwriting the core threat model."""
     _, agent_id, agent_name, role = _ctx_meta(ctx)
     store = _get_store(ctx)
+    effective_target = target
+    cleaned = clean_optional(target)
+    if cleaned:
+        resolved, _ = store.resolve_key(cleaned)
+        if resolved is not None:
+            effective_target = resolved
     try:
         entry, amendment = store.amend(
-            target,
+            effective_target,
             addendum,
             agent_id=agent_id,
             agent_name=agent_name,

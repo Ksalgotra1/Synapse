@@ -268,6 +268,19 @@ def test_key_pool_retries_and_policy_framing(tmp_path) -> None:
     assert is_transient_model_error(rate_err) is True
     assert extract_retry_after(rate_err) == 12.0
 
+    for stream_msg in (
+        (
+            "stream error: stream disconnected before completion: "
+            "stream closed before response.completed"
+        ),
+        "incomplete chunked read",
+        "peer closed connection without sending complete message body",
+        "connection closed unexpectedly",
+    ):
+        assert is_transient_model_error(RuntimeError(stream_msg)) is True, stream_msg
+
+    assert is_transient_model_error(RuntimeError("insufficient_quota: stream closed")) is False
+
     pol_err = RuntimeError("Blocked by content_policy_violation")
     assert is_content_policy_error(pol_err) is True
     rewritten = rewrite_history_neutral_framing(

@@ -366,6 +366,65 @@ async def test_factory_role_and_apply_patch_adaptation(tmp_path) -> None:
         assert expected_hint in bad_out.lower()
     assert (scratch_dir / ".git" / "config").read_text(encoding="utf-8") == "[core]\n"
     assert outside_file.read_text(encoding="utf-8") == "SECRET = 1\n"
+
+    # Strict Docker-like manifest guard: session.read/write/mkdir reject any path outside
+    # /workspace, proving ScratchApplyPatchEditor never depends on manifest-scoped file I/O.
+    class _StrictManifestScratchSession(_RealScratchSession):
+        async def mkdir(self, path: Path, *, parents: bool = False, user: Any = None) -> None:
+            raise AssertionError(f"manifest path must be relative: {path}")
+
+        async def read(self, path: Path, *, user: Any = None) -> io.IOBase:
+            raise AssertionError(f"manifest path must be relative: {path}")
+
+        async def write(self, path: Path, data: io.IOBase, *, user: Any = None) -> None:
+            raise AssertionError(f"manifest path must be relative: {path}")
+
+    strict_session = _StrictManifestScratchSession(scratch_dir)
+    strict_cap = ScratchApplyPatchCapability(scratch_root=str(scratch_dir))
+    strict_cap = strict_cap.clone()
+    strict_cap.bind(strict_session)
+    strict_patch = next(t for t in strict_cap.tools() if t.name == "apply_patch")
+
+    # Executable bit and literal /workspace / /tmp/synapse-scratch text survive updates + moves,
+    # and payloads >48KB base64 traverse the chunked staging path cleanly.
+    res_add_script = await strict_patch.on_invoke_tool(
+        tctx,
+        (
+            "*** Begin Patch\n*** Add File: scripts/check.sh\n"
+            "+#!/bin/sh\n+echo /workspace\n*** End Patch"
+        ),
+    )
+    assert "Created scripts/check.sh" in res_add_script
+    script_file = scratch_dir / "scripts" / "check.sh"
+    script_file.chmod(0o755)
+    assert (script_file.stat().st_mode & 0o777) == 0o755
+
+    res_upd_script = await strict_patch.on_invoke_tool(
+        tctx,
+        (
+            "*** Begin Patch\n*** Update File: scripts/check.sh\n"
+            "@@ -1,2 +1,2 @@\n #!/bin/sh\n-echo /workspace\n"
+            "+echo /tmp/synapse-scratch\n*** End Patch"
+        ),
+    )
+    assert "Updated scripts/check.sh" in res_upd_script
+    assert script_file.read_text(encoding="utf-8") == "#!/bin/sh\necho /tmp/synapse-scratch"
+    assert (script_file.stat().st_mode & 0o777) == 0o755
+
+    large_lines = "\n".join(f"+LINE_{idx:05d} = '{'x' * 32}'" for idx in range(3_500))
+    res_big = await strict_patch.on_invoke_tool(
+        tctx,
+        f"*** Begin Patch\n*** Add File: big_data.py\n{large_lines}\n*** End Patch",
+    )
+    assert "Created big_data.py" in res_big
+    assert (scratch_dir / "big_data.py").stat().st_size > 140_000
+    assert not any(p.name.startswith(".synapse-patch-") for p in scratch_dir.iterdir())
+    res_del_big = await strict_patch.on_invoke_tool(
+        tctx,
+        "*** Begin Patch\n*** Delete File: big_data.py\n*** End Patch",
+    )
+    assert "Deleted big_data.py" in res_del_big
+
     assert ContextSettings().microcompact_enabled is True
 
 

@@ -533,6 +533,29 @@ RUN set -eux; \
     chmod -R g=u /home/pentester /app/certs; \
     chmod -R g+rwX /workspace
 
+# Install managed Chromium offline policy, neutralize Debian phone-home hooks
+# (/etc/chromium.d/apikeys, /etc/chromium.d/extensions), and install an offline
+# flag hook (/etc/chromium.d/synapse-offline) so agent-browser emits zero
+# extraneous googleapis/accounts/clients2/duckduckgo background egress blocks.
+COPY containers/chromium-offline-policy.json /etc/chromium/policies/managed/synapse-offline.json
+RUN set -eux; \
+    chmod 0755 /etc/chromium /etc/chromium/policies /etc/chromium/policies/managed; \
+    chmod 0644 /etc/chromium/policies/managed/synapse-offline.json; \
+    jq -e . /etc/chromium/policies/managed/synapse-offline.json >/dev/null; \
+    for hook in /etc/chromium.d/apikeys /etc/chromium.d/extensions; do \
+        if [ -f "$hook" ]; then \
+            printf '# Disabled by SYNAPSE sandbox image build\n' > "$hook"; \
+            chmod 0644 "$hook"; \
+        fi; \
+    done; \
+    mkdir -p /etc/chromium.d; \
+    printf '%s\n' \
+        '# Suppress Chromium background component-updater and Gaia profile calls in sandbox' \
+        'export CHROMIUM_FLAGS="$CHROMIUM_FLAGS --disable-component-extensions-with-background-pages --disable-extensions --component-updater=url-source=http://127.0.0.1:1/update --gaia-url=http://127.0.0.1:1"' \
+        > /etc/chromium.d/synapse-offline; \
+    chmod 0644 /etc/chromium.d/synapse-offline; \
+    sh -n /etc/chromium.d/synapse-offline
+
 COPY containers/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 RUN chmod +x /usr/local/bin/docker-entrypoint.sh
 

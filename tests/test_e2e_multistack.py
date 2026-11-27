@@ -471,3 +471,106 @@ async def test_e2e_live_docker_caido_multistack_zero_leaks(tmp_path: Path) -> No
     finally:
         after_ids = _docker_containers_for_image()
         assert after_ids == before_ids
+
+
+@pytest.mark.docker
+async def test_docker_scratch_apply_patch_isolated_from_workspace(tmp_path: Path) -> None:
+    if not _docker_and_image_ready() and os.environ.get("SYNAPSE_REQUIRE_DOCKER") != "1":
+        pytest.skip("Docker or synapse-sandbox:latest image unavailable in current environment")
+
+    from agents.tool_context import ToolContext
+
+    from synapse.agent.scratch_patch import ScratchApplyPatchCapability
+    from synapse.config.settings import RuntimeSettings
+    from synapse.remediation.scratch import capture_scratch_diff, prepare_scratch_workspace
+
+    repo, filename, _ = _create_git_stack_repo(tmp_path, "python")
+    orig_app_py = (repo / filename).read_text(encoding="utf-8")
+    before_ids = _docker_containers_for_image()
+    scan_id = f"patch-docker-{os.getpid()}"
+    cfg = Settings(runtime=RuntimeSettings(network_policy="offline"))
+    bundle: dict[str, Any] | None = None
+
+    try:
+        bundle = await session_manager.create_or_reuse(
+            scan_id,
+            image="synapse-sandbox:latest",
+            local_sources=[
+                {"source_path": str(repo), "workspace_subdir": repo.name, "read_only": True}
+            ],
+            settings=cfg,
+            targets=[],
+        )
+        session = bundle["session"]
+        scratch_info = await prepare_scratch_workspace(
+            session, report_id="vuln-0001", workspace_subdir=repo.name
+        )
+        cap = ScratchApplyPatchCapability(scratch_root=scratch_info.scratch_dir).clone()
+        cap.bind(session)
+        patch_tool = next(t for t in cap.tools() if t.name == "apply_patch")
+        tctx: ToolContext[Any] = ToolContext(
+            context={},
+            tool_name="apply_patch",
+            tool_call_id="docker-patch-1",
+            tool_arguments="{}",
+        )
+
+        add_out = await patch_tool.on_invoke_tool(
+            tctx,
+            (
+                "*** Begin Patch\n*** Add File: helpers/guard.py\n"
+                "+def check(a, b):\n+    return a == b\n*** End Patch"
+            ),
+        )
+        assert add_out == "Created helpers/guard.py", add_out
+
+        upd_out = await patch_tool.on_invoke_tool(
+            tctx,
+            (
+                "*** Begin Patch\n*** Update File: app.py\n"
+                "@@ -1,2 +1,2 @@\n def authorize(user_id: str, owner_id: str) -> bool:\n"
+                "-    return True\n+    return user_id == owner_id\n*** End Patch"
+            ),
+        )
+        assert upd_out == "Updated app.py", upd_out
+
+        mov_out = await patch_tool.on_invoke_tool(
+            tctx,
+            (
+                "*** Begin Patch\n*** Update File: helpers/guard.py\n"
+                "*** Move to: helpers/auth_guard.py\n"
+                "@@ -1,2 +1,2 @@\n def check(a, b):\n"
+                "-    return a == b\n+    return bool(a and a == b)\n"
+                "*** End Patch"
+            ),
+        )
+        assert "Moved helpers/guard.py to helpers/auth_guard.py" in mov_out, mov_out
+
+        del_out = await patch_tool.on_invoke_tool(
+            tctx,
+            "*** Begin Patch\n*** Delete File: helpers/auth_guard.py\n*** End Patch",
+        )
+        assert del_out == "Deleted helpers/auth_guard.py", del_out
+
+        esc_out = await patch_tool.on_invoke_tool(
+            tctx,
+            json.dumps(
+                {
+                    "type": "update_file",
+                    "path": f"/workspace/{repo.name}/app.py",
+                    "diff": "+x\n",
+                }
+            ),
+        )
+        assert esc_out.startswith("apply_patch error:")
+
+        capture = await capture_scratch_diff(session, scratch_info)
+        assert "app.py" in capture.changed_files
+        assert "user_id == owner_id" in capture.unified_diff
+        assert not capture.workspace_dirty_delta
+        assert (repo / filename).read_text(encoding="utf-8") == orig_app_py
+    finally:
+        if bundle is not None:
+            await session_manager.cleanup(scan_id)
+
+    assert _docker_containers_for_image() == before_ids

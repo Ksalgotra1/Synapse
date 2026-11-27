@@ -1,0 +1,22 @@
+{
+  "AutofillAddressEnabled": false,
+  "AutofillCreditCardEnabled": false,
+  "BoundSessionCredentialsEnabled": false,
+  "BrowserNetworkTimeQueriesEnabled": false,
+  "BrowserSignin": 0,
+  "ChromeVariations": 2,
+  "ComponentUpdatesEnabled": false,
+  "DefaultSearchProviderEnabled": false,
+  "ExtensionInstallBlocklist": ["*"],
+  "GenAILocalFoundationalModelSettings": 1,
+  "HomepageLocation": "about:blank",
+  "MetricsReportingEnabled": false,
+  "NetworkPredictionOptions": 2,
+  "RestoreOnStartup": 4,
+  "RestoreOnStartupURLs": ["about:blank"],
+  "SafeBrowsingProtectionLevel": 0,
+  "SearchSuggestEnabled": false,
+  "SigninInterceptionEnabled": false,
+  "SyncDisabled": true,
+  "UrlKeyedAnonymizedDataCollectionEnabled": false
+}

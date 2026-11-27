@@ -689,6 +689,18 @@ echo "BROWSER_JS_RES=${JS_RES}"
 
         drained = await egress_client.drain_blocked()
         assert not any("target.local" in str(ev.get("host")) for ev in drained), drained
+        noise_hosts = (
+            "googleapis.com",
+            "accounts.google.com",
+            "clients2.google.com",
+            "start.duckduckgo.com",
+        )
+        chromium_noise = [
+            ev
+            for ev in drained
+            if any(marker in str(ev.get("host") or "") for marker in noise_hosts)
+        ]
+        assert not chromium_noise, f"Unexpected Chromium phone-home egress blocks: {chromium_noise}"
     finally:
         if bundle is not None:
             await session_manager.cleanup(scan_id)

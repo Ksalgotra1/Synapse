@@ -1355,6 +1355,15 @@ def test_mend_gate_isolation_and_secret_redaction_rules() -> None:
     assert "pr_title" in mend_agent.instructions
     assert "pr_body" in mend_agent.instructions
     assert "asserted the\n  vulnerable behavior" in fix_ver_body
+    _, fix_ver_isolated = load_skill_content(
+        "analysis/fix_verification",
+        "MEND",
+        tool_flags={"agent_graph_tools": False, "report_update_tools": False},
+    )
+    assert "Harness-Managed `GATE` Handoff" in fix_ver_isolated
+    assert "Harness-Managed `GATE` Handoff" in mend_agent.instructions
+    assert "automatically" in fix_ver_isolated
+    assert "never** revert your scratch edits" in fix_ver_isolated
 
     _, sev_body = load_skill_content("analysis/severity_calibration", "BREACH")
     assert "## Low (CVSS 0.1-3.9)" in sev_body
@@ -1363,10 +1372,22 @@ def test_mend_gate_isolation_and_secret_redaction_rules() -> None:
     _, ab_body = load_skill_content("tooling/agent_browser", "BREACH")
     assert "Evidence Capture & Reporting Closure" in ab_body
 
-    dockerfile_text = (Path(__file__).resolve().parents[1] / "containers" / "Dockerfile").read_text(
-        encoding="utf-8"
-    )
+    repo_root = Path(__file__).resolve().parents[1]
+    dockerfile_text = (repo_root / "containers" / "Dockerfile").read_text(encoding="utf-8")
     assert "--disable-background-networking" in dockerfile_text
+    assert (
+        "COPY containers/chromium-offline-policy.json "
+        "/etc/chromium/policies/managed/synapse-offline.json"
+    ) in dockerfile_text
+    assert "/etc/chromium.d/synapse-offline" in dockerfile_text
+    policy_doc = json.loads(
+        (repo_root / "containers" / "chromium-offline-policy.json").read_text(encoding="utf-8")
+    )
+    assert policy_doc["BrowserSignin"] == 0
+    assert policy_doc["BrowserNetworkTimeQueriesEnabled"] is False
+    assert policy_doc["GenAILocalFoundationalModelSettings"] == 1
+    assert policy_doc["SyncDisabled"] is True
+    assert policy_doc["HomepageLocation"] == "about:blank"
     args_match = re.search(r'ENV AGENT_BROWSER_ARGS="([^"]+)"', dockerfile_text)
     assert args_match is not None
     browser_tokens = [tok.strip() for tok in args_match.group(1).split(",") if tok.strip()]

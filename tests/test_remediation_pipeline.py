@@ -2040,7 +2040,15 @@ async def test_mend_apply_patch_scratch_flow_verified_by_gate(tmp_path: Path) ->
             ],
         )
 
-    model = _RoleTurnModel(_patch_handler)
+    mend_prompts: list[str] = []
+    orig_patch_handler = _patch_handler
+
+    def _recording_handler(agent_name: str, turn: int, user_input: Any) -> list[Any]:
+        if agent_name.startswith("MEND"):
+            mend_prompts.append(str(user_input))
+        return orig_patch_handler(agent_name, turn, user_input)
+
+    model = _RoleTurnModel(_recording_handler)
     res = await remediate_finding(
         "vuln-0001",
         report_state=state,
@@ -2056,6 +2064,8 @@ async def test_mend_apply_patch_scratch_flow_verified_by_gate(tmp_path: Path) ->
         tools for name, tools in model.tools_by_agent.items() if name.startswith("MEND")
     )
     assert "apply_patch" in mend_tools
+    assert mend_prompts and "automatically invokes" in mend_prompts[0]
+    assert "keep your edits intact in scratch" in mend_prompts[0]
     assert res.approved is True
     assert bool(res.diff_sha256) and "app.py" in (res.scope or "")
     assert (repo / "app.py").read_text(encoding="utf-8") == original_src
