@@ -204,7 +204,10 @@ def build_mend_prompt(
             "repo-relative commands actually run plus an honest one-line CI note for unexecuted "
             "checks). Strictly NEVER mention `MEND`, `GATE`, `BREACH`, `CORE`, `SYNAPSE`, "
             "finding IDs (`vuln-...`), `diff_sha256`, scratch paths, or `/tmp/...` paths in "
-            "`pr_title` or `pr_body`."
+            "`pr_title` or `pr_body`. "
+            "Immediately after `agent_finish`, the remediation harness automatically invokes "
+            "an independent read-only `GATE` reviewer on your scratch diff — keep your edits "
+            "intact in scratch and always supply `pr_title` and `pr_body`."
         ),
     ]
     if env_block:

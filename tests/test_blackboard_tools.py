@@ -149,6 +149,114 @@ async def test_threat_model_lifecycle_and_amendment_folding(tmp_path: Path) -> N
 
 
 @pytest.mark.asyncio
+async def test_threat_model_composite_resolution_discovery_and_isolation(tmp_path: Path) -> None:
+    store = ThreatModelStore(tmp_path)
+    core_ctx = _tool_ctx(
+        {
+            "run_dir": str(tmp_path),
+            "agent_id": "core",
+            "agent_name": "SYNAPSE Core",
+            "role": "CORE",
+            "threat_model_store": store,
+        }
+    )
+    breach_ctx = _tool_ctx(
+        {
+            "run_dir": str(tmp_path),
+            "agent_id": "breach-1",
+            "agent_name": "BREACH Browser",
+            "role": "BREACH",
+            "threat_model_store": store,
+        }
+    )
+
+    empty_get = json.loads(await get_threat_model.on_invoke_tool(breach_ctx, "{}"))
+    assert empty_get["success"] is True
+    assert empty_get["exists"] is False
+    assert empty_get["available_targets"] == []
+
+    canonical_key = "/workspace/webapp + http://host.docker.internal:3000"
+    await save_threat_model.on_invoke_tool(
+        core_ctx,
+        json.dumps({"target": canonical_key, "content": "# Hybrid Surface\n- SPA + API"}),
+    )
+
+    for variant in (
+        "http://host.docker.internal:3000",
+        "http://host.docker.internal:3000/",
+        "http://host.docker.internal:3000 Web SPA",
+        "/workspace/webapp",
+        "http://host.docker.internal:3000 /workspace/webapp",
+    ):
+        hit = json.loads(
+            await get_threat_model.on_invoke_tool(breach_ctx, json.dumps({"target": variant}))
+        )
+        assert hit["exists"] is True, variant
+        assert hit["target"] == canonical_key
+        assert hit["requested_target"] == variant
+        assert hit["available_targets"] == [canonical_key]
+
+    omitted = json.loads(await get_threat_model.on_invoke_tool(breach_ctx, "{}"))
+    assert omitted["exists"] is True
+    assert omitted["target"] == canonical_key
+
+    # Unrelated target or prefix lookalike must NEVER match another target's model.
+    for unrelated in (
+        "https://other.example:8443",
+        "http://host.docker.internal:3000.evil.com",
+    ):
+        miss = json.loads(
+            await get_threat_model.on_invoke_tool(breach_ctx, json.dumps({"target": unrelated}))
+        )
+        assert miss["exists"] is False, unrelated
+        assert miss["available_targets"] == [canonical_key]
+
+    # Child amend via bare URL lands on CORE's canonical key rather than creating an orphan.
+    amended = json.loads(
+        await amend_threat_model.on_invoke_tool(
+            breach_ctx,
+            json.dumps(
+                {
+                    "target": "http://host.docker.internal:3000",
+                    "addendum": "DOM XSS sink verified",
+                }
+            ),
+        )
+    )
+    assert amended["success"] is True
+    assert amended["target"] == canonical_key
+    assert amended["total_amendments"] == 1
+    assert list(store.all_models().keys()) == [canonical_key]
+
+    # Saving under an overlapping variant still succeeds (non-blocking) and warns cleanly.
+    forked = json.loads(
+        await save_threat_model.on_invoke_tool(
+            breach_ctx,
+            json.dumps(
+                {
+                    "target": "http://host.docker.internal:3000 (fork)",
+                    "content": "# Forked notes",
+                }
+            ),
+        )
+    )
+    assert forked["success"] is True
+    assert forked.get("warnings")
+
+    # Multi-model store refuses ambiguous match on shared token and lists available_targets.
+    ambig = json.loads(
+        await get_threat_model.on_invoke_tool(
+            breach_ctx, json.dumps({"target": "http://host.docker.internal:3000"})
+        )
+    )
+    assert ambig["exists"] is False
+    assert len(ambig["available_targets"]) == 2
+    multi_omitted = json.loads(await get_threat_model.on_invoke_tool(breach_ctx, "{}"))
+    assert multi_omitted["exists"] is True
+    assert len(multi_omitted["models"]) == 2
+
+
+@pytest.mark.asyncio
 async def test_notes_todos_isolation_and_immutable_coverage_history(tmp_path: Path) -> None:
     notes_store = NotesStore(tmp_path)
     todos_store = TodosStore(tmp_path)
