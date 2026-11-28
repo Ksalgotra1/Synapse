@@ -1112,3 +1112,132 @@ async def test_tui_refresh_live_caido_unwraps_request_node_and_flat_fallback(
         "/health",
         "204",
     )
+
+
+_ADVERSARIAL_MARKUP = "/rest/order-history[/orders]; [bold]x[/bogus] [red"
+
+
+async def test_tui_adversarial_rich_markup_never_crashes(tmp_path: Path) -> None:
+    """Agent- and target-controlled text with stray Rich tags must render literally."""
+    from rich.text import Text
+
+    bad = _ADVERSARIAL_MARKUP
+    run_dir = tmp_path / "run-markup"
+    _seed_rich_run_dir(run_dir)
+    atomic_write_json(
+        run_dir / "state" / "agents.json",
+        {
+            "run_id": run_dir.name,
+            "agents": [
+                {
+                    "agent_id": "core-root",
+                    "name": "SYNAPSE Core",
+                    "role": "CORE",
+                    "parent_id": None,
+                    "depth": 0,
+                    "skills": [],
+                    "status": "completed",
+                },
+                {
+                    "agent_id": "breach-01",
+                    "name": f"Hunter {bad}",
+                    "role": "BREACH",
+                    "parent_id": "core-root",
+                    "depth": 1,
+                    "skills": [f"vulnerabilities/{bad}"],
+                    "status": "completed",
+                },
+            ],
+        },
+    )
+    atomic_write_json(
+        run_dir / "state" / "coverage.json",
+        [
+            {
+                "coverage_id": "cov-[/x]",
+                "surface": bad,
+                "outcome": "[/bad]reported",
+                "report_id": "vuln-[/z]",
+            }
+        ],
+    )
+    atomic_write_json(
+        run_dir / "state" / "gate_verdicts.json",
+        {"vuln-0001": {"decision": "[/bogus]withhold", "diff_sha256": "a" * 64, "reason": bad}},
+    )
+    atomic_write_json(
+        run_dir / "vulnerabilities.json",
+        [
+            {
+                "report_id": "vuln-0001",
+                "title": bad,
+                "severity": "critical",
+                "endpoint": bad,
+                "gate_approved": False,
+            }
+        ],
+    )
+    bus = MissionEventBus(run_dir, run_id=run_dir.name)
+    bus.emit(
+        "user_input_requested",
+        agent_id="breach-01",
+        agent_name=f"Hunter {bad}",
+        role="BREACH",
+        data={"prompt": bad, "reason": bad},
+    )
+    bus.emit(
+        "tool_call",
+        agent_id="breach-01",
+        agent_name=f"Hunter {bad}",
+        role="BREACH",
+        data={"tool_name": "exec_command", "arguments": {"cmd": f"curl {bad}"}},
+    )
+    bus.emit(
+        "finding_reported",
+        agent_id="breach-01",
+        agent_name=f"Hunter {bad}",
+        role="BREACH",
+        data={"report_id": "vuln-0001", "title": bad, "severity": "critical"},
+    )
+    bus.close()
+
+    app = SynapseTUIApp(run_dir=run_dir, animate_banner=False)
+    async with app.run_test(size=(140, 42)) as pilot:
+        await pilot.pause(0.2)
+
+        findings = app.query_one("#findings-table", DataTable)
+        row = findings.get_row("vuln-0001")
+        assert Text.from_markup(row[2]).plain == bad[:36]
+        assert Text.from_markup(row[3]).plain == "[/bogus]withhold"
+
+        coverage = app.query_one("#coverage-table", DataTable)
+        cov_row = coverage.get_row_at(0)
+        assert Text.from_markup(cov_row[0]).plain == "cov-[/x]"
+        assert Text.from_markup(cov_row[1]).plain == "[/bad]reported"
+        assert Text.from_markup(cov_row[2]).plain == bad[:36]
+        assert Text.from_markup(cov_row[3]).plain == "vuln-[/z]"
+
+        banner = app.query_one("#user-prompt-banner", Static)
+        assert banner.has_class("active")
+
+        tree = app.query_one("#agent-tree", Tree)
+        tree.select_node(tree.root.children[0].children[0])
+        await pilot.pause(0.1)
+
+        for key in ("v", "1", "2", "3", "4", "5", "v"):
+            await pilot.press(key)
+            await pilot.pause(0.05)
+
+        app.open_finding_modal("vuln-0001")
+        await pilot.pause(0.25)
+        assert isinstance(app.screen, FindingDetailModal)
+        await pilot.press("escape")
+        await pilot.pause(0.05)
+
+        await pilot.press("1")
+        await pilot.press("p")
+        await pilot.pause(0.05)
+        assert isinstance(app.screen, PRPublishModal)
+        await pilot.press("escape")
+        await pilot.pause(0.1)
+        assert app.is_running
