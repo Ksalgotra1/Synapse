@@ -12,8 +12,10 @@ import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
+from rich.text import Text
 
 from synapse.cli.renderer import RichMissionRenderer
 from synapse.config.loader import load_settings
@@ -73,10 +75,10 @@ def prompt_post_scan_remediation(
         by_lower[rid.lower()] = rid
         surface = str(item.get("endpoint") or item.get("manifest_path") or "")
         table.add_row(
-            rid,
-            str(item.get("severity") or "").upper(),
-            str(item.get("title") or ""),
-            surface,
+            Text(rid),
+            Text(str(item.get("severity") or "").upper()),
+            Text(str(item.get("title") or "")),
+            Text(surface),
         )
     console.print(table)
     try:
@@ -93,7 +95,7 @@ def prompt_post_scan_remediation(
     for tok in parse_finding_ids([raw_reply]):
         canonical = by_lower.get(tok.lower())
         if canonical is None:
-            console.print(f"[yellow]Ignoring unknown finding ID {tok!r}.[/yellow]")
+            console.print(f"[yellow]Ignoring unknown finding ID {escape(repr(tok))}.[/yellow]")
         elif canonical not in chosen:
             chosen.append(canonical)
     return chosen
@@ -117,7 +119,7 @@ def print_remediation_summary(
         verdict_txt = (
             "[bold green]APPROVE[/bold green]"
             if res.approved
-            else f"[bold red]{res.decision.upper()}[/bold red]"
+            else f"[bold red]{escape(res.decision.upper())}[/bold red]"
         )
         pr_col = str(res.patch_path) if res.patch_path else (res.reason[:70] if res.reason else "-")
         if pr_outcomes and res.report_id in pr_outcomes:
@@ -130,11 +132,11 @@ def print_remediation_summary(
             else:
                 pr_col = f"staged {outcome.branch_name} -> {outcome.proposal_md_path.name}"
         table.add_row(
-            res.report_id,
+            Text(res.report_id),
             verdict_txt,
             str(len(res.attempts)),
             res.diff_sha256[:12] if res.diff_sha256 else "-",
-            pr_col,
+            Text(pr_col),
         )
     console.print(table)
 
@@ -176,7 +178,8 @@ async def _maybe_stage_or_publish_prs(
                     report_id=res.report_id,
                 )
         except Exception as exc:  # noqa: BLE001
-            console.print(f"[yellow]PR preparation skipped for {res.report_id}: {exc}[/yellow]")
+            detail = escape(f"{res.report_id}: {exc}")
+            console.print(f"[yellow]PR preparation skipped for {detail}[/yellow]")
     return outcomes
 
 
@@ -257,7 +260,8 @@ def _select_findings_for_command(
     if explicit_ids:
         unknown = [fid for fid in explicit_ids if fid not in set(all_ids)]
         if unknown:
-            console.print(f"[bold red]Unknown finding IDs:[/bold red] {', '.join(unknown)}")
+            joined = escape(", ".join(unknown))
+            console.print(f"[bold red]Unknown finding IDs:[/bold red] {joined}")
             return [], 1
         return explicit_ids, None
     if select_all or not (console.is_terminal and sys.stdin.isatty()):
@@ -289,7 +293,7 @@ async def run_remediate_command(args: argparse.Namespace, console: Console) -> i
     probe_state = ReportState.from_run_dir(run_dir)
     findings = probe_state.list_findings()
     if not findings:
-        console.print(f"[yellow]No findings present in {run_dir}.[/yellow]")
+        console.print(f"[yellow]No findings present in {escape(str(run_dir))}.[/yellow]")
         return 0
 
     selected, early_code = _select_findings_for_command(
@@ -398,14 +402,20 @@ async def run_pr_command(args: argparse.Namespace, console: Console) -> int:
             )
             if pub.blocked_by_policy:
                 console.print(
-                    Panel(pub.message, title="SECURITY.md Policy Guard", border_style="yellow")
+                    Panel(
+                        Text(pub.message),
+                        title="SECURITY.md Policy Guard",
+                        border_style="yellow",
+                    )
                 )
                 return 1
             console.print(
                 Panel(
-                    f"Branch: {pub.staged.branch_name}\nCommit: {pub.staged.commit_sha}\n"
-                    f"URL: {pub.pr_url}\nProposal: {pub.staged.proposal_md_path}",
-                    title=f"Published PR #{pub.pr_number}",
+                    Text(
+                        f"Branch: {pub.staged.branch_name}\nCommit: {pub.staged.commit_sha}\n"
+                        f"URL: {pub.pr_url}\nProposal: {pub.staged.proposal_md_path}"
+                    ),
+                    title=Text(f"Published PR #{pub.pr_number}"),
                     border_style="green",
                 )
             )
@@ -435,10 +445,12 @@ async def run_pr_command(args: argparse.Namespace, console: Console) -> int:
         )
         console.print(
             Panel(
-                f"Branch: {staged.branch_name}\nBase: {staged.base_branch}\n"
-                f"Commit: {staged.commit_sha}\nSHA-256: {staged.patch_sha256}\n"
-                f"Proposal: {staged.proposal_md_path}{policy_note}",
-                title=f"Staged Per-Exploit Fix Branch ({staged.report_id})",
+                Text(
+                    f"Branch: {staged.branch_name}\nBase: {staged.base_branch}\n"
+                    f"Commit: {staged.commit_sha}\nSHA-256: {staged.patch_sha256}\n"
+                    f"Proposal: {staged.proposal_md_path}{policy_note}"
+                ),
+                title=Text(f"Staged Per-Exploit Fix Branch ({staged.report_id})"),
                 border_style="cyan",
             )
         )

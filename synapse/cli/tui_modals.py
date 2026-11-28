@@ -156,7 +156,7 @@ class FindingDetailModal(ModalScreen[str | None]):
         diff_text = self._resolve_diff_text()
         with Vertical(id="finding-modal-card"):
             yield Static(header_txt, id="finding-modal-header")
-            yield Static(meta_txt, id="finding-modal-meta")
+            yield Static(meta_txt, id="finding-modal-meta", markup=False)
             with VerticalScroll(id="finding-modal-scroll"):
                 yield Markdown("\n".join(md_sections))
                 if diff_text:
@@ -165,7 +165,11 @@ class FindingDetailModal(ModalScreen[str | None]):
                 (self.gate_verdict or {}).get("reason")
                 or "Run [r] MEND <-> GATE to generate and verify an isolated scratch patch."
             )
-            yield Static(f"Verification: {str(gov_msg)[:180]}", id="finding-modal-governance")
+            yield Static(
+                f"Verification: {str(gov_msg)[:180]}",
+                id="finding-modal-governance",
+                markup=False,
+            )
             with Horizontal(id="finding-modal-actions"):
                 yield Button("[r] Remediate MEND <-> GATE", id="btn-remediate")
                 yield Button("[p] Publish GitHub PR", id="btn-pr", variant="primary")
@@ -253,12 +257,17 @@ class PRPublishModal(ModalScreen[dict[str, Any] | None]):
 
     def compose(self) -> ComposeResult:
         with Vertical(id="pr-modal-card"):
-            yield Label(f"Per-Exploit Branch & PR \u2014 {self.report_id}", classes="modal-title")
+            yield Label(
+                f"Per-Exploit Branch & PR \u2014 {self.report_id}",
+                classes="modal-title",
+                markup=False,
+            )
             yield Static(
                 f"Finding: {self.finding_title}\n"
                 f"Branch:  {self.branch_name}\n"
                 f"GATE SHA-256: {self.diff_sha256[:16] or '-'}",
                 id="pr-modal-info",
+                markup=False,
             )
             with Horizontal(id="pr-modal-actions"):
                 yield Button("Stage Local Branch", id="btn-stage")

@@ -1265,3 +1265,56 @@ def test_cli_resume_parsing_validation_and_param_resolution(tmp_path: Path) -> N
     assert params["max_agents"] == 4
     assert params["max_concurrency"] == 2
     assert params["disable_dedupe"] is True
+
+
+def test_cli_renderer_and_remediation_tables_escape_untrusted_markup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from synapse.cli.remediate import print_remediation_summary, prompt_post_scan_remediation
+    from synapse.remediation.pipeline import RemediationResult
+
+    bad = "/rest/order-history[/orders]; [bold]x[/bogus] [red"
+    bus = MissionEventBus(tmp_path / "run_markup", run_id="markup")
+    bus.emit(
+        "tool_call",
+        agent_id="breach-01",
+        agent_name=f"Hunter {bad}",
+        role="BREACH",
+        data={"tool_name": "think", "arguments": {"thought": f"probe {bad}"}},
+    )
+    bus.close()
+
+    buf = io.StringIO()
+    console = Console(file=buf, force_terminal=False, width=300)
+    replay_events_file(bus.events_path, verbose=True, console=console)
+    assert f"[BREACH | Hunter {bad}]" in buf.getvalue()
+
+    buf = io.StringIO()
+    console = Console(file=buf, force_terminal=False, width=300)
+    result = RemediationResult(
+        report_id="vuln-[/x]",
+        approved=False,
+        decision="withhold",
+        diff_sha256="",
+        patch_path=None,
+        metadata_path=None,
+        attempts=[],
+        reason=bad,
+        scope="",
+        reviewer_agent_id=None,
+        cost_usd=0.0,
+    )
+    print_remediation_summary(console, [result])
+    rendered = buf.getvalue()
+    assert "vuln-[/x]" in rendered
+    assert bad[:70] in rendered
+
+    buf = io.StringIO()
+    console = Console(file=buf, force_terminal=False, width=300)
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "none")
+    chosen = prompt_post_scan_remediation(
+        console,
+        [{"report_id": "vuln-[/x]", "severity": "high", "title": bad, "endpoint": bad}],
+    )
+    assert chosen == []
+    assert buf.getvalue().count(bad) >= 2

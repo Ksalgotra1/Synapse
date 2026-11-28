@@ -182,7 +182,7 @@ class RichMissionRenderer:
             if self.verbose
             else _preview_lines(cleaned, max_lines=max_lines, from_tail=True)
         )
-        title = f"🧠 Thinking [{role} | {agent_name or agent_id}]"
+        title = Text(f"🧠 Thinking [{role} | {agent_name or agent_id}]")
         panel = Panel(
             Text(shown, style="dim italic"),
             title=title,
@@ -221,7 +221,7 @@ class RichMissionRenderer:
         shown = cleaned if self.verbose else _preview_lines(cleaned, max_lines=max_lines)
         panel = Panel(
             Text(shown, style="dim italic"),
-            title=f"🧠 Thinking [{event.role} | {event.agent_name or event.agent_id}]",
+            title=Text(f"🧠 Thinking [{event.role} | {event.agent_name or event.agent_id}]"),
             title_align="left",
             border_style="bright_black",
             padding=(0, 1),
