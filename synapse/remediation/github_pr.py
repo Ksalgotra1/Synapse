@@ -509,6 +509,7 @@ def _commit_patch_in_worktree(
     finding: dict[str, Any],
     pr_title: str,
     pr_body: str,
+    requires_dco_signoff: bool = False,
 ) -> tuple[bool, str, str]:
     tmp_wt = Path(tempfile.mkdtemp(prefix=f"synapse-pr-{safe_id}-"))
     try:
@@ -550,16 +551,11 @@ def _commit_patch_in_worktree(
             commit_lines.extend(["", summary_para])
         commit_msg = "\n".join(commit_lines)
         author_args = _git_author_args(tmp_wt)
-        _run_git(
-            tmp_wt,
-            [
-                *author_args,
-                "commit",
-                "--no-gpg-sign",
-                "-m",
-                commit_msg,
-            ],
-        )
+        commit_cmd = [*author_args, "commit", "--no-gpg-sign"]
+        if requires_dco_signoff:
+            commit_cmd.append("--signoff")
+        commit_cmd.extend(["-m", commit_msg])
+        _run_git(tmp_wt, commit_cmd)
         commit_sha = _run_git(tmp_wt, ["rev-parse", "--verify", "HEAD"]).stdout.decode().strip()
         return (not exact_base), staged_sha, commit_sha
     finally:
@@ -595,6 +591,7 @@ def _staged_proposal_meta(staged: PRStageResult) -> dict[str, Any]:
             if staged.governance.contributing_path
             else None
         ),
+        "requires_dco_signoff": staged.governance.requires_dco_signoff,
         "changed_files": list(staged.changed_files),
     }
 
@@ -680,6 +677,7 @@ def stage_fix_branch_and_proposal(
         finding=finding,
         pr_title=pr_title,
         pr_body=pr_body,
+        requires_dco_signoff=governance.requires_dco_signoff,
     )
     proposals_dir = report_state.run_dir / "pr_proposals"
     proposal_md_path = proposals_dir / f"{safe_id}.md"

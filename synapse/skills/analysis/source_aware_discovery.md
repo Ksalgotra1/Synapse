@@ -107,8 +107,11 @@ destination-selection lines candidate-visible.
 
 **Static-file and resource serving.** The candidate is the line that
 decides whether an attacker-chosen path is allowed: the allowlist, the
-matcher, the canonicalization, the URL decode, the resource selection. Do
-not substitute a safer sibling handler for the vulnerable legacy one.
+matcher, the canonicalization, the URL decode, the resource selection, and
+directory/index exposure. Test **both** direct unauthenticated access/listing
+of exposed keys, logs, backups, and dotfiles **and** extension/null-byte/encoding
+bypasses (not solely `../` path traversal), and do not substitute a safer
+sibling handler for the vulnerable legacy one.
 
 **Outbound requests.** For URL importers, webhook and callback clients,
 preview/render fetchers, `downloadFrom`-style helpers, and

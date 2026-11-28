@@ -1,6 +1,7 @@
 {
   "AutofillAddressEnabled": false,
   "AutofillCreditCardEnabled": false,
+  "BackgroundModeEnabled": false,
   "BoundSessionCredentialsEnabled": false,
   "BrowserNetworkTimeQueriesEnabled": false,
   "BrowserSignin": 0,
@@ -17,6 +18,7 @@
   "SafeBrowsingProtectionLevel": 0,
   "SearchSuggestEnabled": false,
   "SigninInterceptionEnabled": false,
+  "SpellCheckServiceEnabled": false,
   "SyncDisabled": true,
   "UrlKeyedAnonymizedDataCollectionEnabled": false
 }

@@ -378,7 +378,10 @@ class RemediationSettings(BaseSettings):
 
     auto_remediate: bool = Field(default=False, alias="SYNAPSE_AUTO_REMEDIATE")
     auto_pr: bool = Field(default=False, alias="SYNAPSE_AUTO_PR")
-    max_gate_retries: int = Field(default=1, ge=0, le=5, alias="SYNAPSE_MAX_GATE_RETRIES")
+    max_gate_retries: int = Field(default=2, ge=0, le=5, alias="SYNAPSE_MAX_GATE_RETRIES")
+    max_pr_copy_retries: int = Field(
+        default=2, ge=0, le=5, alias="SYNAPSE_MAX_PR_COPY_RETRIES"
+    )
     max_precheck_retries: int = Field(
         default=2, ge=0, le=5, alias="SYNAPSE_MAX_PRECHECK_RETRIES"
     )

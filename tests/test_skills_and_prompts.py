@@ -1480,3 +1480,32 @@ def test_core_delegatable_catalog_aliases_and_browser_hybrid_preloads() -> None:
         role="CORE",
     )
     assert "Combined (Hybrid) Mode" in scope_hybrid
+
+
+def test_skill_aliases_and_chromium_offline_hardening() -> None:
+    for alias, canonical in (
+        ("path_traversal_lfi", "vulnerabilities/path_traversal_lfi_rfi"),
+        ("lfi", "vulnerabilities/path_traversal_lfi_rfi"),
+        ("rfi", "vulnerabilities/path_traversal_lfi_rfi"),
+        ("vulnerabilities/lfi", "vulnerabilities/path_traversal_lfi_rfi"),
+        ("sqli", "vulnerabilities/sql_injection"),
+        ("nosqli", "vulnerabilities/nosql_injection"),
+        ("nosql", "vulnerabilities/nosql_injection"),
+        ("vulnerabilities/nosql", "vulnerabilities/nosql_injection"),
+        ("file_upload", "vulnerabilities/insecure_file_uploads"),
+        ("jwt", "vulnerabilities/authentication_jwt"),
+        ("bola", "vulnerabilities/idor"),
+        ("vulnerabilities/bola", "vulnerabilities/idor"),
+    ):
+        assert resolve_skill_name(alias) == canonical
+
+    repo_root = Path(__file__).resolve().parents[1]
+    policy_doc = json.loads(
+        (repo_root / "containers" / "chromium-offline-policy.json").read_text(encoding="utf-8")
+    )
+    assert policy_doc["BackgroundModeEnabled"] is False
+    assert policy_doc["SpellCheckServiceEnabled"] is False
+
+    dockerfile_text = (repo_root / "containers" / "Dockerfile").read_text(encoding="utf-8")
+    assert "--disable-component-update" in dockerfile_text
+    assert "OptimizationHints" in dockerfile_text

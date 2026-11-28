@@ -44,7 +44,9 @@ Before testing for vulnerabilities, understand the application:
 
 ## Phase 3: Systematic Testing
 
-Test each attack surface methodically. Spawn cohesive, bounded subagents per route/sink family and run follow-up closure waves on open high-signal leads while budget and capacity remain.
+Test across two coordinated layers while headroom remains:
+1. **Wave 1 (Route Owners, ~5–10 routes):** Checklist each route, test all flaw classes before exit, keep coverage rows atomic (`attack_classes_tested`), and file 1 report per broken endpoint.
+2. **Wave 2 (Class Sweeps):** Sweep uncovered classes (mass assignment, file/key/log/null-byte exposure, auth/JWT/enum, SQL/NoSQL/SSTI/cmd injection, SCA); cap blocked-row retries at 1 pass.
 
 **Input Validation**
 - Injection testing on all input fields (SQL, XSS, command, template)

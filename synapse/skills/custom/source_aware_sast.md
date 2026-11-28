@@ -24,35 +24,59 @@ Run this baseline once per repository before deep narrowing:
 ART=/workspace/.source-aware
 mkdir -p "$ART"
 
-# Always scope opengrep to the repository's detected languages + generic/secrets (faster & avoids unrelated ruleset timeouts)
-# Inspect /opt/opengrep-rules for available language packs (e.g. python, javascript, typescript, go, java, ruby, php)
-opengrep scan --config /opt/opengrep-rules/<detected_lang> --config /opt/opengrep-rules/generic/secrets \
-  --taint-intrafile --json --output "$ART/opengrep.json" .
-# Wait for opengrep.json to finish cleanly before Stage-1 handoff!
-# Build deterministic AST targets from opengrep scope (no hardcoded path guessing)
+# Always scope opengrep to detected stack languages + generic/secrets with bounded timeouts/exclusions
+# so TS/JS/monorepo taint analysis never hangs Stage 1; fall back automatically to fast pattern-only pass.
+timeout 120s opengrep scan \
+  --config /opt/opengrep-rules/<detected_lang> --config /opt/opengrep-rules/generic/secrets \
+  --taint-intrafile --timeout 5 --timeout-threshold 1 --max-memory 2048 --jobs 4 --quiet \
+  --exclude 'node_modules' --exclude 'dist' --exclude 'build' --exclude 'vendor' \
+  --exclude 'test' --exclude 'tests' --exclude '__tests__' \
+  --exclude '*.test.*' --exclude '*.spec.*' --exclude '*.min.js' --exclude '*.d.ts' \
+  --json --output "$ART/opengrep.json" . \
+|| timeout 90s opengrep scan \
+  --config /opt/opengrep-rules/<detected_lang> --config /opt/opengrep-rules/generic/secrets \
+  --timeout 3 --timeout-threshold 1 --max-memory 2048 --jobs 4 --quiet \
+  --exclude 'node_modules' --exclude 'dist' --exclude 'build' --exclude 'vendor' \
+  --exclude 'test' --exclude 'tests' --exclude '__tests__' \
+  --exclude '*.test.*' --exclude '*.spec.*' --exclude '*.min.js' --exclude '*.d.ts' \
+  --json --output "$ART/opengrep.json" . || true
+
+# Build deterministic AST targets from opengrep scope, falling back to bounded `rg --files`
+# so hypothesis-driven `ast-grep` sweeps ALWAYS execute even if opengrep times out.
 python3 - <<'PY'
-import json
+import json, subprocess
 from pathlib import Path
 
 art = Path("/workspace/.source-aware")
 opengrep_json = art / "opengrep.json"
 targets_file = art / "sg-targets.txt"
+scanned = []
 
-try:
-    data = json.loads(opengrep_json.read_text(encoding="utf-8"))
-except Exception:
-    targets_file.write_text("", encoding="utf-8")
-    raise
+if opengrep_json.is_file():
+    try:
+        data = json.loads(opengrep_json.read_text(encoding="utf-8"))
+        scanned = data.get("paths", {}).get("scanned") or sorted(
+            {
+                r.get("path")
+                for r in data.get("results", [])
+                if isinstance(r, dict) and isinstance(r.get("path"), str) and r.get("path")
+            }
+        )
+    except Exception:
+        scanned = []
 
-scanned = data.get("paths", {}).get("scanned") or []
 if not scanned:
-    scanned = sorted(
-        {
-            r.get("path")
-            for r in data.get("results", [])
-            if isinstance(r, dict) and isinstance(r.get("path"), str) and r.get("path")
-        }
+    out = subprocess.check_output(
+        [
+            "rg", "--files",
+            "-g", "!node_modules/**", "-g", "!dist/**", "-g", "!build/**", "-g", "!vendor/**",
+            "-g", "!test/**", "-g", "!tests/**", "-g", "!__tests__/**",
+            "-g", "!*.test.*", "-g", "!*.spec.*", "-g", "!*.min.js", "-g", "!*.d.ts",
+            ".",
+        ],
+        text=True,
     )
+    scanned = [line for line in out.splitlines() if line.strip()]
 
 bounded = scanned[:4000]
 targets_file.write_text("".join(f"{p}\n" for p in bounded), encoding="utf-8")
@@ -65,25 +89,31 @@ gitleaks detect --source . --report-format json --report-path "$ART/gitleaks.jso
 trufflehog filesystem --no-update --json --no-verification . > "$ART/trufflehog.json" || true
 # Keep trivy focused on vuln/misconfig using the pre-seeded offline DB (TRIVY_CACHE_DIR=/home/pentester/.cache/trivy)
 trivy fs --scanners vuln,misconfig --timeout 30m --offline-scan --skip-db-update --skip-check-update --skip-version-check --disable-telemetry \
-  --format json --output "$ART/trivy-fs.json" . || true
+  --format json --output "$ART/trivy-fs.json" . 2> "$ART/trivy.log" || true
+# Mandatory offline ecosystem fallback whenever trivy scans 0 language files (e.g., lockfile absent)
+if grep -q 'num=0' "$ART/trivy.log" 2>/dev/null; then
+  retire --path . --outputformat json --outputpath "$ART/retire.json" || true
+fi
 ```
 
 ## Stage-1 Triage Summary Before Handoff
 
-Before finishing Stage-1 bootstrap, summarize deduplicated SAST/secrets/SCA signals directly in the shared Stage-1 note (`create_note`) alongside risk-clustered route + sink groups so `CORE` can dispatch cohesive Stage-2 workers with matched vulnerability skills and concrete `file:line` pointers:
-- Group top `opengrep` leads by sink family (`file:line` + rule ID) excluding obvious test/fixture noise.
+Before finishing Stage-1 bootstrap, summarize deduplicated SAST/secrets/SCA signals directly in the shared Stage-1 note (`create_note`) alongside granular risk-clustered route + sink groups (`5–10` routes per group) so `CORE` can dispatch cohesive Stage-2 workers with matched vulnerability skills and concrete `file:line` pointers:
+- Group top `opengrep` and `ast-grep` leads by sink family (`file:line` + rule ID) excluding obvious test/fixture noise.
 - Summarize high-signal `gitleaks` / `trufflehog` secret hits (distinguishing real config/runtime credentials from unit-test fixtures).
-- Report SCA coverage clearly: if `trivy fs` logs `Number of language-specific files num=0` despite package manifests (`package.json`, `requirements.txt`, etc.) because no lockfile or `node_modules` is committed, run offline ecosystem fallbacks (`retire --path .`, manifest dependency inspection) and document the lockfile limitation explicitly rather than reporting zero CVEs.
+- Execute and summarize SCA coverage visibly: if `trivy fs` logs `Number of language-specific files num=0` despite package manifests (`package.json`, `requirements*.txt`, `pyproject.toml`, `go.mod`, `pom.xml`), **always run** offline fallbacks (`retire --path . --outputformat json`, `govulncheck`, manifest dependency inspection) and assign explicit SCA follow-through in Stage 2 rather than silently dropping dependency CVEs.
 
 ## Opengrep First Pass
 
-Use Opengrep as the default static triage pass. Rules are bundled offline in `/opt/opengrep-rules` (one directory per language, plus `generic/secrets`). Always pass `--config /opt/opengrep-rules/<lang>` for ONLY the detected stack languages + `--config /opt/opengrep-rules/generic/secrets` so scans finish quickly and reliably before Stage-1 handoff:
+Use Opengrep as the default static triage pass. Rules are bundled offline in `/opt/opengrep-rules` (one directory per language, plus `generic/secrets`). Always pass `--config /opt/opengrep-rules/<lang>` for ONLY the detected stack languages + `--config /opt/opengrep-rules/generic/secrets` with `--timeout 5 --timeout-threshold 1 --max-memory 2048 --exclude ...` so scans finish quickly and reliably before Stage-1 handoff:
 
 ```bash
-# Example multi-stack JS/TS scoping:
-opengrep scan --config /opt/opengrep-rules/javascript --config /opt/opengrep-rules/typescript \
+# Example bounded multi-stack JS/TS scoping:
+timeout 120s opengrep scan --config /opt/opengrep-rules/javascript --config /opt/opengrep-rules/typescript \
   --config /opt/opengrep-rules/generic/secrets --taint-intrafile \
-  --json --output /workspace/.source-aware/opengrep.json .
+  --timeout 5 --timeout-threshold 1 --max-memory 2048 --jobs 4 --quiet \
+  --exclude 'node_modules' --exclude 'dist' --exclude 'build' --exclude 'test' --exclude 'tests' \
+  --json --output /workspace/.source-aware/opengrep.json . || true
 ```
 
 If diff scope is active, restrict to changed files first, then expand only when needed.

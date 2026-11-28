@@ -25,8 +25,18 @@ if TYPE_CHECKING:
 
 
 SCRATCH_ROOT = "/tmp/synapse-scratch"  # noqa: S108  # nosec B108
+SHARED_DEPS_ROOT = "/tmp/synapse-deps"  # noqa: S108  # nosec B108
 WORKSPACE_ROOT = "/workspace"
 SYNAPSE_BASE_TAG = "synapse-base"
+_DEP_DIR_CANDIDATES: tuple[str, ...] = (
+    "node_modules",
+    ".venv",
+    "venv",
+    "vendor",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+)
 
 _SAFE_COMPONENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
@@ -38,16 +48,18 @@ import json, os, sys
 root, contrib_json, tpl_json, limit_raw = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 limit = int(limit_raw)
 
-def find_ci(rel_path):
+def _find_entry(rel_path, *, exact_only):
     cur = root
     for part in rel_path.split("/"):
-        exact = os.path.join(cur, part)
-        if os.path.exists(exact):
-            cur = exact
-            continue
         if not os.path.isdir(cur):
             return None
-        match = next((e for e in os.listdir(cur) if e.lower() == part.lower()), None)
+        entries = os.listdir(cur)
+        if part in entries:
+            cur = os.path.join(cur, part)
+            continue
+        if exact_only:
+            return None
+        match = next((e for e in entries if e.lower() == part.lower()), None)
         if match is None:
             return None
         cur = os.path.join(cur, match)
@@ -63,10 +75,11 @@ def _read_capped(p):
     return rel_out, text
 
 def read_first(candidates, *, check_tpl_dir=False):
-    for rel in candidates:
-        p = find_ci(rel)
-        if p is not None:
-            return _read_capped(p)
+    for exact_only in (True, False):
+        for rel in candidates:
+            p = _find_entry(rel, exact_only=exact_only)
+            if p is not None:
+                return _read_capped(p)
     if check_tpl_dir:
         tpl_dir = os.path.join(root, ".github", "PULL_REQUEST_TEMPLATE")
         if os.path.isdir(tpl_dir):
@@ -162,6 +175,42 @@ for cur, dirs, files in os.walk(root, topdown=True, followlinks=False):
 sys.stdout.write("\\n".join(entries))
 """
 
+_LINK_DEPS_AND_EXCLUDE_SCRIPT = """
+import json, os, sys
+scratch_dir, workspace_dir, shared_deps_dir, candidates_json = sys.argv[1:5]
+candidates = json.loads(candidates_json)
+os.makedirs(shared_deps_dir, exist_ok=True)
+linked = []
+for rel in candidates:
+    dst = os.path.join(scratch_dir, rel)
+    if os.path.lexists(dst):
+        continue
+    ws_src = os.path.join(workspace_dir, rel)
+    shared_src = os.path.join(shared_deps_dir, rel)
+    if os.path.isdir(ws_src):
+        os.symlink(ws_src, dst)
+        linked.append(rel)
+    elif os.path.isdir(shared_src):
+        os.symlink(shared_src, dst)
+        linked.append(rel)
+
+exclude_path = os.path.join(scratch_dir, ".git", "info", "exclude")
+if os.path.isdir(os.path.dirname(exclude_path)):
+    existing_lines = []
+    if os.path.isfile(exclude_path):
+        with open(exclude_path, encoding="utf-8", errors="replace") as fh:
+            existing_lines = [line.rstrip("\\n") for line in fh]
+    existing_set = set(existing_lines)
+    additions = [f"/{rel}" for rel in candidates if f"/{rel}" not in existing_set]
+    if additions:
+        with open(exclude_path, "a", encoding="utf-8") as fh:
+            if existing_lines and existing_lines[-1] != "":
+                fh.write("\\n")
+            for pattern in additions:
+                fh.write(f"{pattern}\\n")
+sys.stdout.write(json.dumps(linked))
+"""
+
 CANONICAL_GIT_DIFF_CONFIG: tuple[str, ...] = (
     "-c",
     "color.diff=never",
@@ -199,6 +248,8 @@ class ScratchWorkspaceInfo:
     contributing_content: str = ""
     pr_template_path: str = ""
     pr_template_content: str = ""
+    shared_deps_dir: str = ""
+    linked_dep_dirs: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -213,6 +264,7 @@ class DiffCaptureResult:
     tag_intact: bool
     workspace_dirty_delta: list[str]
     hygiene_warnings: list[str] = field(default_factory=list)
+    staged_dep_symlinks: list[str] = field(default_factory=list)
 
 
 def _validate_component(value: str, *, label: str) -> str:
@@ -565,6 +617,18 @@ async def prepare_scratch_workspace(
         SYNAPSE_BASE_TAG,
         base_commit,
     )
+    shared_deps_dir = posixpath.join(SHARED_DEPS_ROOT, safe_subdir)
+    _, linked_out, _ = await _run_exec(
+        sandbox_session,
+        "python3",
+        "-c",
+        _LINK_DEPS_AND_EXCLUDE_SCRIPT,
+        scratch_dir,
+        workspace_dir,
+        shared_deps_dir,
+        json.dumps(_DEP_DIR_CANDIDATES),
+    )
+    linked_dep_dirs = tuple(str(x) for x in json.loads(_to_text(linked_out) or "[]"))
     contrib_path, contrib_text, tpl_path, tpl_text = await _read_repo_pr_guidelines(
         sandbox_session, scratch_dir
     )
@@ -582,6 +646,8 @@ async def prepare_scratch_workspace(
         contributing_content=contrib_text,
         pr_template_path=tpl_path,
         pr_template_content=tpl_text,
+        shared_deps_dir=shared_deps_dir,
+        linked_dep_dirs=linked_dep_dirs,
     )
 
 
@@ -681,6 +747,33 @@ async def capture_scratch_diff(
         if base_set != cur_set:
             workspace_dirty_delta = sorted(base_set ^ cur_set)
 
+    changed_set = set(changed_files)
+    staged_dep_symlinks: list[str] = []
+    rc_ls, ls_out, _ = await _run_exec(
+        sandbox_session,
+        "git",
+        "-C",
+        scratch_info.scratch_dir,
+        "ls-files",
+        "-s",
+        "-z",
+        check=False,
+    )
+    if rc_ls == 0:
+        dep_names = set(_DEP_DIR_CANDIDATES)
+        for rec in ls_out.split(b"\x00"):
+            if not rec or b"\t" not in rec:
+                continue
+            meta_raw, path_raw = rec.split(b"\t", 1)
+            mode = meta_raw.decode("ascii", errors="replace").split(" ", 1)[0]
+            rel_path = path_raw.decode("utf-8", errors="replace")
+            if (
+                mode == "120000"
+                and rel_path in changed_set
+                and (rel_path in dep_names or posixpath.basename(rel_path) in dep_names)
+            ):
+                staged_dep_symlinks.append(rel_path)
+
     return DiffCaptureResult(
         unified_diff=unified_diff,
         diff_bytes=diff_bytes,
@@ -690,6 +783,7 @@ async def capture_scratch_diff(
         tag_intact=tag_intact,
         workspace_dirty_delta=workspace_dirty_delta,
         hygiene_warnings=_detect_artifact_hygiene_warnings([*changed_files, *untracked_files]),
+        staged_dep_symlinks=staged_dep_symlinks,
     )
 
 
@@ -967,6 +1061,7 @@ def parse_unified_diff_hunks(unified_diff: str) -> list[dict[str, Any]]:
 __all__ = [
     "CANONICAL_GIT_DIFF_CONFIG",
     "SCRATCH_ROOT",
+    "SHARED_DEPS_ROOT",
     "SYNAPSE_BASE_TAG",
     "WORKSPACE_ROOT",
     "DiffCaptureResult",

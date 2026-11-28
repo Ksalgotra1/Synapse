@@ -26,13 +26,15 @@ High-signal flags:
 - `--error` return non-zero exit when findings exist
 - `--quiet` suppress progress noise
 - `--jobs <n>` parallel workers
-- `--timeout <seconds>` per-rule, per-file timeout
-- `--exclude <pattern>` / `--include <pattern>` path filters
+- `--timeout <seconds>` per-rule, per-file timeout (use `--timeout 5` for automation)
+- `--timeout-threshold <n>` skip a file after `<n>` rule timeouts (use `--timeout-threshold 1` so heavy TS/JS files never hang)
+- `--max-memory <MB>` cap per-worker RAM (e.g., `--max-memory 2048`)
+- `--exclude <pattern>` / `--include <pattern>` path filters (exclude `node_modules`, `dist`, `build`, `vendor`, `test`, `tests`, `*.min.js`)
 - `--exclude-rule <rule_id>` suppress specific rule
 - `--baseline-commit <sha>` only report findings introduced after baseline
 
-Agent-safe baseline for automation:
-`opengrep scan --config /opt/opengrep-rules --taint-intrafile --json --output opengrep.json --quiet --jobs 4 --timeout 20 /workspace`
+Agent-safe bounded baseline for automation (with fast non-taint fallback if `--taint-intrafile` stalls):
+`timeout 120s opengrep scan --config /opt/opengrep-rules/<lang> --taint-intrafile --timeout 5 --timeout-threshold 1 --max-memory 2048 --jobs 4 --quiet --exclude 'node_modules' --exclude 'dist' --exclude 'build' --exclude 'test' --exclude 'tests' --json --output opengrep.json /workspace || timeout 90s opengrep scan --config /opt/opengrep-rules/<lang> --timeout 3 --timeout-threshold 1 --max-memory 2048 --jobs 4 --quiet --exclude 'node_modules' --exclude 'dist' --exclude 'build' --exclude 'test' --exclude 'tests' --json --output opengrep.json /workspace`
 
 Common patterns:
 - Full bundled scan:

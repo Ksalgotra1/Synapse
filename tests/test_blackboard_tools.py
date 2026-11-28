@@ -929,3 +929,110 @@ async def test_coverage_reported_without_report_id_emits_warning(tmp_path: Path)
     )
     assert upd_preserves_link["report_id"] == "vuln-0002"
     assert "warnings" not in upd_preserves_link
+
+
+@pytest.mark.asyncio
+async def test_coverage_attack_classes_coarse_warnings_and_whitebox_sca_advisory(
+    tmp_path: Path,
+) -> None:
+    from synapse.report import ReportState
+    from synapse.tools.agents_graph import _check_open_coverage_advisory
+    from synapse.tools.blackboard import is_coarse_coverage_surface, list_coverage
+
+    assert is_coarse_coverage_surface("/api/a, /api/b, /api/c, /api/d") is True
+    assert is_coarse_coverage_surface("POST /api/Users") is False
+
+    cov_store = CoverageStore(tmp_path)
+    rep_state = ReportState(tmp_path, run_id="cov-sca-gap", scan_mode="standard")
+    ctx = _tool_ctx(
+        {
+            "run_dir": str(tmp_path),
+            "agent_id": "breach-1",
+            "agent_name": "BREACH-1",
+            "role": "BREACH",
+            "coverage_store": cov_store,
+            "report_state": rep_state,
+        }
+    )
+
+    rec_classes = json.loads(
+        await record_coverage.on_invoke_tool(
+            ctx,
+            json.dumps(
+                {
+                    "surface": "POST /api/Users",
+                    "category": "access_control",
+                    "outcome": "reported",
+                    "evidence": "Privileged role accepted",
+                    "report_id": "vuln-0001",
+                    "attack_classes_tested": ["mass_assignment", "SQLi", "sqli", "  "],
+                }
+            ),
+        )
+    )
+    assert rec_classes["success"] is True
+    assert rec_classes["attack_classes_tested"] == ["mass_assignment", "sqli"]
+
+    rec_coarse_1 = json.loads(
+        await record_coverage.on_invoke_tool(
+            ctx,
+            json.dumps(
+                {
+                    "surface": "/api/a, /api/b, /api/c, /api/d",
+                    "category": "misc",
+                    "outcome": "no_issue_found",
+                    "evidence": "Four packed routes",
+                }
+            ),
+        )
+    )
+    assert rec_coarse_1["success"] is True
+    assert any("Coarse multi-surface coverage entry" in w for w in rec_coarse_1.get("warnings", []))
+
+    rec_coarse_2 = json.loads(
+        await record_coverage.on_invoke_tool(
+            ctx,
+            json.dumps(
+                {
+                    "surface": "/r1, /r2, /r3, /r4",
+                    "category": "misc",
+                    "outcome": "ruled_out",
+                    "evidence": "Four packed routes",
+                }
+            ),
+        )
+    )
+    assert rec_coarse_2["success"] is True
+
+    listed = json.loads(await list_coverage.on_invoke_tool(ctx, json.dumps({})))
+    assert listed["entries"][0]["attack_classes_tested"] == ["mass_assignment", "sqli"]
+
+    class _DummyCoord:
+        is_whitebox = True
+        coverage_store = cov_store
+        budget_controller = None
+        ledger = None
+
+        @staticmethod
+        def remaining_agent_slots() -> int:
+            return 5
+
+    core_ctx = _tool_ctx(
+        {
+            "run_dir": str(tmp_path),
+            "agent_id": "core-root",
+            "agent_name": "CORE",
+            "role": "CORE",
+            "coordinator": _DummyCoord(),
+            "coverage_store": cov_store,
+            "report_state": rep_state,
+        }
+    )
+    advisory_raw = _check_open_coverage_advisory(
+        dict(core_ctx.context), core_ctx, _DummyCoord()  # type: ignore[arg-type]
+    )
+    assert advisory_raw is not None
+    advisory = json.loads(advisory_raw)
+    assert advisory["advisory"] is True
+    assert advisory["sca_gap"] is True
+    assert advisory["coarse_coverage_count"] == 2

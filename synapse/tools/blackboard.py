@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
 import uuid
 from datetime import UTC, datetime
@@ -24,6 +25,48 @@ CoverageOutcome = Literal[
 ]
 TodoStatus = Literal["pending", "in_progress", "done", "blocked"]
 TodoPriority = Literal["low", "medium", "high"]
+_HTTP_VERB_OR_PATH_RE = re.compile(r"(?:/[A-Za-z0-9._:{}-]+|\b(?:GET|POST|PUT|PATCH|DELETE)\b)")
+_COARSE_MIN_SEGMENTS = 4
+
+
+def _normalize_attack_classes(values: list[str] | tuple[str, ...] | None) -> list[str]:
+    cleaned: list[str] = []
+    for raw in values or ():
+        token = str(raw or "").strip().lower()
+        if token and token not in cleaned:
+            cleaned.append(token)
+    return cleaned
+
+
+def is_coarse_coverage_surface(surface: str) -> bool:
+    """Return True when a single coverage surface packs multiple distinct routes or flows."""
+    text = str(surface or "").strip()
+    if not text:
+        return False
+    segments = [seg.strip() for seg in re.split(r"[;\n]+", text) if seg.strip()]
+    if len(segments) < _COARSE_MIN_SEGMENTS:
+        comma_segments = [seg.strip() for seg in text.split(",") if seg.strip()]
+        if len(comma_segments) >= len(segments):
+            segments = comma_segments
+    if len(segments) < _COARSE_MIN_SEGMENTS:
+        return False
+    path_hits = len(_HTTP_VERB_OR_PATH_RE.findall(text))
+    return path_hits >= 3 or len(text) >= 140
+
+
+def _coarse_surface_warnings(surface: str, outcome: CoverageOutcome) -> list[str]:
+    if outcome not in ("reported", "no_issue_found", "ruled_out"):
+        return []
+    if not is_coarse_coverage_surface(surface):
+        return []
+    return [
+        (
+            "Coarse multi-surface coverage entry detected while closing with "
+            f"outcome={outcome!r}. Prefer atomic per-route or small 1-3 sibling coverage rows "
+            f"(with `attack_classes_tested`) so closing one endpoint never marks "
+            f"{_COARSE_MIN_SEGMENTS}+ other surfaces done implicitly."
+        )
+    ]
 
 
 def _actor_meta(ctx: RunContextWrapper[Any]) -> tuple[str, str, str]:
@@ -319,6 +362,7 @@ class CoverageStore:
         category: str = "general",
         target: str | None = None,
         report_id: str | None = None,
+        attack_classes_tested: list[str] | None = None,
         agent_id: str,
         agent_name: str,
         role: str,
@@ -331,6 +375,7 @@ class CoverageStore:
 
         now = datetime.now(UTC).isoformat()
         actor = {"agent_id": agent_id, "agent_name": agent_name, "role": role}
+        norm_classes = _normalize_attack_classes(attack_classes_tested)
         with self._lock:
             cid = f"cov-{self._seq:04d}"
             self._seq += 1
@@ -342,6 +387,7 @@ class CoverageStore:
                 "outcome": outcome,
                 "evidence": clean_evidence,
                 "report_id": clean_optional(report_id),
+                "attack_classes_tested": norm_classes,
                 "created_by": actor,
                 "updated_by": actor,
                 "created_at": now,
@@ -351,6 +397,7 @@ class CoverageStore:
                         "outcome": outcome,
                         "evidence": clean_evidence,
                         "report_id": clean_optional(report_id),
+                        "attack_classes_tested": list(norm_classes),
                         "timestamp": now,
                         **actor,
                     }
@@ -367,6 +414,7 @@ class CoverageStore:
         outcome: CoverageOutcome,
         evidence: str,
         report_id: str | None = None,
+        attack_classes_tested: list[str] | None = None,
         agent_id: str,
         agent_name: str,
         role: str,
@@ -378,17 +426,22 @@ class CoverageStore:
 
         now = datetime.now(UTC).isoformat()
         actor = {"agent_id": agent_id, "agent_name": agent_name, "role": role}
+        incoming_classes = _normalize_attack_classes(attack_classes_tested)
         with self._lock:
             existing = self._entries.get(coverage_id)
             if existing is None:
                 raise KeyError(f"Coverage entry {coverage_id!r} not found.")
             resolved_report = clean_optional(report_id) or existing.get("report_id")
+            merged_classes = _normalize_attack_classes(
+                list(existing.get("attack_classes_tested") or ()) + incoming_classes
+            )
             history = list(existing.get("history") or [])
             history.append(
                 {
                     "outcome": outcome,
                     "evidence": clean_evidence,
                     "report_id": resolved_report,
+                    "attack_classes_tested": list(incoming_classes or merged_classes),
                     "timestamp": now,
                     **actor,
                 }
@@ -396,6 +449,7 @@ class CoverageStore:
             existing["outcome"] = outcome
             existing["evidence"] = clean_evidence
             existing["report_id"] = resolved_report
+            existing["attack_classes_tested"] = merged_classes
             existing["updated_by"] = actor
             existing["updated_at"] = now
             existing["history"] = history
@@ -597,6 +651,7 @@ def record_coverage(
     category: str = "general",
     target: str | None = None,
     report_id: str | None = None,
+    attack_classes_tested: list[str] | None = None,
 ) -> str:
     """Record a tested surface or follow-up item in the shared coverage ledger."""
     agent_id, agent_name, role = _actor_meta(ctx)
@@ -608,6 +663,7 @@ def record_coverage(
             category=category,
             target=target,
             report_id=report_id,
+            attack_classes_tested=attack_classes_tested,
             agent_id=agent_id,
             agent_name=agent_name,
             role=role,
@@ -615,7 +671,10 @@ def record_coverage(
     except ValueError as exc:
         return json.dumps({"success": False, "error": str(exc)}, ensure_ascii=False)
     payload: dict[str, Any] = {"success": True, **entry}
-    warnings = _reported_coverage_warnings(outcome, entry.get("report_id"))
+    warnings = [
+        *_reported_coverage_warnings(outcome, entry.get("report_id")),
+        *_coarse_surface_warnings(str(entry.get("surface") or ""), outcome),
+    ]
     if warnings:
         payload["warnings"] = warnings
     return json.dumps(payload, ensure_ascii=False)
@@ -628,6 +687,7 @@ def update_coverage(
     outcome: CoverageOutcome,
     evidence: str,
     report_id: str | None = None,
+    attack_classes_tested: list[str] | None = None,
 ) -> str:
     """Update an existing shared coverage row and append to its audit history."""
     agent_id, agent_name, role = _actor_meta(ctx)
@@ -637,6 +697,7 @@ def update_coverage(
             outcome=outcome,
             evidence=evidence,
             report_id=report_id,
+            attack_classes_tested=attack_classes_tested,
             agent_id=agent_id,
             agent_name=agent_name,
             role=role,
@@ -644,7 +705,10 @@ def update_coverage(
     except (KeyError, ValueError) as exc:
         return json.dumps({"success": False, "error": str(exc)}, ensure_ascii=False)
     payload: dict[str, Any] = {"success": True, **entry}
-    warnings = _reported_coverage_warnings(outcome, entry.get("report_id"))
+    warnings = [
+        *_reported_coverage_warnings(outcome, entry.get("report_id")),
+        *_coarse_surface_warnings(str(entry.get("surface") or ""), outcome),
+    ]
     if warnings:
         payload["warnings"] = warnings
     return json.dumps(payload, ensure_ascii=False)
@@ -685,6 +749,7 @@ __all__ = [
     "create_todo",
     "delete_note",
     "get_note",
+    "is_coarse_coverage_surface",
     "list_coverage",
     "list_notes",
     "list_todos",

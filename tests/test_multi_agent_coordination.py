@@ -1437,3 +1437,84 @@ async def test_crash_resume_single_and_multi_agent_roundtrip(tmp_path: Path) -> 
     snap = json.loads((multi_dir / "state" / "agents.json").read_text(encoding="utf-8"))
     assert snap["root_id"] == "core-root"
     assert snap["next_child_seq"] >= 3
+
+
+@pytest.mark.asyncio
+async def test_spawn_child_rollback_on_failure_and_telemetry_coarse_rows(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import synapse.core.agents as agents_mod
+    from synapse.tools.blackboard import CoverageStore
+
+    run_dir = tmp_path / "run_rollback"
+    cov = CoverageStore(run_dir)
+    rep = ReportState(run_dir, run_id="rollback-test", scan_mode="standard")
+    coord = AgentCoordinator(
+        run_id="rollback-test",
+        run_dir=run_dir,
+        settings=Settings(),
+        coverage_store=cov,
+        report_state=rep,
+        provider=_FakeProvider(_ScriptedRouterModel(lambda _n, _t, _i: [])),
+    )
+    root_sess = create_agent_session(run_dir, "core-root")
+    coord.register_root(
+        agent_id="core-root",
+        name="SYNAPSE Core",
+        role="CORE",
+        task="root task",
+        session=root_sess,
+    )
+
+    with pytest.raises(ValueError):
+        await coord.spawn_child(
+            parent_id="core-root",
+            name="BadSkill",
+            task="should fail validation before mutation",
+            skills=["vulnerabilities/definitely_not_a_real_skill"],
+        )
+    assert len(coord._nodes) == 1
+    assert coord._next_child_seq == 1
+
+    def _boom_session(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("disk session creation failed")
+
+    monkeypatch.setattr(agents_mod, "create_agent_session", _boom_session)
+    with pytest.raises(RuntimeError, match="disk session creation failed"):
+        await coord.spawn_child(
+            parent_id="core-root",
+            name="SessionFail",
+            task="rollback registered node",
+            skills=[],
+        )
+    assert len(coord._nodes) == 1
+    assert list(coord._inboxes.keys()) == ["core-root"]
+
+    cov.record(
+        surface="/api/users",
+        category="idor",
+        outcome="reported",
+        evidence="ok",
+        report_id="vuln-0001",
+        agent_id="b1",
+        agent_name="BREACH",
+        role="BREACH",
+    )
+    telem_clean = coord.mission_telemetry()
+    assert telem_clean["coverage"]["coarse_rows"] == 0
+    assert telem_clean["dependency_reports"] == 0
+    assert "coarse=" not in "\n".join(AgentCoordinator._format_telemetry_lines(telem_clean))
+
+    cov.record(
+        surface="/api/a, /api/b, /api/c, /api/d",
+        category="misc",
+        outcome="no_issue_found",
+        evidence="packed",
+        agent_id="b1",
+        agent_name="BREACH",
+        role="BREACH",
+    )
+    telem_coarse = coord.mission_telemetry()
+    assert telem_coarse["coverage"]["coarse_rows"] == 1
+    assert "coarse=1" in "\n".join(AgentCoordinator._format_telemetry_lines(telem_coarse))
