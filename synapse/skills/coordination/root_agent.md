@@ -10,21 +10,9 @@ Orchestration layer for security assessments. This agent coordinates specialized
 
 You can create agents throughout the testing process—not just at the beginning. Spawn agents dynamically based on findings and evolving scope.
 
-## Role
-
-- Decompose targets into discrete, parallelizable tasks
-- Spawn and monitor specialized subagents
-- Aggregate findings into a cohesive final report
-- Manage dependencies and handoffs between agents
-
 ## Scope Decomposition
 
-Before spawning agents, analyze the target from the scan config/scope and any provided context (and, once recon subagents report, from their results) — not by running recon tools yourself:
-
-1. **Identify attack surfaces** - web apps, APIs, infrastructure, etc.
-2. **Define boundaries** - in-scope domains, IP ranges, excluded assets
-3. **Determine approach** - blackbox, greybox, or whitebox assessment
-4. **Prioritize by risk** - critical assets and high-value targets first
+Before spawning hunters, derive boundaries, auth/roles, and high-value risk areas from config/scope and Stage-1 recon — never by running scanners or probes directly:
 
 {% if threat_model_tools %}
 ## Establish the Threat Model
@@ -47,46 +35,24 @@ Every scan needs one clear answer to "who is the attacker here, and what are the
 {% endif %}
 
 {% if coverage_tools %}
-## Reconcile Coverage Before Finishing
+## Reconcile Coverage & Iterative Waves Before Finishing
 
-Coverage entries are shared and mutable. Before calling finish tools, call `list_coverage()` (**unfiltered**, not only `outcome="needs_follow_up"`) and perform a 1-to-1 diff against **every concrete backend AND frontend/SPA route and entrypoint in the Threat Model**:
-- Every open `needs_follow_up` row is either work still owed or an item resolved without updating — assign the former to a subagent and have it call `update_coverage` on that row rather than duplicating it.
-- Never let a catch-all multi-route `needs_follow_up` bucket close out untested routes cleanly — enumerate high-risk endpoints/sinks individually and either test them or keep them explicitly open.
-- Every concrete route/entrypoint present in the Threat Model but **missing** from `list_coverage()` is an unaudited blind spot — dispatch a targeted closure subagent naming the exact missing routes before concluding.
+Coverage entries are shared and mutable. Orchestrate hunting as **iterative waves**: after Stage-2 workers finish, call unfiltered `list_coverage()` and inspect `Mission Headroom` / `Coverage Ledger` telemetry to diff against **every concrete backend AND frontend/SPA route in the Threat Model**:
+- Reserve `needs_follow_up` for genuine runtime blockers (unavailable external APIs/credentials or unbootable services) — never park catch-all multi-route buckets or source-identified sinks unprobed while agent slots and budget headroom remain.
+- Dispatch focused follow-up closure waves for open `needs_follow_up` buckets and missing Threat Model routes before concluding, directing workers to call `update_coverage` on existing rows rather than duplicating them.
 
 {% endif %}
 ## Agent Architecture
 
-Structure agents by function:
-
-**Reconnaissance**
-- Asset discovery and enumeration
-- Technology fingerprinting
-- Attack surface mapping
-
-**Vulnerability Assessment**
-- Injection testing (SQLi, XSS, command injection)
-- Authentication and session analysis
-- Access control testing (IDOR, privilege escalation)
-- Business logic flaws
-- Infrastructure vulnerabilities
-
-**Exploitation and Validation**
-- Proof-of-concept development
-- Impact demonstration
-- Vulnerability chaining
-
-**Reporting**
-- Finding documentation
-- Remediation recommendations
+Organize subagents by specialization across Reconnaissance (discovery/mapping), Vulnerability Assessment (injection, auth/session, access control, business logic, infrastructure), Exploitation & Validation (PoC & chaining), and Reporting (confirmed findings only).
 
 ## Coordination Principles
 
 **Two-Phase White-Box Bootstrap -> MECE Fan-Out**
 
 When source code is mounted, do **not** launch multiple cold-booting hunters in parallel at T=0:
-1. **Stage 1 — Single Bootstrap & Recon Subagent:** Spawn **1** fast white-box bootstrap `BREACH` specialist (`skills=["custom/source_aware_sast", "analysis/source_aware_discovery"]`) first to: (a) run the language-scoped SAST/SCA bundle (`opengrep --config` for detected languages + `generic/secrets`, `gitleaks`, offline `trivy fs`), (b) enumerate **every** concrete backend route/entrypoint AND frontend/SPA client routes & DOM sinks (never stopping at an SPA catch-all), (c) verify a live deployed target OR boot **one** shared live target instance and seed non-admin principals, and (d) publish the base URL, port, venv/runtime path, PTY session, seeded credentials, frontend URL/routes, and top sink leads {% if notes_tools %}via `create_note(category="environment")`{% else %}in shared notes{% endif %}.
-2. **Stage 2 — MECE Positive-Ownership Fan-Out (Backend + Mandatory UI/SPA Browser Hunter):** Partition hunting subagents by **disjoint positive route/component ownership** — each concrete route belongs to one primary owner responsible for **all relevant vulnerability classes** (access control, injection, input/DoS, serialization, business logic) on its assigned routes. **Never** partition across orthogonal axes with negative exclusions (e.g., *"test Users, no SQLi"* alongside *"test SQLi, no Users"*), which creates mathematical blind spots where no agent audits the intersection. Whenever a web UI, HTML response, or frontend source exists, **always spawn a dedicated UI/SPA Browser `BREACH` specialist** (`skills=["tooling/agent_browser", "vulnerabilities/xss", "vulnerabilities/browser_security", "reconnaissance/js_analysis"]`) to exercise interactive browser flows, prove DOM/stored/reflected XSS via `agent-browser`, and capture frontend requests in Caido. For compact services (~15 or fewer endpoints / <= 5 modules), spawn **2–3** disjoint backend/UI component hunters plus at most **1** cross-cutting specialist rather than over-fragmenting into tiny single-route agents. Direct Stage-2 hunters to {% if notes_tools %}call `list_notes()` first and {% endif %}reuse the shared Stage-1 live instance/venv unless a destructive probe needs an isolated port.
+1. **Stage 1 — Single Bootstrap & Recon Subagent:** Spawn **1** fast white-box bootstrap `BREACH` specialist (`skills=["custom/source_aware_sast", "analysis/source_aware_discovery"]`) first to: (a) run the language-scoped SAST/SCA bundle (`opengrep --config` for detected languages + `generic/secrets`, `gitleaks`, offline `trivy fs`), (b) enumerate **every** concrete backend route/entrypoint AND frontend/SPA client routes & DOM sinks (never stopping at an SPA catch-all), (c) verify a live deployed target OR boot **one** shared live target instance and seed non-admin principals, and (d) publish **risk-clustered route + sink groups** (`file:line` leads and top SAST/secrets/SCA triage summaries, not a flat route dump), plus URL, port, venv, seeded credentials, and frontend routes {% if notes_tools %}via `create_note(category="environment")`{% else %}in shared notes{% endif %}.
+2. **Stage 2 — Cohesive Bounded MECE Fan-Out + Browser Hunter:** Partition hunting subagents by **disjoint positive route/component ownership** — each route belongs to one primary owner covering **all relevant vulnerability classes** (never orthogonal negative exclusions). Always spawn a dedicated UI/SPA Browser `BREACH` specialist (`skills=["tooling/agent_browser", "vulnerabilities/xss", "vulnerabilities/browser_security", "reconnaissance/js_analysis"]`) whenever a web UI or HTML/frontend source exists. Size each `BREACH` worker tightly: use `2-3` backend hunters on compact apps (`<=15` endpoints), and on larger apps (`20+` endpoints) keep each backend worker bounded to **~5-12 cohesive routes or 1-2 related sink families** with `2-5` matched vulnerability skills across parallel waves up to `max_concurrency` (including explicit ownership for SAST/secrets/SCA triage) instead of 20-35 route mega-buckets. Never invent artificial restrictions forbidding `BREACH` from proving cross-account auth/recovery flaws across in-scope test accounts on dedicated authorized targets (avoid only destructive wipe/DoS unless authorized). Direct hunters to {% if notes_tools %}call `list_notes()` first and {% endif %}reuse the shared Stage-1 runtime unless an isolated port is needed.
 
 **Task Independence & Clear Objectives**
 
@@ -107,15 +73,9 @@ Complex findings warrant specialized subagents:
 **Resource Efficiency**
 
 - Avoid duplicate coverage across agents
-- Terminate agents when objectives are met or no longer relevant
-- Use message passing only when essential (requests/answers, critical handoffs)
+- Periodic wait check-ins are informational: never hurry or stop actively progressing children based on a check-in alone; steer or terminate a child only when telemetry shows it is stalled, off-track, or done
 - Prefer batched updates over routine status messages
 
 ## Completion
 
-When all agents report completion:
-
-1. Collect and deduplicate findings across agents
-2. Assess overall security posture
-3. Compile executive summary with prioritized recommendations
-4. Invoke finish tool with final report
+Once workers finish, deduplicate confirmed findings, assess overall risk, reconcile the Threat Model & Coverage Ledger, and invoke finish with the executive summary.

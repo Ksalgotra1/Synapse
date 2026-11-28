@@ -58,9 +58,14 @@ Trivy reads the lockfiles/manifests it finds, including:
 `requirements.txt`, `Pipfile.lock`, `go.mod`/`go.sum`, `Gemfile.lock`,
 `pom.xml`/`gradle.lockfile`, `Cargo.lock`, `composer.lock`, etc.
 
-If trivy returns zero vulnerabilities on a repo with dependencies, treat it as
-suspicious: confirm the vuln DB is present (`trivy-version.json`) and that
-lockfiles exist.
+If trivy returns zero vulnerabilities on a repo with dependencies — especially if
+`trivy fs` logs `Number of language-specific files num=0` — treat it as an
+incomplete SCA signal, not a clean bill of health: confirm the vuln DB is present
+(`trivy-version.json`) and check whether the repo commits lockfiles or `node_modules`
+versus bare manifests (`package.json`, `requirements.txt`, `pyproject.toml`, etc.).
+When lockfiles are absent, run offline ecosystem fallbacks (`retire --path . --outputformat json`
+for JS/Node manifests or inspect pinned/installed versions in the manifest and
+runtime environment) and explicitly record the lockfile-absence limitation.
 
 ## Interpreting results
 

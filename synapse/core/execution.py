@@ -312,6 +312,8 @@ def _record_completed_usage(
     ctx._agent_output_tokens += out_tokens
     ctx._agent_reasoning_tokens += reason_tokens
     ctx._agent_cost_usd += cost
+    if ctx.coordinator is not None:
+        ctx.coordinator.record_agent_activity(ctx.agent_id, turns_used=ctx._agent_requests)
     if ctx.request_logger is not None:
         ctx.request_logger.log(
             agent_id=ctx.agent_id,
@@ -422,6 +424,8 @@ def _dispatch_run_item_event(
             "tool_call",
             {"tool_name": t_name, "call_id": cid, "arguments": parsed_args},
         )
+        if run_ctx.coordinator is not None:
+            run_ctx.coordinator.record_agent_activity(run_ctx.agent_id, last_tool=t_name)
         if t_name == "think" and isinstance(parsed_args, dict):
             thought_txt = parsed_args.get("thought")
             if isinstance(thought_txt, str) and thought_txt.strip():
@@ -434,11 +438,17 @@ def _dispatch_run_item_event(
 
     if stream_event.name == "tool_output" and isinstance(item, ToolCallOutputItem):
         cid = str(item.call_id or "")
+        t_name = call_id_to_name.get(cid, "")
+        if run_ctx.coordinator is not None:
+            run_ctx.coordinator.record_agent_activity(
+                run_ctx.agent_id,
+                last_tool=t_name or None,
+            )
         _emit_event(
             run_ctx,
             "tool_result",
             {
-                "tool_name": call_id_to_name.get(cid, ""),
+                "tool_name": t_name,
                 "call_id": cid,
                 "output": str(item.output),
             },
@@ -749,6 +759,7 @@ _PERSISTENT_TOOL_CTX_KEYS: tuple[str, ...] = (
     LLM_TURN_KEY,
     "_last_reports_seen_ids",
     "_finish_stale_rejected_once",
+    "_finish_open_coverage_advised_once",
     "_mend_pr_missing_bounced_once",
     "_executive_summary",
 )
@@ -1137,7 +1148,13 @@ async def _next_coordination_input(
         msgs = coord.drain_inbox(run_ctx.agent_id)
         agents = coord.graph_snapshot()["agents"]
         prompt = coord.format_wakeup_prompt(
-            {"timed_out": False, "messages": msgs, "agents": agents}
+            {
+                "timed_out": False,
+                "messages": msgs,
+                "agents": agents,
+                "findings": coord._findings_summary(),
+                "telemetry": coord.mission_telemetry(),
+            }
         )
         return prompt, closure_nudges
 

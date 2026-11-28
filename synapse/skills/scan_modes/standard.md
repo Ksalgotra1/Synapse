@@ -5,7 +5,7 @@ description: "Balanced default scan mode pairing systematic attack-surface disco
 
 # Standard Testing Mode
 
-Balanced security assessment with structured methodology. Thorough coverage without exhaustive depth.
+Balanced full-surface security assessment. Validate every high-signal endpoint, source-identified sink, and distinct vulnerability class with live proof while skipping low-yield blind fuzzing.
 
 ## Approach
 
@@ -44,7 +44,7 @@ Before testing for vulnerabilities, understand the application:
 
 ## Phase 3: Systematic Testing
 
-Test each attack surface methodically. Spawn focused subagents for different areas.
+Test each attack surface methodically. Spawn cohesive, bounded subagents per route/sink family and run follow-up closure waves on open high-signal leads while budget and capacity remain.
 
 **Input Validation**
 - Injection testing on all input fields (SQL, XSS, command, template)
