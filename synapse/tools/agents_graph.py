@@ -217,7 +217,7 @@ def wait_for_agents(
     ctx: RunContextWrapper[Any],
     reason: str,
     agent_ids: list[str] | None = None,
-    timeout_seconds: int = 120,
+    timeout_seconds: int = 300,
 ) -> str:
     """Block until child agents finish or deliver an inbox message without burning tokens."""
     _, caller_id, _, _ = _actor_meta(ctx)
@@ -567,6 +567,81 @@ def agent_finish(
     return json.dumps(payload, ensure_ascii=False)
 
 
+_OPEN_COVERAGE_ADVISORY_MIN_ROWS = 3
+_OPEN_COVERAGE_ADVISORY_MAX_BUDGET_FRAC = 0.70
+
+
+def _advisory_budget_note(
+    inner: dict[str, Any],
+    coordinator: AgentCoordinator,
+) -> tuple[bool, str]:
+    ctrl = inner.get("budget_controller") or getattr(coordinator, "budget_controller", None)
+    ledger = inner.get("ledger") or getattr(coordinator, "ledger", None)
+    if (
+        ctrl is None
+        or ctrl.max_budget_usd is None
+        or ledger is None
+        or ctrl.budget_policy != "stop"
+    ):
+        return True, ""
+    spent = float(ledger.snapshot().total_cost_usd)
+    limit = float(ctrl.max_budget_usd)
+    if limit > 0 and (spent / limit) >= _OPEN_COVERAGE_ADVISORY_MAX_BUDGET_FRAC:
+        return False, ""
+    pct = (100.0 * spent / limit) if limit > 0 else 0.0
+    return True, f", budget ${spent:.2f}/${limit:.2f} ({pct:.1f}% used)"
+
+
+def _check_open_coverage_advisory(
+    inner: dict[str, Any],
+    ctx: RunContextWrapper[Any],
+    coordinator: AgentCoordinator | None,
+) -> str | None:
+    coverage_store = inner.get("coverage_store")
+    remaining_fn = getattr(coordinator, "remaining_agent_slots", None)
+    if (
+        coordinator is None
+        or inner.get("_finish_open_coverage_advised_once")
+        or coverage_store is None
+        or not callable(remaining_fn)
+    ):
+        return None
+    remaining_slots = int(remaining_fn())
+    open_rows = coverage_store.list_entries(outcome="needs_follow_up")
+    if remaining_slots < 1 or len(open_rows) < _OPEN_COVERAGE_ADVISORY_MIN_ROWS:
+        return None
+    within_budget, budget_note = _advisory_budget_note(inner, coordinator)
+    if not within_budget:
+        return None
+
+    if isinstance(ctx.context, dict):
+        ctx.context["_finish_open_coverage_advised_once"] = True
+
+    preview = [
+        f"{r.get('coverage_id')}: {str(r.get('surface') or '')[:80]}" for r in open_rows[:12]
+    ]
+    return json.dumps(
+        {
+            "success": False,
+            "advisory": True,
+            "open_needs_follow_up_count": len(open_rows),
+            "open_coverage_ids": [str(r.get("coverage_id") or "") for r in open_rows],
+            "remaining_agent_slots": remaining_slots,
+            "error": (
+                f"Advisory check before finishing: {len(open_rows)} coverage rows remain in "
+                "`needs_follow_up` while mission headroom is available "
+                f"({remaining_slots} agent slots remaining{budget_note}): "
+                f"{'; '.join(preview)}. "
+                "If any represent untested route groups, catch-all buckets, or source-confirmed "
+                "sinks not yet probed live, spawn focused follow-up BREACH specialists and have "
+                "them call `update_coverage` on those rows. If every remaining row is genuinely "
+                "blocked or out of scope, call `finish_scan` again to conclude immediately."
+            ),
+        },
+        ensure_ascii=False,
+    )
+
+
 @function_tool
 def finish_scan(ctx: RunContextWrapper[Any], executive_summary: str) -> str:
     """Conclude the root CORE orchestration mission after all child agents complete."""
@@ -629,6 +704,10 @@ def finish_scan(ctx: RunContextWrapper[Any], executive_summary: str) -> str:
             },
             ensure_ascii=False,
         )
+
+    advisory_err = _check_open_coverage_advisory(inner, ctx, coordinator)
+    if advisory_err is not None:
+        return advisory_err
 
     if isinstance(ctx.context, dict):
         ctx.context["_executive_summary"] = clean_summary

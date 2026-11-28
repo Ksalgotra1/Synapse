@@ -1403,9 +1403,33 @@ def test_mend_gate_isolation_and_secret_redaction_rules() -> None:
 
     _, sast_body = load_skill_content("custom/source_aware_sast", "BREACH")
     assert "--skip-version-check --disable-telemetry" in sast_body
+    assert "'$F($$$ARGS)'" not in sast_body
+    assert "Stage-1 Triage Summary Before Handoff" in sast_body
 
     _, sca_body = load_skill_content("custom/dependency_cve_scanning", "BREACH")
     assert "--skip-version-check --disable-telemetry" in sca_body
+    assert "Number of language-specific files num=0" in sca_body
+
+    core_deep = build_synapse_agent(
+        name="CORE-deep-mission",
+        role="CORE",
+        scan_mode="deep",
+        extra_tools=build_mission_tools(role="CORE", has_web_search=True),
+        run_as=None,
+    )
+    assert len(core_deep.instructions) < 48_000, (
+        f"CORE deep full-mission prompt too large: {len(core_deep.instructions)}"
+    )
+    _, root_body = load_skill_content("coordination/root_agent", "CORE")
+    assert "iterative waves" in root_body
+    assert "risk-clustered" in root_body
+
+    breach_prompt = render_system_prompt(
+        agent_name="BREACH-skill-routing",
+        role="BREACH",
+        available_tools=("exec_command", "list_requests", "create_vulnerability_report"),
+    )
+    assert "save `load_skill`" in breach_prompt
 
 
 def test_core_delegatable_catalog_aliases_and_browser_hybrid_preloads() -> None:

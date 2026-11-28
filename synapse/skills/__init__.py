@@ -342,7 +342,7 @@ def render_delegatable_skills_catalog_xml(
         f'<delegatable_skills target_role="{target_role}" count="{len(entries)}">',
         (
             f"Valid `{target_role}` skills you can assign via `create_agent(skills=[...])` "
-            "(pick 1-3 per specialist, max 5; use exact `category/slug` names):"
+            "(pick 2-5 matching concrete sink classes, max 5; use exact `category/slug` names):"
         ),
     ]
     for category in sorted(by_cat):
