@@ -40,11 +40,15 @@ if TYPE_CHECKING:
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _CONV_PREFIX_RE = re.compile(r"^(?:fix|chore|security)(?:\([^)]*\))?:\s*", re.IGNORECASE)
 _BRACKETED_REPORT_ID_RE = re.compile(r"(?:\s*[\[(]?\bvuln-\d{4,}\b[\])]?)")
-_GATE_ACTOR_TOKEN_RE = re.compile(r"\bgate-vuln-[A-Za-z0-9_-]+\b", re.IGNORECASE)
+_INTERNAL_ACTOR_TOKEN_RE = re.compile(
+    r"\b(?:(?:gate|mend)-vuln-[A-Za-z0-9_-]+|breach-\d+-[A-Za-z0-9_-]+|core-root)\b",
+    re.IGNORECASE,
+)
 _INTERNAL_ROLE_TOKEN_RE = re.compile(
     r"\b(?:SYNAPSE(?:\s+(?:Remediation|Core|MEND|GATE|BREACH))?|MEND|GATE|BREACH)\b"
     r"|\bCORE\s+(?:agent|orchestrator)\b"
 )
+_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 _CONTAINER_VENV_BIN_RE = re.compile(
     r"/tmp/(?:synapse-env-[A-Za-z0-9._-]+|[A-Za-z0-9._-]*venv[A-Za-z0-9._-]*)/bin/"  # noqa: S108  # nosec B108
     r"([A-Za-z0-9._-]+)"
@@ -72,14 +76,10 @@ _INTERNAL_PROSE_LINE_RE = re.compile(
     r")",
     re.IGNORECASE,
 )
-_GATE_APPROVED_LINE_RE = re.compile(r"^\s*GATE\b.*\bapproved\b", re.IGNORECASE)
-_HEADING_PRESENT_RE = re.compile(r"^#{1,3}\s+Summary\b", re.IGNORECASE | re.MULTILINE)
-_CHANGES_HEADING_RE = re.compile(
-    r"^#{1,3}\s+(?:Changes|Before\s*&\s*After)\b", re.IGNORECASE | re.MULTILINE
-)
-_VERIF_HEADING_RE = re.compile(
-    r"^#{1,3}\s+(?:Verification|Testing(?:\s*&\s*Verification)?)\b",
-    re.IGNORECASE | re.MULTILINE,
+_INTERNAL_ACTOR_LINE_RE = re.compile(
+    r"^\s*(?:[-*]\s*\*{0,2})?(?:GATE|MEND|BREACH)\b.*\b"
+    r"(?:approved|withheld|verified|patched|reviewed|handoff)\b",
+    re.IGNORECASE,
 )
 
 
@@ -237,24 +237,28 @@ def _resolve_repo_for_pr(
     )
 
 
-def sanitize_public_pr_title(title: str, *, fallback_title: str = "") -> str:
-    """Return a crisp Conventional Commit PR title free of internal IDs or jargon."""
-    raw = (
-        str(title or "").strip()
-        or str(fallback_title or "").strip()
-        or "remediate security issue"
-    )
-    cleaned = _BRACKETED_REPORT_ID_RE.sub("", raw)
-    cleaned = _GATE_ACTOR_TOKEN_RE.sub("", cleaned)
+def _strip_internal_tokens(value: str) -> str:
+    cleaned = _BRACKETED_REPORT_ID_RE.sub("", value)
+    cleaned = _INTERNAL_ACTOR_TOKEN_RE.sub("", cleaned)
     cleaned = _INTERNAL_ROLE_TOKEN_RE.sub("", cleaned)
-    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip(" \t-:")
-    if not cleaned:
-        cleaned = "remediate security issue"
-    if not _CONV_PREFIX_RE.match(cleaned):
-        cleaned = f"fix(security): {cleaned}"
-    elif not cleaned.lower().startswith("fix("):
-        body_part = _CONV_PREFIX_RE.sub("", cleaned, count=1).strip()
-        cleaned = f"fix(security): {body_part or 'remediate security issue'}"
+    return re.sub(r"\s{2,}", " ", cleaned).strip(" \t-:")
+
+
+def sanitize_public_pr_title(title: str, *, fallback_title: str = "") -> str:
+    """Return a clean PR title preserving contributor style without internal IDs or jargon."""
+    explicit_cleaned = _strip_internal_tokens(str(title or "").strip())
+    fallback_cleaned = _strip_internal_tokens(str(fallback_title or "").strip())
+    if explicit_cleaned:
+        cleaned = explicit_cleaned
+    else:
+        base = fallback_cleaned or "remediate security issue"
+        if not _CONV_PREFIX_RE.match(base):
+            cleaned = f"fix(security): {base}"
+        elif not base.lower().startswith("fix("):
+            body_part = _CONV_PREFIX_RE.sub("", base, count=1).strip()
+            cleaned = f"fix(security): {body_part or 'remediate security issue'}"
+        else:
+            cleaned = base
     if len(cleaned) <= 80:
         return cleaned
     cut = cleaned[:77].rsplit(" ", 1)[0].rstrip(" ,;:-")
@@ -262,10 +266,11 @@ def sanitize_public_pr_title(title: str, *, fallback_title: str = "") -> str:
 
 
 def sanitize_public_pr_text(text: str) -> str:
-    """Normalize container paths and strip any leaked internal SYNAPSE/MEND/GATE jargon."""
+    """Normalize container paths, strip template comments, and drop leaked internal lines."""
     if not text:
         return ""
-    cleaned = _CONTAINER_VENV_BIN_RE.sub(r"\1", text)
+    cleaned = _HTML_COMMENT_RE.sub("", text)
+    cleaned = _CONTAINER_VENV_BIN_RE.sub(r"\1", cleaned)
     cleaned = _CONTAINER_SCRATCH_RE.sub("", cleaned)
     cleaned = _CONTAINER_WORKSPACE_RE.sub("", cleaned)
     cleaned = _CONTAINER_PATCH_TMP_RE.sub("patch", cleaned)
@@ -274,9 +279,9 @@ def sanitize_public_pr_text(text: str) -> str:
 
     filtered_lines: list[str] = []
     for raw_line in cleaned.splitlines():
-        if _INTERNAL_PROSE_LINE_RE.match(raw_line) or _GATE_APPROVED_LINE_RE.match(raw_line):
+        if _INTERNAL_PROSE_LINE_RE.match(raw_line) or _INTERNAL_ACTOR_LINE_RE.match(raw_line):
             continue
-        norm_line = _GATE_ACTOR_TOKEN_RE.sub("", raw_line)
+        norm_line = _INTERNAL_ACTOR_TOKEN_RE.sub("", raw_line)
         norm_line = _BRACKETED_REPORT_ID_RE.sub("", norm_line)
         norm_line = _INTERNAL_ROLE_TOKEN_RE.sub("", norm_line)
         norm_line = re.sub(r"  +", " ", norm_line).rstrip()
@@ -351,52 +356,35 @@ def render_pr_body(
     patch_meta: dict[str, Any],
     governance: GovernanceReport,
 ) -> tuple[str, str]:
-    """Render clean, open-source PR title and Markdown body without internal jargon."""
+    """Render contributor-authored PR title and Markdown body without stub appending."""
+    _ = governance
     raw_title = str(finding.get("title") or "Security remediation").strip()
     explicit_pr_title = str(finding.get("fix_pr_title") or patch_meta.get("pr_title") or "").strip()
     pr_title = sanitize_public_pr_title(explicit_pr_title, fallback_title=raw_title)
 
     raw_body = str(finding.get("fix_pr_body") or patch_meta.get("pr_body") or "").strip()
     cleaned_body = sanitize_public_pr_text(raw_body)
+    if cleaned_body:
+        return pr_title, cleaned_body.rstrip() + "\n"
+
     changed = [str(p) for p in (patch_meta.get("changed_files") or ()) if str(p).strip()]
     verif_block = _format_clean_verification_section(patch_meta)
+    cwe = str(finding.get("cwe") or "").strip()
+    summary_text = sanitize_public_pr_text(
+        str(finding.get("remediation_steps") or finding.get("description") or "").strip()
+    )
+    if not summary_text:
+        summary_text = f"Addresses `{raw_title}`."
+    if cwe and cwe not in summary_text:
+        summary_text = f"{summary_text} ({cwe})"
 
-    lines: list[str] = []
-    if cleaned_body and _HEADING_PRESENT_RE.search(cleaned_body):
-        lines.extend([cleaned_body, ""])
-        if changed and not _CHANGES_HEADING_RE.search(cleaned_body):
-            lines.extend(["## Changes", ""])
-            lines.extend(f"- `{p}`" for p in changed)
-            lines.append("")
-        if verif_block and not _VERIF_HEADING_RE.search(cleaned_body):
-            lines.extend(["## Verification", "", verif_block, ""])
-    else:
-        cwe = str(finding.get("cwe") or "").strip()
-        summary_text = cleaned_body or sanitize_public_pr_text(
-            str(finding.get("remediation_steps") or finding.get("description") or "").strip()
-        )
-        if not summary_text:
-            summary_text = f"Addresses `{raw_title}`."
-        if cwe and cwe not in summary_text:
-            summary_text = f"{summary_text} ({cwe})"
-        lines.extend(["## Summary", "", summary_text, ""])
-        if changed:
-            lines.extend(["## Changes", ""])
-            lines.extend(f"- `{p}`" for p in changed)
-            lines.append("")
-        if verif_block:
-            lines.extend(["## Verification", "", verif_block, ""])
-
-    if governance.pr_template_content:
-        lines.extend(
-            [
-                "---",
-                "## Repository PR Checklist",
-                "",
-                governance.pr_template_content,
-                "",
-            ]
-        )
+    lines: list[str] = ["## Summary", "", summary_text, ""]
+    if changed:
+        lines.extend(["## Changes", ""])
+        lines.extend(f"- `{p}`" for p in changed)
+        lines.append("")
+    if verif_block:
+        lines.extend(["## Verification", "", verif_block, ""])
     return pr_title, "\n".join(lines).rstrip() + "\n"
 
 
@@ -460,12 +448,34 @@ def _resolve_base_refs(
 def _extract_commit_summary(pr_body: str, finding: Mapping[str, Any]) -> str:
     """Extract a crisp 1-2 sentence commit body with zero internal jargon."""
     clean_body = sanitize_public_pr_text(pr_body)
-    paragraphs = [
-        p.strip()
-        for p in re.split(r"\n\s*\n", clean_body)
-        if p.strip()
-        and not p.strip().startswith(("#", "|", "```", "> [!"))
-    ]
+    paragraphs: list[str] = []
+    current: list[str] = []
+    in_fence = False
+    for raw_line in clean_body.splitlines():
+        stripped = raw_line.strip()
+        if stripped.startswith("```"):
+            in_fence = not in_fence
+            if current:
+                paragraphs.append(" ".join(current))
+                current = []
+            continue
+        if in_fence:
+            continue
+        if (
+            not stripped
+            or bool(re.match(r"^#{1,6}\s+\S", stripped))
+            or stripped.startswith(("|", "> [!"))
+            or bool(re.match(r"^[-*_]{3,}$", stripped))
+            or bool(re.match(r"^[-*]\s+\[[ xX]\]", stripped))
+            or bool(re.match(r"^modified\s+files\s*:", stripped, re.IGNORECASE))
+        ):
+            if current:
+                paragraphs.append(" ".join(current))
+                current = []
+            continue
+        current.append(stripped)
+    if current:
+        paragraphs.append(" ".join(current))
     if paragraphs:
         return paragraphs[0][:300].strip()
     fallback = sanitize_public_pr_text(str(finding.get("description") or "").strip())
@@ -579,6 +589,11 @@ def _staged_proposal_meta(staged: PRStageResult) -> dict[str, Any]:
         ),
         "pr_template_path": (
             str(staged.governance.pr_template_path) if staged.governance.pr_template_path else None
+        ),
+        "contributing_path": (
+            str(staged.governance.contributing_path)
+            if staged.governance.contributing_path
+            else None
         ),
         "changed_files": list(staged.changed_files),
     }

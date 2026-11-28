@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import posixpath
 import re
 import shlex
@@ -10,6 +11,10 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from synapse.remediation.github_auth import (
+    _CONTRIBUTING_CANDIDATES,
+    _PR_TEMPLATE_CANDIDATES,
+)
 from synapse.report.state import normalize_repo_relative_path
 
 
@@ -26,6 +31,61 @@ SYNAPSE_BASE_TAG = "synapse-base"
 _SAFE_COMPONENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 _MAX_HUNK_DISPLAY_CHARS = 2_400
+_MAX_REPO_GUIDELINE_CHARS = 3_500
+
+_READ_REPO_GUIDELINES_SCRIPT = """
+import json, os, sys
+root, contrib_json, tpl_json, limit_raw = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+limit = int(limit_raw)
+
+def find_ci(rel_path):
+    cur = root
+    for part in rel_path.split("/"):
+        exact = os.path.join(cur, part)
+        if os.path.exists(exact):
+            cur = exact
+            continue
+        if not os.path.isdir(cur):
+            return None
+        match = next((e for e in os.listdir(cur) if e.lower() == part.lower()), None)
+        if match is None:
+            return None
+        cur = os.path.join(cur, match)
+    return cur if os.path.isfile(cur) and not os.path.islink(cur) else None
+
+def _read_capped(p):
+    with open(p, encoding="utf-8", errors="replace") as fh:
+        text = fh.read().strip()
+    rel_out = os.path.relpath(p, root).replace(os.sep, "/")
+    if len(text) > limit:
+        note = f"\\n... (truncated; inspect {rel_out} in scratch if needed)"
+        text = text[:limit].rstrip() + note
+    return rel_out, text
+
+def read_first(candidates, *, check_tpl_dir=False):
+    for rel in candidates:
+        p = find_ci(rel)
+        if p is not None:
+            return _read_capped(p)
+    if check_tpl_dir:
+        tpl_dir = os.path.join(root, ".github", "PULL_REQUEST_TEMPLATE")
+        if os.path.isdir(tpl_dir):
+            mds = sorted(f for f in os.listdir(tpl_dir) if f.lower().endswith(".md"))
+            if mds:
+                p = os.path.join(tpl_dir, mds[0])
+                if os.path.isfile(p) and not os.path.islink(p):
+                    return _read_capped(p)
+    return "", ""
+
+cp, cc = read_first(json.loads(contrib_json))
+tp, tc = read_first(json.loads(tpl_json), check_tpl_dir=True)
+sys.stdout.write(json.dumps({
+    "contributing_path": cp,
+    "contributing_content": cc,
+    "pr_template_path": tp,
+    "pr_template_content": tc,
+}))
+"""
 
 _GIT_C_ESCAPES: dict[str, int] = {
     "a": 0x07,
@@ -135,6 +195,10 @@ class ScratchWorkspaceInfo:
     is_git_repo: bool
     base_is_dirty: bool
     workspace_baseline_status: str
+    contributing_path: str = ""
+    contributing_content: str = ""
+    pr_template_path: str = ""
+    pr_template_content: str = ""
 
 
 @dataclass(frozen=True)
@@ -303,6 +367,39 @@ async def _snapshot_tree_manifest(
     return _to_text(out)
 
 
+async def _read_repo_pr_guidelines(
+    sandbox_session: BaseSandboxSession,
+    scratch_dir: str,
+) -> tuple[str, str, str, str]:
+    """Read bounded ``CONTRIBUTING.md`` and PR template files from *scratch_dir*."""
+    rc, out, _ = await _run_exec(
+        sandbox_session,
+        "python3",
+        "-c",
+        _READ_REPO_GUIDELINES_SCRIPT,
+        scratch_dir,
+        json.dumps(_CONTRIBUTING_CANDIDATES),
+        json.dumps(_PR_TEMPLATE_CANDIDATES),
+        str(_MAX_REPO_GUIDELINE_CHARS),
+        check=False,
+        timeout=15.0,
+    )
+    if rc != 0:
+        return "", "", "", ""
+    try:
+        parsed = json.loads(_to_text(out))
+    except (ValueError, TypeError):
+        return "", "", "", ""
+    if not isinstance(parsed, dict):
+        return "", "", "", ""
+    return (
+        str(parsed.get("contributing_path") or ""),
+        str(parsed.get("contributing_content") or ""),
+        str(parsed.get("pr_template_path") or ""),
+        str(parsed.get("pr_template_content") or ""),
+    )
+
+
 async def prepare_scratch_workspace(
     sandbox_session: BaseSandboxSession,
     *,
@@ -468,6 +565,9 @@ async def prepare_scratch_workspace(
         SYNAPSE_BASE_TAG,
         base_commit,
     )
+    contrib_path, contrib_text, tpl_path, tpl_text = await _read_repo_pr_guidelines(
+        sandbox_session, scratch_dir
+    )
     return ScratchWorkspaceInfo(
         report_id=safe_id,
         scratch_dir=scratch_dir,
@@ -478,6 +578,10 @@ async def prepare_scratch_workspace(
         is_git_repo=is_git_repo,
         base_is_dirty=base_is_dirty,
         workspace_baseline_status=workspace_baseline_status,
+        contributing_path=contrib_path,
+        contributing_content=contrib_text,
+        pr_template_path=tpl_path,
+        pr_template_content=tpl_text,
     )
 
 

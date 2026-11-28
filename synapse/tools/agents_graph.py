@@ -464,9 +464,10 @@ def _check_mend_pr_bounce(
             "error": (
                 f"MEND must supply clean public PR fields ({', '.join(missing_pr)}) "
                 "to agent_finish(summary=..., pr_title=..., pr_body=...). Keep GATE "
-                "provenance in `summary`, put a Conventional Commit title (<=78 chars) "
-                "in `pr_title`, and put a maintainer-ready Markdown PR body in "
-                "`pr_body` (zero MEND/GATE/SYNAPSE/finding-ID/diff_sha256//tmp jargon)."
+                "provenance in `summary`, put a concise repo-native title (<=78 chars) "
+                "in `pr_title`, and put a maintainer-ready Markdown PR description in "
+                "`pr_body` (zero MEND/GATE/SYNAPSE/Caido/agent-browser/finding-ID/"
+                "diff_sha256//tmp jargon)."
             ),
         },
         ensure_ascii=False,
@@ -483,9 +484,9 @@ def agent_finish(
 ) -> str:
     """Complete a BREACH, MEND, or GATE agent assignment and hand back the summary.
 
-    For ``MEND``, supply both ``pr_title`` (Conventional Commit open-source PR title,
+    For ``MEND``, supply both ``pr_title`` (concise repo-native open-source PR title,
     ``<= 78`` chars, zero internal jargon) and ``pr_body`` (maintainer-ready Markdown PR
-    description with zero internal terms like MEND/GATE/SYNAPSE/finding IDs/SHA-256//tmp).
+    description matching repo conventions with zero internal agent/scanner/proxy terms).
     """
     inner, agent_id, agent_name, role = _actor_meta(ctx)
     clean_summary = str(summary or "").strip()

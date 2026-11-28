@@ -71,6 +71,9 @@ def _setup_approved_finding_and_repo(
         (repo / ".github" / "pull_request_template.md").write_text(
             "## Checklist\n- [ ] Tests pass\n"
         )
+        (repo / "CONTRIBUTING.md").write_text(
+            "# Contributing\nUse concise imperative PR titles and run unit tests.\n"
+        )
     _git(repo, "add", "-A")
     _git(repo, "commit", "-m", "initial")
     base_sha = _git(repo, "rev-parse", "HEAD")
@@ -192,7 +195,10 @@ def test_stage_pr_isolated_worktree_preserves_branch_dirty_tree_and_rebase(tmp_p
     assert staged.rebased is False
     assert staged.staged_diff_sha256 == diff_sha
     assert staged.proposal_md_path.is_file()
-    assert "## Checklist" in staged.pr_body
+    assert "## Repository PR Checklist" not in staged.pr_body
+    assert "- [ ] Tests pass" not in staged.pr_body
+    assert staged.governance.pr_template_path is not None
+    assert staged.governance.contributing_path is not None
     assert "[vuln-0001]" not in staged.pr_title
     assert state.get_pr_record("vuln-0001") is not None
 
@@ -201,6 +207,7 @@ def test_stage_pr_isolated_worktree_preserves_branch_dirty_tree_and_rebase(tmp_p
     assert len(_git(repo, "worktree", "list", "--porcelain").split("worktree ")) == 2
 
     commit_body = _git(repo, "log", "-1", "--format=%B", staged.branch_name)
+    assert "Enforces caller ownership before fetch()." in commit_body
     assert "Synapse-Report-Id" not in commit_body
     assert "Synapse-Gate-Diff-Sha256" not in commit_body
     assert "vuln-0001" not in commit_body
@@ -759,6 +766,7 @@ def test_cli_remediate_exits_nonzero_on_error_decision(tmp_path: Path, monkeypat
 
 def test_clean_oss_pr_sanitization_and_collision_deduplication(tmp_path: Path) -> None:
     from synapse.remediation.github_pr import (
+        _extract_commit_summary,
         build_clean_pr_branch_name,
         sanitize_public_pr_text,
         sanitize_public_pr_title,
@@ -770,16 +778,31 @@ def test_clean_oss_pr_sanitization_and_collision_deduplication(tmp_path: Path) -
         )
         == "fix(security): Block public admin signup via"
     )
+    # Explicit contributor title styles are preserved without forcing fix(security): prefix
+    assert (
+        sanitize_public_pr_title("Parameterize password login lookup")
+        == "Parameterize password login lookup"
+    )
+    assert (
+        sanitize_public_pr_title("fix(auth): validate session ownership [vuln-0001]")
+        == "fix(auth): validate session ownership"
+    )
+    assert (
+        sanitize_public_pr_title("", fallback_title="SQL injection [vuln-0009]")
+        == "fix(security): SQL injection"
+    )
     noisy_body = (
         "Invariant: Users cannot self-assign admin.\n"
         "GATE Reviewer: gate-vuln-0006-r1\n"
+        "MEND verified patch cleanly.\n"
         "Verified Diff SHA-256: " + ("a" * 64) + "\n"
         "Coverage inventory: /tmp/synapse-scratch/vuln-0006/app.py\n"
+        "<!-- internal template guidance -->\n"
         "## Summary\n\n"
-        "Forces `admin=False` during user registration (CWE-269).\n\n"
+        "Forces `admin=False` during user registration (CWE-269) via feature gate checks.\n\n"
         "## Verification\n\n"
         "- `/tmp/synapse-env-vuln-0006/bin/python -m unittest tests/test_auth.py` — Passed\n"
-        "- Audited against synapse-base\n"
+        "- Audited against synapse-base by mend-vuln-0006 and breach-01-deadbeef\n"
     )
     pr_title, pr_body = render_pr_body(
         finding={
@@ -788,7 +811,7 @@ def test_clean_oss_pr_sanitization_and_collision_deduplication(tmp_path: Path) -
             "severity": "critical",
             "cwe": "CWE-269",
             "fix_pr_title": (
-                "fix(security): prevent public registration from assigning admin privileges"
+                "fix(auth): prevent public registration from assigning admin privileges"
             ),
             "fix_pr_body": noisy_body,
         },
@@ -799,7 +822,7 @@ def test_clean_oss_pr_sanitization_and_collision_deduplication(tmp_path: Path) -
         },
         governance=inspect_repo_governance(tmp_path),
     )
-    assert pr_title == "fix(security): prevent public registration from assigning admin privileges"
+    assert pr_title == "fix(auth): prevent public registration from assigning admin privileges"
     for forbidden in (
         "MEND",
         "GATE",
@@ -807,6 +830,8 @@ def test_clean_oss_pr_sanitization_and_collision_deduplication(tmp_path: Path) -
         "SYNAPSE",
         "vuln-0006",
         "gate-vuln-",
+        "mend-vuln-",
+        "breach-01-",
         "diff_sha256",
         "synapse-base",
         "Coverage inventory",
@@ -814,11 +839,49 @@ def test_clean_oss_pr_sanitization_and_collision_deduplication(tmp_path: Path) -
         "Verified Diff SHA-256",
         "/tmp/synapse-",
         "Invariant:",
+        "internal template guidance",
     ):
         assert forbidden not in pr_title, f"Leaked {forbidden!r} in PR title"
         assert forbidden not in pr_body, f"Leaked {forbidden!r} in PR body"
     assert "python -m unittest tests/test_auth.py" in pr_body
-    assert "## Changes" in pr_body
+    assert "feature gate checks" in pr_body
+    assert "## Changes" not in pr_body
+    assert "## Repository PR Checklist" not in pr_body
+
+    # Empty fix_pr_body synthesizes a clean fallback without appending raw PR template stubs
+    fallback_dir = tmp_path / "fallback_repo"
+    (fallback_dir / ".github").mkdir(parents=True)
+    (fallback_dir / "CONTRIBUTING.md").write_text("Follow repo conventions.\n")
+    (fallback_dir / ".github" / "PULL_REQUEST_TEMPLATE.md").write_text(
+        "### Description\n<!-- stub -->\n- [ ] Unchecked item\n"
+    )
+    fb_gov = inspect_repo_governance(fallback_dir)
+    assert fb_gov.contributing_path == fallback_dir / "CONTRIBUTING.md"
+    assert "Follow repo conventions." in fb_gov.contributing_content
+    _, fb_body = render_pr_body(
+        finding={
+            "report_id": "vuln-0007",
+            "title": "Missing auth check",
+            "cwe": "CWE-306",
+            "description": "Endpoint lacks authentication.",
+        },
+        patch_meta={"diff_sha256": "c" * 64, "changed_files": ["routes/admin.py"]},
+        governance=fb_gov,
+    )
+    assert "## Summary" in fb_body
+    assert "## Changes" in fb_body
+    assert "## Repository PR Checklist" not in fb_body
+    assert "- [ ] Unchecked item" not in fb_body
+
+    # _extract_commit_summary extracts actual prose even when no blank line follows heading
+    compact_pr = (
+        "## Summary\nPrevent SQL injection in login via ORM lookup.\n\n"
+        "Modified files: `routes/login.ts`, `test/api/login.test.ts`.\n"
+    )
+    assert (
+        _extract_commit_summary(compact_pr, {"description": "fallback"})
+        == "Prevent SQL injection in login via ORM lookup."
+    )
 
     clean_sanitized = sanitize_public_pr_text("/tmp/iso-venv/bin/pytest -q")
     assert clean_sanitized == "pytest -q"

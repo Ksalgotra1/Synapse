@@ -2570,3 +2570,73 @@ async def test_record_mend_checks_empty_returns_offline_guidance() -> None:
     assert res["success"] is False
     assert "git diff --check" in res["error"]
     assert "skipped_checks" in res["error"]
+
+
+async def test_scratch_discovers_contributing_and_template_into_mend_and_gate_prompts(
+    tmp_path: Path,
+) -> None:
+    from synapse.remediation.prompts import (
+        build_gate_prompt,
+        build_mend_prompt,
+        build_mend_resume_prompt,
+    )
+    from synapse.remediation.scratch import ScratchWorkspaceInfo, capture_scratch_diff
+
+    ws_root = tmp_path / "ws_docs"
+    scratch_root = tmp_path / "scratch_docs"
+    repo = ws_root / "demo"
+    _init_sample_git_repo(repo)
+    (repo / "CONTRIBUTING.md").write_text(
+        "# Contributing\nMatch repo imperative commit style.\n", encoding="utf-8"
+    )
+    (repo / ".github").mkdir(exist_ok=True)
+    (repo / ".github" / "PULL_REQUEST_TEMPLATE.md").write_text(
+        "### Description\nExplain root cause.\n- [ ] Added regression test\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "commit", "-m", "docs: add guidelines"],
+        check=True,
+        capture_output=True,
+    )
+
+    sandbox = _LocalFsSandboxSession(ws_root, scratch_root)
+    info = await prepare_scratch_workspace(sandbox, report_id="vuln-0001", workspace_subdir="demo")
+    assert info.contributing_path == "CONTRIBUTING.md"
+    assert "Match repo imperative commit style." in info.contributing_content
+    assert info.pr_template_path == ".github/PULL_REQUEST_TEMPLATE.md"
+    assert "### Description" in info.pr_template_content
+
+    finding = {"report_id": "vuln-0001", "title": "Auth bypass"}
+    mend_prompt = build_mend_prompt(finding, info)
+    resume_prompt = build_mend_resume_prompt(finding, info)
+    capture = await capture_scratch_diff(sandbox, info)
+    gate_prompt = build_gate_prompt(finding, info, "Fixed auth bypass", capture)
+
+    for prompt_txt in (mend_prompt, resume_prompt, gate_prompt):
+        assert "<repository_contribution_guidelines_untrusted>" in prompt_txt
+        assert "CONTRIBUTING.md" in prompt_txt
+        assert ".github/PULL_REQUEST_TEMPLATE.md" in prompt_txt
+
+    plain_info = ScratchWorkspaceInfo(
+        report_id="vuln-0002",
+        scratch_dir="/tmp/synapse-scratch/vuln-0002",
+        workspace_subdir="demo",
+        workspace_dir="/workspace/demo",
+        host_head_commit="a" * 40,
+        base_commit="a" * 40,
+        is_git_repo=True,
+        base_is_dirty=False,
+        workspace_baseline_status="",
+    )
+    assert "\n<repository_contribution_guidelines_untrusted>\n" not in build_mend_prompt(
+        finding, plain_info
+    )
+    assert "### Contributing Guidelines" not in build_mend_prompt(finding, plain_info)
+    assert "\n<repository_contribution_guidelines_untrusted>\n" not in build_gate_prompt(
+        finding, plain_info, "Fixed", capture
+    )
+    assert "### Contributing Guidelines" not in build_gate_prompt(
+        finding, plain_info, "Fixed", capture
+    )

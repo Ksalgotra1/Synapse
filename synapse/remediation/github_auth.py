@@ -41,6 +41,11 @@ _SECURITY_CANDIDATES = (
     ".github/SECURITY.md",
     "docs/SECURITY.md",
 )
+_CONTRIBUTING_CANDIDATES = (
+    "CONTRIBUTING.md",
+    ".github/CONTRIBUTING.md",
+    "docs/CONTRIBUTING.md",
+)
 _PR_TEMPLATE_CANDIDATES = (
     ".github/pull_request_template.md",
     ".github/PULL_REQUEST_TEMPLATE.md",
@@ -52,13 +57,15 @@ _APP_TOKEN_CACHE: dict[tuple[str, str, str], tuple[str, float]] = {}
 
 @dataclass(frozen=True)
 class GovernanceReport:
-    """Repository ``SECURITY.md`` disclosure posture & PR template discovery."""
+    """Repository ``SECURITY.md`` disclosure posture, contributing guide & PR template."""
 
     advises_private_disclosure: bool
     security_policy_path: Path | None
     advisory_excerpt: str
     pr_template_path: Path | None
     pr_template_content: str
+    contributing_path: Path | None = None
+    contributing_content: str = ""
 
 
 @dataclass(frozen=True)
@@ -163,12 +170,23 @@ def inspect_repo_governance(repo_path: Path) -> GovernanceReport:
                 tpl_path = first_md
                 tpl_body = first_md.read_text(encoding="utf-8", errors="replace").strip()
 
+    contrib_path: Path | None = None
+    contrib_body = ""
+    for rel in _CONTRIBUTING_CANDIDATES:
+        found = _find_case_insensitive(repo_path, rel)
+        if found is not None:
+            contrib_path = found
+            contrib_body = found.read_text(encoding="utf-8", errors="replace").strip()
+            break
+
     return GovernanceReport(
         advises_private_disclosure=advises_private,
         security_policy_path=sec_path,
         advisory_excerpt=excerpt,
         pr_template_path=tpl_path,
         pr_template_content=tpl_body,
+        contributing_path=contrib_path,
+        contributing_content=contrib_body,
     )
 
 

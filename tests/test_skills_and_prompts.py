@@ -1345,12 +1345,16 @@ def test_mend_gate_isolation_and_secret_redaction_rules() -> None:
     _, mend_body = load_skill_content("analysis/mend_remediation", "MEND")
     assert "already in context" in mend_body
     assert "skipped_checks" in mend_body
+    assert "CONTRIBUTING.md" in mend_body
+    assert "Before/After table" not in mend_body
 
     _, gate_body = load_skill_content("analysis/gate_review", "GATE")
     assert "plaintext credentials" in gate_body
     assert "README.md" in gate_body
     assert "submit_gate_verdict" in gate_body
     assert "explicitly asserted the vulnerable behavior" in gate_body
+    assert "CONTRIBUTING.md" in gate_body
+    assert "Caido" in gate_body
 
     assert "pr_title" in mend_agent.instructions
     assert "pr_body" in mend_agent.instructions
