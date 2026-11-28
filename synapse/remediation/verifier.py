@@ -265,6 +265,35 @@ def record_mend_checks(
     )
 
 
+def _build_check_env_preamble(scratch_info: ScratchWorkspaceInfo) -> str:
+    """Build shell preamble exposing scratch/shared dep bins and container-global NODE_PATH."""
+    q_scratch = shlex.quote(scratch_info.scratch_dir)
+    shared_dir = str(getattr(scratch_info, "shared_deps_dir", "") or "").strip()
+    path_probe = (
+        f"for _d in {q_scratch}/.venv/bin {q_scratch}/venv/bin "
+        f"{q_scratch}/node_modules/.bin {q_scratch}/*/node_modules/.bin"
+    )
+    node_probe = (
+        '_NP="/home/pentester/.npm-global/lib/node_modules"; '
+        f'[ -d {q_scratch}/node_modules ] && _NP={q_scratch}/node_modules:"$_NP"'
+    )
+    if shared_dir:
+        q_shared = shlex.quote(shared_dir)
+        path_probe += (
+            f" {q_shared}/.venv/bin {q_shared}/venv/bin "
+            f"{q_shared}/node_modules/.bin {q_shared}/*/node_modules/.bin"
+        )
+        node_probe += f'; [ -d {q_shared}/node_modules ] && _NP={q_shared}/node_modules:"$_NP"'
+    path_probe += '; do [ -d "$_d" ] && PATH="$_d:$PATH"; done; export PATH'
+    node_probe += '; export NODE_PATH="${NODE_PATH:+$NODE_PATH:}$_NP"'
+    return (
+        f"cd {q_scratch} && "
+        "export PYTHONDONTWRITEBYTECODE=1 && "
+        "export PYTEST_ADDOPTS='-o cache_dir=/tmp/synapse-pytest-cache' && "
+        f"{path_probe} && {node_probe}"
+    )
+
+
 async def run_harness_checks(
     sandbox_session: BaseSandboxSession,
     scratch_info: ScratchWorkspaceInfo,
@@ -294,7 +323,7 @@ async def run_harness_checks(
             skipped_checks=skipped_list,
         )
 
-    q_scratch = shlex.quote(scratch_info.scratch_dir)
+    env_preamble = _build_check_env_preamble(scratch_info)
     results: list[CheckExecutionResult] = []
     for item in entries:
         kind_raw = str(item.get("kind") or "test")
@@ -303,15 +332,10 @@ async def run_harness_checks(
         desc = str(item.get("description") or "").strip()
         timeout_s = max(5, min(300, int(item.get("timeout_s") or 120)))
 
-        wrapped = (
-            f"cd {q_scratch} && "
-            f"PYTHONDONTWRITEBYTECODE=1 "
-            f"PYTEST_ADDOPTS='-o cache_dir=/tmp/synapse-pytest-cache' "
-            f"bash -lc {shlex.quote(cmd)}"
-        )
+        wrapped = f"{env_preamble} && bash -c {shlex.quote(cmd)}"
         started = time.monotonic()
         try:
-            res = await sandbox_session.exec("bash", "-c", wrapped, timeout=float(timeout_s))
+            res = await sandbox_session.exec("bash", "-lc", wrapped, timeout=float(timeout_s))
             elapsed_ms = int((time.monotonic() - started) * 1000)
             exit_code = int(res.exit_code)
             results.append(

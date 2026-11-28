@@ -14,11 +14,13 @@ Increase white-box coverage by combining source-aware triage with dynamic valida
 ## Recommended Workflow
 
 1. Run a single Stage-1 bootstrap pass before deep fan-out:
-   - Execute one language-scoped baseline SAST/SCA bundle (`opengrep` restricted to detected stack languages + `generic/secrets`, `sg`/`tree-sitter`, `gitleaks`/`trufflehog`, `trivy fs --offline-scan`).
-   - Enumerate **every concrete backend route/handler/entrypoint** (from routers, OpenAPI/GraphQL specs, controllers, error handlers, and lifecycle/setup/reset routes) **AND frontend/SPA client routes, templates, client auth guards, and DOM sinks** — never stop at an SPA catch-all or summarize routes with wildcards (`/users/*`).
-   - Verify a live deployed URL OR boot **one** shared live app instance, seed non-admin test principals, and publish risk-clustered route + sink groups (`file:line` leads and SAST/secrets/SCA summary) plus URL, port, venv path, frontend routes, and credentials to shared team notes so Stage-2 hunters reuse them.
-2. Partition Stage-2 dynamic PoC validation by cohesive bounded positive route/component ownership (~5-12 routes or 1-2 related sink families per hunter; no negative cross-exclusions), launch a dedicated browser/SPA hunter (`tooling/agent_browser`, `vulnerabilities/xss`, `vulnerabilities/browser_security`) whenever a web frontend or HTML UI is present, and run follow-up closure waves on unprobed source sinks.
-3. Perform a post-evidence pass to chain confirmed primitives into higher-impact exploits and keep every finding evidence-driven.
+   - Run one bounded SAST/SCA baseline (`opengrep` with `--timeout 5 --timeout-threshold 1 --max-memory 2048 --exclude ...` + fallback, decoupled `sg`/`tree-sitter`, `gitleaks`/`trufflehog`, `trivy fs --offline-scan` + `retire` fallback on `num=0`).
+   - Enumerate concrete backend routes/handlers **and** frontend/SPA routes, client guards, and DOM sinks (no wildcards or SPA catch-alls).
+   - Verify a live URL or boot **1** shared app, seed non-admin principals, and publish granular `5–10`-route risk groups (`file:line` leads, URL, venv, credentials, SPA routes) to team notes.
+2. Execute Stage-2 discovery in two layers:
+   - **Wave 1 (Tight Owners):** `6–8` backend hunters (`5–10` routes each) + `1` browser/SPA hunter (`20+` route apps). Checklist every route on turn 1, test all flaw classes before exit, keep coverage rows atomic (`attack_classes_tested`), file 1 report per broken endpoint/control.
+   - **Wave 2 (Class Sweeps + Capped Closure):** Sweep uncovered classes (Mass Assignment, Direct File/Key/Log/Null-Byte Exposure, Auth/JWT/CSRF/Enum, SQL/NoSQL/Cmd/SSTI, SCA) before finishing; cap retries on runtime-blocked rows at 1 pass.
+3. Run a post-evidence chaining pass and calibrate findings cleanly.
 
 ## Source-Aware Triage Stack
 
@@ -43,5 +45,5 @@ Coverage target per repository:
 ## Validation Guardrails
 
 - Static findings are hypotheses until validated.
-- Dynamic exploitation evidence is still required before vulnerability reporting.
+- Dynamic live proof is required for `confidence: high`. File `confidence: medium` (naming the exact runtime gate in `confidence_rationale`) when a complete `source -> control -> sink -> impact` trace is confirmed in shipped code but live reproduction is blocked strictly by an observed env/feature gate. Calibrate Low/Medium findings via CVSS 3.1 (`Downgrade, Don't Delete`).
 - Keep scanner output concise, deduplicated, and mapped to concrete code locations.

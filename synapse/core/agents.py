@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import threading
@@ -25,6 +26,7 @@ from synapse.core.sessions import (
     sanitize_session_for_resume,
 )
 from synapse.report.writer import atomic_write_json
+from synapse.tools.blackboard import is_coarse_coverage_surface
 from synapse.tools.registry import build_mission_tools, has_web_search_credentials
 
 
@@ -754,11 +756,18 @@ class AgentCoordinator:
             "not_applicable": 0,
             "needs_follow_up": 0,
         }
+        coarse_rows = 0
         open_follow_ups: list[dict[str, Any]] = []
         for entry in entries:
             outcome = str(entry.get("outcome") or "")
             if outcome in counts:
                 counts[outcome] += 1
+            if outcome in (
+                "reported",
+                "no_issue_found",
+                "ruled_out",
+            ) and is_coarse_coverage_surface(str(entry.get("surface") or "")):
+                coarse_rows += 1
             if outcome == "needs_follow_up" and len(open_follow_ups) < 6:
                 open_follow_ups.append(
                     {
@@ -769,6 +778,7 @@ class AgentCoordinator:
         return {
             "total": len(entries),
             **counts,
+            "coarse_rows": coarse_rows,
             "open_follow_ups": open_follow_ups,
         }
 
@@ -812,6 +822,12 @@ class AgentCoordinator:
         coverage = self._coverage_summary()
         if coverage is not None:
             telemetry["coverage"] = coverage
+        if self.report_state is not None:
+            findings = self.report_state.list_findings()
+            dep_count = sum(
+                1 for item in findings if str(item.get("report_type") or "") == "dependency"
+            )
+            telemetry["dependency_reports"] = dep_count
         return telemetry
 
     def graph_snapshot(self) -> dict[str, Any]:
@@ -839,6 +855,44 @@ class AgentCoordinator:
             "telemetry": self.mission_telemetry(),
         }
 
+    def _rollback_failed_spawn(self, child_id: str, child_session: SQLiteSession | None) -> None:
+        if child_session is not None:
+            with contextlib.suppress(Exception):
+                child_session.close()
+        with self._lock:
+            self._nodes.pop(child_id, None)
+            self._inboxes.pop(child_id, None)
+            self._sessions.pop(child_id, None)
+            self._wake_events.pop(child_id, None)
+            self._wake_loops.pop(child_id, None)
+            self._last_activity_mono.pop(child_id, None)
+            self._tasks.pop(child_id, None)
+            self._persist_locked()
+
+    def _enforce_spawn_budget_guard(self, name: str) -> None:
+        if (
+            self.budget_controller is None
+            or self.budget_controller.budget_policy != "stop"
+            or self.budget_controller.max_budget_usd is None
+            or self.ledger is None
+        ):
+            return
+        spent = float(self.ledger.snapshot().total_cost_usd)
+        limit = float(self.budget_controller.max_budget_usd)
+        if spent >= limit * SUBAGENT_BUDGET_RESERVE:
+            f_count = (
+                len(self.report_state.list_findings()) if self.report_state is not None else 0
+            )
+            c_count = (
+                len(self.coverage_store.list_entries()) if self.coverage_store is not None else 0
+            )
+            raise RuntimeError(
+                f"Subagent budget reserve ({round(SUBAGENT_BUDGET_RESERVE * 100)}%) "
+                f"reached (${spent:.4f} / ${limit:.2f}); cannot spawn {name!r}. "
+                f"Reconcile current state (findings={f_count}, coverage={c_count}) "
+                "via list_reports() / list_coverage() and conclude with finish_scan."
+            )
+
     async def spawn_child(
         self,
         *,
@@ -858,32 +912,9 @@ class AgentCoordinator:
                 )
             raise ValueError(f"Unsupported child role {role!r}; CORE cannot be spawned.")
 
-        if (
-            self.budget_controller is not None
-            and self.budget_controller.budget_policy == "stop"
-            and self.budget_controller.max_budget_usd is not None
-            and self.ledger is not None
-        ):
-            spent = float(self.ledger.snapshot().total_cost_usd)
-            limit = float(self.budget_controller.max_budget_usd)
-            if spent >= limit * SUBAGENT_BUDGET_RESERVE:
-                f_count = (
-                    len(self.report_state.list_findings())
-                    if self.report_state is not None
-                    else 0
-                )
-                c_count = (
-                    len(self.coverage_store.list_entries())
-                    if self.coverage_store is not None
-                    else 0
-                )
-                raise RuntimeError(
-                    f"Subagent budget reserve ({round(SUBAGENT_BUDGET_RESERVE * 100)}%) "
-                    f"reached (${spent:.4f} / ${limit:.2f}); cannot spawn {name!r}. "
-                    f"Reconcile current state (findings={f_count}, coverage={c_count}) "
-                    "via list_reports() / list_coverage() and conclude with finish_scan."
-                )
+        self._enforce_spawn_budget_guard(name)
 
+        # Validate hierarchy and build agent/skills BEFORE reserving a slot or mutating state.
         with self._lock:
             parent_node = self._nodes.get(parent_id)
             if parent_node is None:
@@ -901,33 +932,8 @@ class AgentCoordinator:
                 raise RuntimeError(
                     f"Maximum agent nesting depth ({self.max_agent_depth}) exceeded."
                 )
-            child_id = f"{role.lower()}-{self._next_child_seq:02d}-{uuid.uuid4().hex[:6]}"
-            self._next_child_seq += 1
-            node = AgentNode(
-                agent_id=child_id,
-                name=name,
-                role=role,
-                parent_id=parent_id,
-                depth=next_depth,
-                task=task,
-                skills=list(skills),
-                status="queued",
-                inherit_context=effective_inherit,
-                report_id=report_id,
-            )
-            self._nodes[child_id] = node
-            self._inboxes[child_id] = []
-            self._ensure_wake_event_locked(child_id)
+            parent_name = parent_node.name
             parent_session = self._sessions.get(parent_id)
-            self._persist_locked()
-
-        child_session = create_agent_session(self.run_dir, child_id)
-        with self._lock:
-            self._sessions[child_id] = child_session
-
-        cloned_count = 0
-        if effective_inherit and parent_session is not None:
-            cloned_count = await clone_session_history(parent_session, child_session)
 
         allow_graph = role in ("BREACH", "MEND") and next_depth < self.max_agent_depth
         extra_tools = build_mission_tools(
@@ -955,37 +961,75 @@ class AgentCoordinator:
             interactive=self.interactive,
             include_proxy_tools=(role in ("BREACH", "MEND")),
         )
-        child_input = build_child_task_input(
-            task=task,
-            parent_name=parent_node.name,
-            role=role,
-            targets=self.targets,
-            workspace_mounts=self.workspace_mounts,
-            report_id=report_id,
-            inherited_context=(cloned_count > 0),
-            excluded_paths=self.settings.runtime.exclude_paths,
-            max_rps=self.settings.runtime.max_rps,
-        )
-        if self.event_bus is not None:
-            self.event_bus.emit(
-                "agent_lifecycle",
-                agent_id=child_id,
-                agent_name=name,
-                role=role,
-                data={
-                    "status": "queued",
-                    "parent_id": parent_id,
-                    "depth": next_depth,
-                    "skills": list(skills),
-                    "inherit_context": effective_inherit,
-                },
-            )
-        task_handle = asyncio.create_task(
-            self._run_child_task(node, child_agent, child_session, child_input),
-            name=f"synapse-{child_id}",
-        )
+
         with self._lock:
-            self._tasks[child_id] = task_handle
+            if len(self._nodes) >= self.max_agents:
+                raise RuntimeError(
+                    f"Maximum agent limit ({self.max_agents}) reached; cannot spawn more children."
+                )
+            child_id = f"{role.lower()}-{self._next_child_seq:02d}-{uuid.uuid4().hex[:6]}"
+            self._next_child_seq += 1
+            node = AgentNode(
+                agent_id=child_id,
+                name=name,
+                role=role,
+                parent_id=parent_id,
+                depth=next_depth,
+                task=task,
+                skills=list(skills),
+                status="queued",
+                inherit_context=effective_inherit,
+                report_id=report_id,
+            )
+            self._nodes[child_id] = node
+            self._inboxes[child_id] = []
+            self._ensure_wake_event_locked(child_id)
+            self._persist_locked()
+
+        child_session: SQLiteSession | None = None
+        try:
+            child_session = create_agent_session(self.run_dir, child_id)
+            with self._lock:
+                self._sessions[child_id] = child_session
+
+            cloned_count = 0
+            if effective_inherit and parent_session is not None:
+                cloned_count = await clone_session_history(parent_session, child_session)
+
+            child_input = build_child_task_input(
+                task=task,
+                parent_name=parent_name,
+                role=role,
+                targets=self.targets,
+                workspace_mounts=self.workspace_mounts,
+                report_id=report_id,
+                inherited_context=(cloned_count > 0),
+                excluded_paths=self.settings.runtime.exclude_paths,
+                max_rps=self.settings.runtime.max_rps,
+            )
+            if self.event_bus is not None:
+                self.event_bus.emit(
+                    "agent_lifecycle",
+                    agent_id=child_id,
+                    agent_name=name,
+                    role=role,
+                    data={
+                        "status": "queued",
+                        "parent_id": parent_id,
+                        "depth": next_depth,
+                        "skills": list(skills),
+                        "inherit_context": effective_inherit,
+                    },
+                )
+            task_handle = asyncio.create_task(
+                self._run_child_task(node, child_agent, child_session, child_input),
+                name=f"synapse-{child_id}",
+            )
+            with self._lock:
+                self._tasks[child_id] = task_handle
+        except Exception:
+            self._rollback_failed_spawn(child_id, child_session)
+            raise
         return node
 
     async def _run_child_task(
@@ -1507,13 +1551,17 @@ class AgentCoordinator:
             lines.append(f"Mission Headroom: {headroom}")
         cov = telemetry.get("coverage")
         if isinstance(cov, Mapping) and int(cov.get("total") or 0) > 0:
-            lines.append(
+            cov_line = (
                 f"Coverage Ledger ({cov['total']}): "
                 f"reported={cov.get('reported', 0)}, "
                 f"ruled_out={cov.get('ruled_out', 0)}, "
                 f"no_issue_found={cov.get('no_issue_found', 0)}, "
                 f"needs_follow_up={cov.get('needs_follow_up', 0)}"
             )
+            coarse = int(cov.get("coarse_rows") or 0)
+            if coarse > 0:
+                cov_line += f", coarse={coarse}"
+            lines.append(cov_line)
             open_rows = cov.get("open_follow_ups") or []
             if open_rows:
                 sample = "; ".join(

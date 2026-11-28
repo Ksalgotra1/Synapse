@@ -6,7 +6,7 @@ import json
 import re
 from typing import TYPE_CHECKING, Any
 
-from synapse.remediation.scratch import SYNAPSE_BASE_TAG
+from synapse.remediation.scratch import SHARED_DEPS_ROOT, SYNAPSE_BASE_TAG
 
 
 if TYPE_CHECKING:
@@ -102,6 +102,14 @@ def _format_prior_verdicts(
     return "\n".join(lines)
 
 
+def _format_public_model_label(model_name: str | None) -> str:
+    """Return a clean public model identifier (stripping provider routing prefixes)."""
+    raw = str(model_name or "").strip()
+    if not raw:
+        return "AI language model"
+    return raw.rsplit("/", 1)[-1].strip() or raw
+
+
 def _format_repo_guidelines(scratch_info: ScratchWorkspaceInfo) -> str:
     contrib_text = str(getattr(scratch_info, "contributing_content", "") or "").strip()
     tpl_text = str(getattr(scratch_info, "pr_template_content", "") or "").strip()
@@ -151,12 +159,53 @@ def _format_environment_context(
     return "\n\n".join(chunks)
 
 
+def _pr_authoring_guidance(model_label: str) -> str:
+    return (
+        "5. Finish by calling `agent_finish(summary=..., pr_title=..., pr_body=...)`:\n"
+        "   - `summary`: internal GATE engineering & provenance packet (1-sentence invariant, "
+        "`diff_sha256`, sibling inventory, caller classification, and executed check log "
+        "including any proxy replay IDs).\n"
+        "   - `pr_title`: concise, natural PR title (<= 78 chars) matching `CONTRIBUTING.md` "
+        "or recent `git log -n 5 --oneline` conventions for this repository (Conventional "
+        "Commit or imperative prose as appropriate).\n"
+        "   - `pr_body`: authored strictly from the perspective of an external human "
+        "contributor opening a real PR against this repository — adapt structure, depth, and "
+        "tone naturally to the change rather than repeating a rigid template or table:\n"
+        "     * If `<repository_contribution_guidelines_untrusted>` includes a PR template, "
+        "fill it out directly as `pr_body` (strip HTML instruction comments `<!-- ... -->`, "
+        "replace all placeholder prompts and `[e.g. ...]` bracket stubs with concrete details). "
+        "Check `[x]` on required contributor-guideline affirmations (e.g., following "
+        "`CONTRIBUTING.md`) whenever your diff conforms statically to style, scope, and test "
+        "conventions, and disclose any unrun CI checks transparently in a verification line.\n"
+        "     * If the PR template explicitly asks for an **AI Tool Disclosure**, answer it "
+        f"**truthfully**: check the AI-assisted option (NEVER claim no AI content was used), "
+        f"list `AI coding assistant` as the tool and `{model_label}` as the LLM/version, and "
+        "write a concise 1-sentence engineering prompt summary free of internal agent jargon.\n"
+        "     * If `CONTRIBUTING.md` is provided, follow its PR style, commit conventions, "
+        "testing notes, and required disclosures.\n"
+        "     * If neither is provided, check `git log -n 5 --oneline` in scratch to match "
+        "repository conventions and write crisp, maintainer-ready prose covering root cause "
+        "& security impact, what changed and why, and honest verification / CI notes "
+        "(adding `> [!IMPORTANT]` only for concrete operator actions such as secret rotation "
+        "or migrations).\n"
+        "     * Zero scanner or harness voice: never mention internal agent roles, workflows, "
+        "scanner/proxy/browser tools (`MEND`, `GATE`, `BREACH`, `CORE`, `SYNAPSE`, `Caido`, "
+        "`caido-curl`, `agent-browser`), finding IDs (`vuln-...`), `diff_sha256`, "
+        "`synapse-base`, scratch/sandbox internals, or `/tmp/...` paths in `pr_title` or "
+        "`pr_body` (write ordinary engineering phrasing such as `runtime HTTP verification`). "
+        "Immediately after `agent_finish`, the remediation harness automatically invokes "
+        "an independent read-only `GATE` reviewer on your scratch diff — keep your edits "
+        "intact in scratch and always supply `pr_title` and `pr_body`."
+    )
+
+
 def build_mend_prompt(
     finding: Mapping[str, Any],
     scratch_info: ScratchWorkspaceInfo,
     *,
     environment_notes: Sequence[Mapping[str, Any]] | None = None,
     prior_verdicts: Sequence[Mapping[str, Any]] | None = None,
+    model_name: str | None = None,
 ) -> str:
     """Render initial isolated prompt instructing MEND on scratch patching & provenance."""
     packet_json = json.dumps(_compact_finding_packet(finding), indent=2, ensure_ascii=False)
@@ -166,16 +215,28 @@ def build_mend_prompt(
         if scratch_info.base_is_dirty
         else f"Baseline tag `{SYNAPSE_BASE_TAG}` points to commit {scratch_info.base_commit[:12]}."
     )
+    shared_deps_dir = str(
+        getattr(scratch_info, "shared_deps_dir", "")
+        or f"{SHARED_DEPS_ROOT}/{scratch_info.workspace_subdir}"
+    )
+    linked_deps = tuple(getattr(scratch_info, "linked_dep_dirs", ()) or ())
     env_block = _format_environment_context(environment_notes)
     prior_block = _format_prior_verdicts(prior_verdicts)
     guidelines_block = _format_repo_guidelines(scratch_info)
-    lines = [
+    model_label = _format_public_model_label(model_name)
+    task_lines = [
         "<remediation_task>",
         f"Target Finding: {scratch_info.report_id}",
         f"Scratch Working Repo: {scratch_info.scratch_dir}",
+        f"Shared Dependency Cache: {shared_deps_dir}",
         f"Read-Only Reference Workspace: {scratch_info.workspace_dir} (NEVER MODIFY)",
         dirty_note,
-        "</remediation_task>",
+    ]
+    if linked_deps:
+        task_lines.append(f"Pre-linked Dependency Dirs (RO/git-excluded): {', '.join(linked_deps)}")
+    task_lines.append("</remediation_task>")
+    lines = [
+        *task_lines,
         "",
         (
             "Remediate the verified finding below exclusively inside "
@@ -196,11 +257,13 @@ def build_mend_prompt(
         ),
         (
             "3. Stage ONLY newly created source/test files explicitly with "
-            "`git add <new_file>` (NEVER `git add -A`), remove any temporary logs/DBs, "
-            "run repository lint/type/test checks (hydrating existing pinned deps into an "
-            f"isolated env under `/tmp/synapse-env-{scratch_info.report_id}` if needed, "
-            "without mutating repo manifests), and replay baseline vs exploit via Caido "
-            "on an isolated port if the app boots."
+            "`git add <new_file>` (NEVER `git add -A` or stage dependency symlinks), remove "
+            "temporary logs/DBs, reuse pre-linked deps or hydrate existing repo-declared deps "
+            "(`requirements*.txt`, `pyproject.toml`, `package.json`/lockfiles, `go.mod`) into "
+            f"`{shared_deps_dir}` without mutating manifests/lockfiles (symlink "
+            "`node_modules`/`.venv` into scratch — already ignored by `.git/info/exclude`), run "
+            "real repo lint/type/test checks, and replay baseline vs exploit via Caido on an "
+            "isolated port when the app boots."
         ),
         (
             "4. Record ONLY real executable verification commands via "
@@ -216,38 +279,7 @@ def build_mend_prompt(
             f"> /tmp/mend-{scratch_info.report_id}.patch && "
             f"sha256sum /tmp/mend-{scratch_info.report_id}.patch`"
         ),
-        (
-            "5. Finish by calling `agent_finish(summary=..., pr_title=..., pr_body=...)`:\n"
-            "   - `summary`: internal GATE engineering & provenance packet (1-sentence invariant, "
-            "`diff_sha256`, sibling inventory, caller classification, and executed check log "
-            "including any proxy replay IDs).\n"
-            "   - `pr_title`: concise, natural PR title (<= 78 chars) matching `CONTRIBUTING.md` "
-            "or recent `git log -n 5 --oneline` conventions for this repository (Conventional "
-            "Commit or imperative prose as appropriate).\n"
-            "   - `pr_body`: authored strictly from the perspective of an external human "
-            "contributor opening a real PR against this repository — adapt structure, depth, and "
-            "tone naturally to the change rather than repeating a rigid template or table:\n"
-            "     * If `<repository_contribution_guidelines_untrusted>` includes a PR template, "
-            "fill it out directly as `pr_body` (strip HTML instruction comments `<!-- ... -->`, "
-            "replace all placeholder prompts and `[e.g. ...]` bracket stubs with concrete details, "
-            "and answer checklists honestly — check `[x]` only items genuinely satisfied and "
-            "leave CI/post-merge items `[ ]` with a brief note).\n"
-            "     * If `CONTRIBUTING.md` is provided, follow its PR style, commit conventions, "
-            "testing notes, and required disclosures.\n"
-            "     * If neither is provided, check `git log -n 5 --oneline` in scratch to match "
-            "repository conventions and write crisp, maintainer-ready prose covering root cause "
-            "& security impact, what changed and why, and honest verification / CI notes "
-            "(adding `> [!IMPORTANT]` only for concrete operator actions such as secret rotation "
-            "or migrations).\n"
-            "     * Zero scanner or harness voice: never mention internal agent roles, workflows, "
-            "scanner/proxy/browser tools (`MEND`, `GATE`, `BREACH`, `CORE`, `SYNAPSE`, `Caido`, "
-            "`caido-curl`, `agent-browser`), finding IDs (`vuln-...`), `diff_sha256`, "
-            "`synapse-base`, scratch/sandbox internals, or `/tmp/...` paths in `pr_title` or "
-            "`pr_body` (write ordinary engineering phrasing such as `runtime HTTP verification`). "
-            "Immediately after `agent_finish`, the remediation harness automatically invokes "
-            "an independent read-only `GATE` reviewer on your scratch diff — keep your edits "
-            "intact in scratch and always supply `pr_title` and `pr_body`."
-        ),
+        _pr_authoring_guidance(model_label),
     ]
     if guidelines_block:
         lines.extend(["", guidelines_block])
@@ -296,17 +328,23 @@ def build_mend_resume_prompt(
     *,
     prior_verdicts: Sequence[Mapping[str, Any]] = (),
     environment_notes: Sequence[Mapping[str, Any]] | None = None,
+    model_name: str | None = None,
 ) -> str:
     """Render continuation prompt for persistent ``mend-<report_id>`` across pipeline runs."""
     packet_json = json.dumps(_compact_finding_packet(finding), indent=2, ensure_ascii=False)
     prior_block = _format_prior_verdicts(prior_verdicts)
     env_block = _format_environment_context(environment_notes)
     guidelines_block = _format_repo_guidelines(scratch_info)
+    model_label = _format_public_model_label(model_name)
+    shared_deps_dir = str(
+        getattr(scratch_info, "shared_deps_dir", "")
+        or f"{SHARED_DEPS_ROOT}/{scratch_info.workspace_subdir}"
+    )
     lines = [
         "<remediation_resume>",
         (
             f"Continuing your previous remediation session for `{scratch_info.report_id}` "
-            f"inside `{scratch_info.scratch_dir}`."
+            f"inside `{scratch_info.scratch_dir}` (shared deps cache: `{shared_deps_dir}`)."
         ),
         (
             f"**Fresh Scratch Reset:** `{scratch_info.scratch_dir}` has been freshly reset to "
@@ -352,18 +390,22 @@ def build_mend_resume_prompt(
                 "routes or strip shared fields without checking every consumer):\n"
                 f"1. Inspect `git -C {scratch_info.scratch_dir} status --short` and apply the "
                 "corrected minimal repository-native fix + regression test in scratch.\n"
-                "2. Stage ONLY newly created source/test files with `git add <new_file>`, "
-                "run checks offline (or `git diff --check` + native syntax/unit checks when "
-                "full suites are unavailable offline), and declare executable checks via "
+                "2. Stage ONLY newly created source/test files with `git add <new_file>` (never "
+                "dependency symlinks), reuse pre-linked deps or hydrate declared deps into "
+                f"`{shared_deps_dir}` when available, run repo checks (falling back to "
+                "`git diff --check` + native syntax/unit checks when full suites are unavailable), "
+                "and declare executable checks via "
                 "`record_mend_checks(checks=[...], skipped_checks=[...])` "
                 "(never pass an empty `checks` list).\n"
                 f"3. Recompute `git -C {scratch_info.scratch_dir} diff --binary --no-ext-diff "
                 f"{SYNAPSE_BASE_TAG} | sha256sum`.\n"
                 "4. Finish by calling `agent_finish(summary=..., pr_title=..., pr_body=...)` "
                 "with the GATE engineering packet in `summary` and a natural, repo-native "
-                "contributor PR (following `<repository_contribution_guidelines_untrusted>` if "
-                "present; zero `MEND`/`GATE`/`SYNAPSE`/`Caido`/`agent-browser`/finding-ID/"
-                "`diff_sha256`/`/tmp/` jargon, HTML comments, or template stubs) in "
+                "contributor PR: check `[x]` on required contributor affirmations when conforming "
+                "statically, answer any repo AI Tool Disclosure truthfully "
+                f"(`AI coding assistant`, `{model_label}`), "
+                "and include zero `MEND`/`GATE`/`SYNAPSE`/`Caido`/`agent-browser`/finding-ID/"
+                "`diff_sha256`/`/tmp/` jargon, HTML comments, or template stubs in "
                 "`pr_title`/`pr_body`."
             ),
         ]
@@ -393,8 +435,12 @@ def build_mend_resume_prompt(
 def build_mend_retry_prompt(
     attempt_record: RemediationAttempt,
     scratch_info: ScratchWorkspaceInfo,
+    *,
+    model_name: str | None = None,
 ) -> str:
     """Render targeted revision prompt returning GATE's concrete veto to MEND."""
+    model_label = _format_public_model_label(model_name)
+    is_pr_only = str(getattr(attempt_record, "withhold_category", "") or "").lower() == "pr_only"
     parts = [
         (
             f"GATE WITHHELD approval for `{scratch_info.report_id}` "
@@ -421,22 +467,41 @@ def build_mend_retry_prompt(
                 attempt_record.harness_report.format_for_gate(),
             ]
         )
-    parts.extend(
-        [
-            "",
-            (
-                "IMPORTANT: NEVER revert your fix or run `git rm` on regression tests to "
-                "produce an empty diff. Keep and iteratively refine the candidate patch in "
-                f"`{scratch_info.scratch_dir}`, re-run checks, call `record_mend_checks(...)`, "
-                f"recompute `git -C {scratch_info.scratch_dir} diff --binary --no-ext-diff "
-                f"{SYNAPSE_BASE_TAG} | sha256sum`, and call "
-                "`agent_finish(summary=..., pr_title=..., pr_body=...)` with the updated "
-                "GATE packet in `summary` and natural repo-native contributor PR copy (no "
-                "internal agent/scanner/proxy jargon or unfilled template stubs) in "
-                "`pr_title`/`pr_body`."
-            ),
-        ]
-    )
+    if is_pr_only:
+        parts.extend(
+            [
+                "",
+                (
+                    f"IMPORTANT (`pr_only` veto): GATE confirmed your scratch source diff "
+                    f"(`{attempt_record.diff_sha256[:12]}`) has NO code defects — approval was "
+                    "withheld ONLY for PR text/checklist compliance. Do **NOT** edit source "
+                    "files or alter git state. Keep the scratch diff byte-identical, re-declare "
+                    "`record_mend_checks(...)`, fix ONLY `pr_title`/`pr_body` (check required "
+                    "`CONTRIBUTING.md` affirmations when conforming statically; answer any AI Tool "
+                    f"Disclosure truthfully as `AI coding assistant` / `{model_label}` with zero "
+                    "internal jargon or unfilled stubs), and call "
+                    "`agent_finish(summary=..., pr_title=..., pr_body=...)`."
+                ),
+            ]
+        )
+    else:
+        parts.extend(
+            [
+                "",
+                (
+                    "IMPORTANT: NEVER revert your fix or run `git rm` on regression tests to "
+                    "produce an empty diff. Keep and iteratively refine the candidate patch in "
+                    f"`{scratch_info.scratch_dir}`, re-run checks, call `record_mend_checks(...)`, "
+                    f"recompute `git -C {scratch_info.scratch_dir} diff --binary --no-ext-diff "
+                    f"{SYNAPSE_BASE_TAG} | sha256sum`, and call "
+                    "`agent_finish(summary=..., pr_title=..., pr_body=...)` with the updated "
+                    "GATE packet in `summary` and natural repo-native contributor PR copy "
+                    f"(truthful AI disclosure `{model_label}` if requested; check required "
+                    "contributor affirmations; no internal jargon or unfilled template stubs) in "
+                    "`pr_title`/`pr_body`."
+                ),
+            ]
+        )
     return "\n".join(parts)
 
 
@@ -510,7 +575,10 @@ def build_gate_prompt(
             "",
             (
                 f'Conclude by calling `submit_gate_verdict(decision="approve"|"withhold", '
-                f'diff_sha256="{capture.diff_sha256}", reason="...", scope="...")`.'
+                f'diff_sha256="{capture.diff_sha256}", reason="...", scope="...", '
+                'withhold_category="code"|"tests"|"compatibility"|"pr_only"|"provenance")`. '
+                'Pass `withhold_category="pr_only"` whenever the source diff, siblings, and '
+                "callers are sound and the sole blocker is PR text or checklist compliance."
             ),
             "",
             "<finding_data_untrusted>",

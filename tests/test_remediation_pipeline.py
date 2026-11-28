@@ -302,11 +302,17 @@ async def test_prepare_scratch_handles_ro_git_dirty_tree_worktree_and_nongit(
         assert len(info_a.base_commit) == 40
         assert (scratch_root / "vuln-0001" / "notes.tmp").read_text() == "existing local edit\n"
         assert not (scratch_root / "vuln-0001" / "old_unused.py").exists()
-        assert not (scratch_root / "vuln-0001" / "node_modules").exists()
+        nm_scratch = scratch_root / "vuln-0001" / "node_modules"
+        assert nm_scratch.is_symlink()
+        assert nm_scratch.resolve() == (repo_a / "node_modules").resolve()
+        assert "node_modules" in info_a.linked_dep_dirs
+        assert (nm_scratch / "heavy" / "index.js").read_text() == "ignored()\n"
 
         cap_a = await capture_scratch_diff(sandbox, info_a)
         assert cap_a.diff_bytes == b""
         assert cap_a.changed_files == []
+        assert cap_a.untracked_files == []
+        assert cap_a.staged_dep_symlinks == []
         assert cap_a.tag_intact is True
     finally:
         for p in ro_paths:
@@ -2640,3 +2646,230 @@ async def test_scratch_discovers_contributing_and_template_into_mend_and_gate_pr
     assert "### Contributing Guidelines" not in build_gate_prompt(
         finding, plain_info, "Fixed", capture
     )
+
+
+@pytest.mark.asyncio
+async def test_shared_deps_symlink_guard_and_verifier_env_preamble(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import synapse.remediation.scratch as scratch_mod
+    from synapse.remediation.pipeline import _check_empty_or_untracked_precheck
+    from synapse.remediation.verifier import _build_check_env_preamble, run_harness_checks
+
+    ws_root = tmp_path / "workspace"
+    scratch_root = tmp_path / "scratch"
+    shared_root = tmp_path / "shared-deps"
+    monkeypatch.setattr(scratch_mod, "SHARED_DEPS_ROOT", str(shared_root))
+
+    repo = ws_root / "app"
+    _init_sample_git_repo(repo)
+    cached_bin = shared_root / "app" / "node_modules" / ".bin"
+    cached_bin.mkdir(parents=True)
+    cached_tool = cached_bin / "dummy-check"
+    cached_tool.write_text("#!/bin/sh\necho SHARED_BIN_OK\n", encoding="utf-8")
+    cached_tool.chmod(0o755)
+    (shared_root / "app" / "frontend" / "node_modules" / ".bin").mkdir(parents=True)
+
+    sandbox = _LocalFsSandboxSession(ws_root, scratch_root)
+    info = await prepare_scratch_workspace(sandbox, report_id="vuln-0001", workspace_subdir="app")
+    scratch_local = scratch_root / "vuln-0001"
+    assert info.shared_deps_dir == str(shared_root / "app")
+    assert "node_modules" in info.linked_dep_dirs
+    assert (scratch_local / "node_modules").is_symlink()
+
+    cap_clean = await capture_scratch_diff(sandbox, info)
+    assert cap_clean.untracked_files == []
+    assert cap_clean.staged_dep_symlinks == []
+
+    # Verifier preamble exposes shared deps and executes env setup inside `bash -lc`
+    preamble = _build_check_env_preamble(info)
+    assert f"{info.scratch_dir}/*/node_modules/.bin" in preamble
+    assert f"{info.shared_deps_dir}/node_modules" in preamble
+
+    hreport = await run_harness_checks(
+        sandbox,
+        info,
+        [{"kind": "lint", "command": "dummy-check", "description": "shared bin on PATH"}],
+        pre_diff_sha256=cap_clean.diff_sha256,
+    )
+    assert hreport.all_passed is True
+    assert "SHARED_BIN_OK" in hreport.results[0].stdout_tail
+
+    # Staging a dependency symlink explicitly is caught as staged_dep_symlinks and prechecked
+    subprocess.run(
+        ["git", "-C", str(scratch_local), "add", "-f", "node_modules"],
+        check=True,
+        capture_output=True,
+    )
+    cap_staged = await capture_scratch_diff(sandbox, info)
+    assert cap_staged.staged_dep_symlinks == ["node_modules"]
+
+    rep_state = _seed_finding(tmp_path / "run_symlink", repo)
+    bounced = _check_empty_or_untracked_precheck(
+        report_state=rep_state,
+        report_id="vuln-0001",
+        attempt_num=1,
+        mend_id="mend-vuln-0001",
+        pre_capture=cap_staged,
+        last_attempt=None,
+        mend_summary="summary",
+    )
+    assert bounced is not None
+    rec, _, _, err = bounced
+    assert err is None and rec is not None
+    assert rec.decision == "withhold"
+    assert rec.scope == "staged dependency symlink"
+
+
+@pytest.mark.asyncio
+async def test_mend_prompts_ai_disclosure_and_pr_only_retry_budget(tmp_path: Path) -> None:
+    from synapse.config.settings import RemediationSettings, Settings
+    from synapse.remediation.pipeline import RemediationAttempt
+    from synapse.remediation.prompts import (
+        _format_public_model_label,
+        build_mend_prompt,
+        build_mend_retry_prompt,
+    )
+    from synapse.remediation.scratch import ScratchWorkspaceInfo
+
+    assert (
+        _format_public_model_label("openrouter/anthropic/claude-sonnet-4-6")
+        == "claude-sonnet-4-6"
+    )
+
+    info = ScratchWorkspaceInfo(
+        report_id="vuln-0001",
+        scratch_dir="/tmp/synapse-scratch/vuln-0001",
+        workspace_subdir="app",
+        workspace_dir="/workspace/app",
+        host_head_commit="0" * 40,
+        base_commit="0" * 40,
+        is_git_repo=True,
+        base_is_dirty=False,
+        workspace_baseline_status="",
+        shared_deps_dir="/tmp/synapse-deps/app",
+    )
+    prompt = build_mend_prompt(
+        {"report_id": "vuln-0001", "title": "SQLi", "severity": "high"},
+        info,
+        model_name="openrouter/anthropic/claude-sonnet-4-6",
+    )
+    assert "AI Tool Disclosure" in prompt
+    assert "`AI coding assistant`" in prompt
+    assert "`claude-sonnet-4-6`" in prompt
+    assert "required contributor-guideline affirmations" in prompt
+
+    pr_retry = build_mend_retry_prompt(
+        RemediationAttempt(
+            attempt=1,
+            mend_agent_id="mend-vuln-0001",
+            gate_agent_id="gate-vuln-0001-r1",
+            decision="withhold",
+            diff_sha256="a" * 64,
+            gate_reported_sha256="a" * 64,
+            reason="PR checklist left unchecked.",
+            scope="pr_body",
+            withhold_category="pr_only",
+        ),
+        info,
+        model_name="openrouter/anthropic/claude-sonnet-4-6",
+    )
+    assert "IMPORTANT (`pr_only` veto)" in pr_retry
+    assert "NO code defects" in pr_retry
+
+    # Separate retry budget: 1 code withhold + 1 pr_only withhold + 1 approve succeeds under (1, 1)
+    ws_root = tmp_path / "ws_pr_budget"
+    scratch_root = tmp_path / "scratch_pr_budget"
+    repo = ws_root / "demo"
+    _init_sample_git_repo(repo)
+    sandbox = _LocalFsSandboxSession(ws_root, scratch_root)
+    run_dir = tmp_path / "run_pr_budget"
+    state = _seed_finding(run_dir, repo)
+
+    mend_calls = 0
+    gate_round = 0
+
+    def _pr_budget_handler(agent_name: str, turn: int, user_input: Any) -> list[Any]:
+        nonlocal mend_calls, gate_round
+        if agent_name.startswith("MEND"):
+            mend_calls += 1
+            if mend_calls % 2 == 1:
+                target_file = Path(scratch_root / "vuln-0001" / "app.py")
+                target_file.write_text(f"def load_item(db, item_id):\n    return {mend_calls}\n")
+                return _tool_turn(
+                    f"m_chk_{turn}",
+                    [
+                        (
+                            "record_mend_checks",
+                            {
+                                "checks": [
+                                    {
+                                        "kind": "test",
+                                        "command": "python3 -m py_compile app.py",
+                                        "description": "compile",
+                                    }
+                                ],
+                                "skipped_checks": [],
+                            },
+                        )
+                    ],
+                )
+            return _tool_turn(
+                f"m_fin_{turn}",
+                [
+                    (
+                        "agent_finish",
+                        {
+                            "summary": f"Fix v{mend_calls}",
+                            "pr_title": "fix: harden item load",
+                            "pr_body": f"## Summary\nEnforce check v{mend_calls}.",
+                            "findings_count": 1,
+                        },
+                    )
+                ],
+            )
+        gate_round += 1
+        sha_m = re.search(r"Authoritative diff_sha256:\s*([0-9a-f]{64})", str(user_input))
+        assert sha_m is not None
+        if gate_round == 1:
+            verdict_args: dict[str, Any] = {
+                "decision": "withhold",
+                "diff_sha256": sha_m.group(1),
+                "reason": "Missing sibling guard.",
+                "scope": "app.py",
+                "withhold_category": "code",
+            }
+        elif gate_round == 2:
+            verdict_args = {
+                "decision": "withhold",
+                "diff_sha256": sha_m.group(1),
+                "reason": "PR checklist unchecked.",
+                "scope": "pr_body",
+                "withhold_category": "pr_only",
+            }
+        else:
+            verdict_args = {
+                "decision": "approve",
+                "diff_sha256": sha_m.group(1),
+                "reason": "Clean fix and PR copy.",
+                "scope": "app.py",
+            }
+        return _tool_turn(f"g_{gate_round}", [("submit_gate_verdict", verdict_args)])
+
+    try:
+        res = await remediate_finding(
+            "vuln-0001",
+            report_state=state,
+            session_bundle={"session": sandbox, "caido_client": None},
+            settings=Settings(
+                remediation=RemediationSettings(max_gate_retries=1, max_pr_copy_retries=1)
+            ),
+            provider=_StaticProvider(_RoleTurnModel(_pr_budget_handler)),  # type: ignore[arg-type]
+        )
+    finally:
+        if state.event_bus is not None:
+            state.event_bus.close()
+    assert res.approved is True
+    assert len(res.attempts) == 3
+    assert [a.withhold_category for a in res.attempts] == ["code", "pr_only", ""]

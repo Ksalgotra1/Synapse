@@ -858,3 +858,23 @@ def test_default_registry_domains_excludes_broad_code_hosting() -> None:
         "storage.googleapis.com",
     ):
         assert removed not in DEFAULT_REGISTRY_DOMAINS
+
+
+def test_default_registry_domains_includes_polyglot_registries() -> None:
+    from synapse.runtime.egress_policy import DEFAULT_REGISTRY_DOMAINS
+
+    for expected in (
+        "registry.npmjs.org",
+        "pypi.org",
+        "proxy.golang.org",
+        "repo.maven.apache.org",
+        "repo1.maven.org",
+        "plugins.gradle.org",
+        "rubygems.org",
+        "index.crates.io",
+        "static.crates.io",
+        "packagist.org",
+        "repo.packagist.org",
+    ):
+        assert expected in DEFAULT_REGISTRY_DOMAINS
+    assert "github.com" not in DEFAULT_REGISTRY_DOMAINS

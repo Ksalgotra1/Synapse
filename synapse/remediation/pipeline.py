@@ -78,6 +78,7 @@ class RemediationAttempt:
     harness_report: HarnessVerificationReport | None = None
     pr_title: str = ""
     pr_body: str = ""
+    withhold_category: str = ""
 
 
 @dataclass(frozen=True)
@@ -149,6 +150,15 @@ def _verify_gate_provenance(
         errors.append(
             "Scratch contains untracked non-cache files omitted from patch/PR: "
             f"{post_untracked[:5]}."
+        )
+    staged_links = [
+        *pre_capture.staged_dep_symlinks,
+        *(p for p in post_capture.staged_dep_symlinks if p not in pre_capture.staged_dep_symlinks),
+    ]
+    if staged_links:
+        errors.append(
+            "Scratch staged dependency symlinks that must never be committed: "
+            f"{staged_links[:5]}."
         )
     if raw_decision == "approve" and gate_sha.lower() != pre_capture.diff_sha256.lower():
         errors.append(
@@ -603,7 +613,56 @@ def _check_empty_or_untracked_precheck(
             reviewer_id=f"gate-precheck-{report_id}",
             reviewer_name="GATE Precheck",
         )
+    if pre_capture.staged_dep_symlinks:
+        reset_targets = " ".join(pre_capture.staged_dep_symlinks[:3])
+        symlink_reason = (
+            "Scratch staged dependency symlink(s) that must never be committed to git or PRs: "
+            f"{pre_capture.staged_dep_symlinks[:5]}. Run `git reset HEAD -- {reset_targets}` "
+            "(the symlink stays usable in scratch via `.git/info/exclude`)."
+        )
+        return _record_precheck_withhold(
+            report_state=report_state,
+            report_id=report_id,
+            attempt_num=attempt_num,
+            mend_id=mend_id,
+            capture=pre_capture,
+            mend_summary=mend_summary,
+            reason=symlink_reason,
+            scope="staged dependency symlink",
+            reviewer_id=f"gate-precheck-{report_id}",
+            reviewer_name="GATE Precheck",
+        )
     return None
+
+
+def _build_mend_attempt_input(
+    *,
+    attempt_num: int,
+    finding: Mapping[str, Any],
+    scratch_info: ScratchWorkspaceInfo,
+    last_attempt: RemediationAttempt | None,
+    has_prior_session: bool,
+    prior_verdicts: Sequence[Mapping[str, Any]],
+    environment_notes: Sequence[Mapping[str, Any]] | None,
+    model_name: str,
+) -> str:
+    if attempt_num > 1 and last_attempt is not None:
+        return build_mend_retry_prompt(last_attempt, scratch_info, model_name=model_name)
+    if has_prior_session:
+        return build_mend_resume_prompt(
+            finding,
+            scratch_info,
+            prior_verdicts=prior_verdicts,
+            environment_notes=environment_notes,
+            model_name=model_name,
+        )
+    return build_mend_prompt(
+        finding,
+        scratch_info,
+        environment_notes=environment_notes,
+        prior_verdicts=prior_verdicts,
+        model_name=model_name,
+    )
 
 
 async def _run_single_attempt(
@@ -635,23 +694,17 @@ async def _run_single_attempt(
     active_pool: KeyPoolManager,
     run_as: str | None,
 ) -> tuple[RemediationAttempt | None, DiffCaptureResult | None, str, str | None]:
-    if attempt_num == 1 or last_attempt is None:
-        if has_prior_session:
-            mend_input = build_mend_resume_prompt(
-                finding,
-                scratch_info,
-                prior_verdicts=prior_verdicts,
-                environment_notes=environment_notes,
-            )
-        else:
-            mend_input = build_mend_prompt(
-                finding,
-                scratch_info,
-                environment_notes=environment_notes,
-                prior_verdicts=prior_verdicts,
-            )
-    else:
-        mend_input = build_mend_retry_prompt(last_attempt, scratch_info)
+    resolved_mend_model = (model_name or cfg.llm.model_for_role("MEND") or DEFAULT_MODEL).strip()
+    mend_input = _build_mend_attempt_input(
+        attempt_num=attempt_num,
+        finding=finding,
+        scratch_info=scratch_info,
+        last_attempt=last_attempt,
+        has_prior_session=has_prior_session,
+        prior_verdicts=prior_verdicts,
+        environment_notes=environment_notes,
+        model_name=resolved_mend_model,
+    )
     mend_ctx = AgentRunContext(
         run_id=report_state.run_id,
         run_dir=report_state.run_dir,
@@ -805,6 +858,7 @@ async def _run_single_attempt(
     gate_sha = str(parsed_verdict.get("diff_sha256") or "").strip()
     reason = str(parsed_verdict.get("reason") or "").strip() or "No reason supplied."
     scope = str(parsed_verdict.get("scope") or "").strip() or "unspecified"
+    raw_withhold_category = str(parsed_verdict.get("withhold_category") or "").strip().lower()
 
     decision, prov_err = _verify_gate_provenance(
         raw_decision=raw_decision,
@@ -812,6 +866,7 @@ async def _run_single_attempt(
         pre_capture=pre_capture,
         post_capture=post_capture,
     )
+    withhold_category = "" if decision == "approve" or prov_err else raw_withhold_category
     effective_reason = (
         f"[Provenance Mismatch] {prov_err} ({reason})" if prov_err else reason
     )
@@ -838,6 +893,7 @@ async def _run_single_attempt(
         harness_report=harness_report,
         pr_title=mend_pr_title,
         pr_body=mend_pr_body,
+        withhold_category=withhold_category,
     )
     return attempt_rec, pre_capture, mend_summary, None
 
@@ -881,14 +937,34 @@ def _record_bounce_and_should_stop(
     *,
     retries: int,
     precheck_retries: int,
+    pr_copy_retries: int,
     precheck_bounces: int,
+    pr_copy_bounces: int,
     gate_reviews: int,
-) -> tuple[bool, int, int]:
+) -> tuple[bool, int, int, int]:
     if last_attempt.gate_agent_id.startswith(("gate-precheck-", "gate-harness-")):
         precheck_bounces += 1
-        return precheck_bounces > precheck_retries, precheck_bounces, gate_reviews
+        return (
+            precheck_bounces > precheck_retries,
+            precheck_bounces,
+            pr_copy_bounces,
+            gate_reviews,
+        )
+    if last_attempt.withhold_category == "pr_only":
+        pr_copy_bounces += 1
+        return (
+            pr_copy_bounces > pr_copy_retries,
+            precheck_bounces,
+            pr_copy_bounces,
+            gate_reviews,
+        )
     gate_reviews += 1
-    return gate_reviews > retries, precheck_bounces, gate_reviews
+    return (
+        gate_reviews > retries,
+        precheck_bounces,
+        pr_copy_bounces,
+        gate_reviews,
+    )
 
 
 def _finalize_approved_remediation(
@@ -968,6 +1044,7 @@ async def remediate_finding(
     max_turns: int = 120,
     max_gate_retries: int | None = None,
     max_precheck_retries: int | None = None,
+    max_pr_copy_retries: int | None = None,
     provider: ModelProvider | None = None,
     key_pool: KeyPoolManager | None = None,
     ledger: TokenCostLedger | None = None,
@@ -1012,6 +1089,11 @@ async def remediate_finding(
         if max_precheck_retries is None
         else max(0, int(max_precheck_retries))
     )
+    pr_copy_retries = (
+        cfg.remediation.max_pr_copy_retries
+        if max_pr_copy_retries is None
+        else max(0, int(max_pr_copy_retries))
+    )
     alloc_gate_round = _init_gate_round_allocator(session_bundle, report_id, report_state)
     mend_tools = [
         tool
@@ -1046,8 +1128,8 @@ async def remediate_finding(
         )
 
     try:
-        precheck_bounces, gate_reviews = 0, 0
-        for attempt_num in range(1, 2 + retries + precheck_retries):
+        precheck_bounces, pr_copy_bounces, gate_reviews = 0, 0, 0
+        for attempt_num in range(1, 2 + retries + precheck_retries + pr_copy_retries):
             attempt_rec, pre_capture, mend_summary, loop_error = await _run_single_attempt(
                 attempt_num=attempt_num,
                 report_id=report_id,
@@ -1108,12 +1190,16 @@ async def remediate_finding(
                     attempt_num=attempt_num,
                     delta_cost=delta_cost,
                 )
-            should_stop, precheck_bounces, gate_reviews = _record_bounce_and_should_stop(
-                last_attempt,
-                retries=retries,
-                precheck_retries=precheck_retries,
-                precheck_bounces=precheck_bounces,
-                gate_reviews=gate_reviews,
+            should_stop, precheck_bounces, pr_copy_bounces, gate_reviews = (
+                _record_bounce_and_should_stop(
+                    last_attempt,
+                    retries=retries,
+                    precheck_retries=precheck_retries,
+                    pr_copy_retries=pr_copy_retries,
+                    precheck_bounces=precheck_bounces,
+                    pr_copy_bounces=pr_copy_bounces,
+                    gate_reviews=gate_reviews,
+                )
             )
             if should_stop:
                 break

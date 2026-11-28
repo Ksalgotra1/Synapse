@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 
 from agents import RunContextWrapper, function_tool
 
+from synapse.tools.blackboard import is_coarse_coverage_surface
 from synapse.tools.nullish import clean_optional
 
 
@@ -19,6 +20,7 @@ if TYPE_CHECKING:
 ChildRole = Literal["BREACH", "MEND", "GATE"]
 MessageKind = Literal["information", "instruction", "query"]
 MessagePriority = Literal["normal", "high", "urgent"]
+WithholdCategory = Literal["code", "tests", "compatibility", "pr_only", "provenance"]
 
 _JSON_BLOCK_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
 
@@ -337,6 +339,7 @@ def submit_gate_verdict(
     reason: str,
     scope: str = "",
     report_id: str | None = None,
+    withhold_category: WithholdCategory | None = None,
 ) -> str:
     """Submit the structured GATE remediation verdict and conclude review."""
     inner, agent_id, agent_name, role = _actor_meta(ctx)
@@ -389,6 +392,15 @@ def submit_gate_verdict(
         "scope": str(scope or "").strip(),
         "report_id": clean_optional(report_id) or bound_report_id,
     }
+    clean_cat = str(withhold_category or "").strip().lower()
+    if decision_norm == "withhold" and clean_cat in (
+        "code",
+        "tests",
+        "compatibility",
+        "pr_only",
+        "provenance",
+    ):
+        verdict["withhold_category"] = clean_cat
     _record_gate_verdict_to_state(
         inner,
         verdict=verdict,
@@ -568,8 +580,9 @@ def agent_finish(
     return json.dumps(payload, ensure_ascii=False)
 
 
-_OPEN_COVERAGE_ADVISORY_MIN_ROWS = 3
+_OPEN_COVERAGE_ADVISORY_MIN_ROWS = 2
 _OPEN_COVERAGE_ADVISORY_MAX_BUDGET_FRAC = 0.70
+_SCA_TOKENS = ("sca", "dependency", "trivy", "retire", "cve")
 
 
 def _advisory_budget_note(
@@ -593,6 +606,30 @@ def _advisory_budget_note(
     return True, f", budget ${spent:.2f}/${limit:.2f} ({pct:.1f}% used)"
 
 
+def _has_whitebox_sca_gap(
+    *,
+    inner: dict[str, Any],
+    coordinator: AgentCoordinator,
+    all_entries: list[dict[str, Any]],
+) -> bool:
+    if not bool(getattr(coordinator, "is_whitebox", False)) or len(all_entries) < 3:
+        return False
+    report_state = inner.get("report_state")
+    if report_state is None:
+        return False
+    findings = report_state.list_findings()
+    if any(str(f.get("report_type") or "") == "dependency" for f in findings):
+        return False
+    return not any(
+        any(
+            tok in str(row.get(k) or "").lower()
+            for k in ("category", "surface")
+            for tok in _SCA_TOKENS
+        )
+        for row in all_entries
+    )
+
+
 def _check_open_coverage_advisory(
     inner: dict[str, Any],
     ctx: RunContextWrapper[Any],
@@ -608,35 +645,68 @@ def _check_open_coverage_advisory(
     ):
         return None
     remaining_slots = int(remaining_fn())
-    open_rows = coverage_store.list_entries(outcome="needs_follow_up")
-    if remaining_slots < 1 or len(open_rows) < _OPEN_COVERAGE_ADVISORY_MIN_ROWS:
+    if remaining_slots < 1:
         return None
     within_budget, budget_note = _advisory_budget_note(inner, coordinator)
     if not within_budget:
         return None
 
+    all_entries = coverage_store.list_entries()
+    open_rows = [r for r in all_entries if r.get("outcome") == "needs_follow_up"]
+    coarse_rows = (
+        [
+            r
+            for r in all_entries
+            if r.get("outcome") in ("reported", "no_issue_found", "ruled_out")
+            and is_coarse_coverage_surface(str(r.get("surface") or ""))
+        ]
+        if remaining_slots >= 3
+        else []
+    )
+    sca_gap = remaining_slots >= 3 and _has_whitebox_sca_gap(
+        inner=inner, coordinator=coordinator, all_entries=all_entries
+    )
+    if len(open_rows) < _OPEN_COVERAGE_ADVISORY_MIN_ROWS and len(coarse_rows) < 2 and not sca_gap:
+        return None
+
     if isinstance(ctx.context, dict):
         ctx.context["_finish_open_coverage_advised_once"] = True
 
-    preview = [
-        f"{r.get('coverage_id')}: {str(r.get('surface') or '')[:80]}" for r in open_rows[:12]
-    ]
+    advisory_bits: list[str] = []
+    if len(open_rows) >= _OPEN_COVERAGE_ADVISORY_MIN_ROWS:
+        preview = [
+            f"{r.get('coverage_id')}: {str(r.get('surface') or '')[:80]}" for r in open_rows[:8]
+        ]
+        advisory_bits.append(
+            f"{len(open_rows)} rows remain in `needs_follow_up`: {'; '.join(preview)}"
+        )
+    if len(coarse_rows) >= 2:
+        c_ids = [str(r.get("coverage_id") or "") for r in coarse_rows[:6]]
+        advisory_bits.append(
+            f"{len(coarse_rows)} coarse multi-route rows ({', '.join(c_ids)}) "
+            "were closed cleanly/reported without per-route breakdown"
+        )
+    if sca_gap:
+        advisory_bits.append(
+            "no dependency/SCA coverage or `create_dependency_report` pass was recorded "
+            "on this white-box scan"
+        )
     return json.dumps(
         {
             "success": False,
             "advisory": True,
             "open_needs_follow_up_count": len(open_rows),
             "open_coverage_ids": [str(r.get("coverage_id") or "") for r in open_rows],
+            "coarse_coverage_count": len(coarse_rows),
+            "sca_gap": sca_gap,
             "remaining_agent_slots": remaining_slots,
             "error": (
-                f"Advisory check before finishing: {len(open_rows)} coverage rows remain in "
-                "`needs_follow_up` while mission headroom is available "
+                "Advisory check before finishing while mission headroom is available "
                 f"({remaining_slots} agent slots remaining{budget_note}): "
-                f"{'; '.join(preview)}. "
-                "If any represent untested route groups, catch-all buckets, or source-confirmed "
-                "sinks not yet probed live, spawn focused follow-up BREACH specialists and have "
-                "them call `update_coverage` on those rows. If every remaining row is genuinely "
-                "blocked or out of scope, call `finish_scan` again to conclude immediately."
+                + " | ".join(advisory_bits)
+                + ". Dispatch a focused Wave-2 class sweep / atomic follow-up worker where gaps "
+                "remain (reusing `update_coverage`), or call `finish_scan` again to conclude "
+                "immediately."
             ),
         },
         ensure_ascii=False,
@@ -738,6 +808,7 @@ __all__ = [
     "ChildRole",
     "MessageKind",
     "MessagePriority",
+    "WithholdCategory",
     "agent_finish",
     "create_agent",
     "finish_scan",

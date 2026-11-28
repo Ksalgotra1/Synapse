@@ -463,3 +463,31 @@ async def test_remediate_finding_uses_typed_verdict_offline_phase_and_blast_advi
     )
     assert "<diff_advisory>" in gate_prompt
     assert "BLAST-RADIUS ADVISORY" in gate_prompt
+
+
+@pytest.mark.asyncio
+async def test_submit_gate_verdict_persists_withhold_category() -> None:
+    inner: dict[str, Any] = {
+        "agent_id": "gate-vuln-0001",
+        "agent_name": "GATE",
+        "role": "GATE",
+        "report_id": "vuln-0001",
+    }
+    ctx = _tool_ctx(inner)
+    raw = await submit_gate_verdict.on_invoke_tool(
+        ctx,
+        json.dumps(
+            {
+                "decision": "withhold",
+                "diff_sha256": "a" * 64,
+                "reason": "PR body left HTML comment stub.",
+                "scope": "pr_body only",
+                "withhold_category": "pr_only",
+            }
+        ),
+    )
+    payload = json.loads(raw)
+    assert payload["success"] is True
+    assert payload["verdict"]["decision"] == "withhold"
+    assert payload["verdict"]["withhold_category"] == "pr_only"
+    assert inner["_gate_verdict"]["withhold_category"] == "pr_only"

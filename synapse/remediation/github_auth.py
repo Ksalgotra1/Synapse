@@ -46,6 +46,10 @@ _CONTRIBUTING_CANDIDATES = (
     ".github/CONTRIBUTING.md",
     "docs/CONTRIBUTING.md",
 )
+_DCO_SIGNOFF_RE = re.compile(
+    r"(?is)(?:developer\s+certificate\s+of\s+origin|\bDCO\b"
+    r"|git\s+commit\b[^\n]{0,40}(?:-s\b|--signoff\b)|\bsigned[\s-]+off\b)"
+)
 _PR_TEMPLATE_CANDIDATES = (
     ".github/pull_request_template.md",
     ".github/PULL_REQUEST_TEMPLATE.md",
@@ -66,6 +70,7 @@ class GovernanceReport:
     pr_template_content: str
     contributing_path: Path | None = None
     contributing_content: str = ""
+    requires_dco_signoff: bool = False
 
 
 @dataclass(frozen=True)
@@ -187,6 +192,7 @@ def inspect_repo_governance(repo_path: Path) -> GovernanceReport:
         pr_template_content=tpl_body,
         contributing_path=contrib_path,
         contributing_content=contrib_body,
+        requires_dco_signoff=bool(contrib_body and _DCO_SIGNOFF_RE.search(contrib_body)),
     )
 
 

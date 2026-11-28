@@ -91,3 +91,11 @@ def test_persist_current_and_config_override(tmp_path: Path, monkeypatch) -> Non
     finally:
         apply_config_override(None)
         reset_settings_cache()
+
+
+def test_remediation_settings_defaults_gate_and_pr_copy_retries() -> None:
+    from synapse.config.settings import RemediationSettings
+
+    rem = RemediationSettings()
+    assert rem.max_gate_retries == 2
+    assert rem.max_pr_copy_retries == 2

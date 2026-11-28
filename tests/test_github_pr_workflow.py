@@ -894,3 +894,67 @@ def test_clean_oss_pr_sanitization_and_collision_deduplication(tmp_path: Path) -
     assert b1.startswith("fix/") and "vuln-" not in b1
     assert b2 == f"{b1}-2"
     assert b3 == f"{b1}-3"
+
+
+def test_dco_signoff_detection_and_commit_signoff(tmp_path: Path) -> None:
+    from synapse.remediation.github_auth import inspect_repo_governance
+    from synapse.remediation.github_pr import _commit_patch_in_worktree
+
+    repo = tmp_path / "dco_repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-b", "main", str(repo)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Maintainer"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "user.email", "maint@example.com"],
+        check=True,
+    )
+    (repo / "CONTRIBUTING.md").write_text(
+        "# Contributing\nAll commits require DCO sign-off (`git commit -s`).\n",
+        encoding="utf-8",
+    )
+    (repo / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "commit", "-m", "init"],
+        check=True,
+        capture_output=True,
+    )
+
+    gov = inspect_repo_governance(repo)
+    assert gov.requires_dco_signoff is True
+
+    base_sha = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    (repo / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
+    patch_bytes = subprocess.run(
+        ["git", "-C", str(repo), "diff", "--binary"],
+        check=True,
+        capture_output=True,
+    ).stdout
+    subprocess.run(["git", "-C", str(repo), "checkout", "--", "app.py"], check=True)
+
+    diff_sha = hashlib.sha256(patch_bytes).hexdigest()
+    _, _, commit_sha = _commit_patch_in_worktree(
+        target_repo=repo,
+        safe_id="vuln-0001",
+        branch_name="fix/value-hardening",
+        checkout_ref=base_sha,
+        patch_bytes=patch_bytes,
+        expected_sha=diff_sha,
+        patch_meta={"base_commit": base_sha, "base_is_dirty": False},
+        finding={"report_id": "vuln-0001"},
+        pr_title="fix: harden VALUE default",
+        pr_body="## Summary\nEnforce safe VALUE.",
+        requires_dco_signoff=True,
+    )
+    commit_msg = subprocess.run(
+        ["git", "-C", str(repo), "log", "-1", "--format=%B", commit_sha],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    assert "Signed-off-by:" in commit_msg
