@@ -48,7 +48,7 @@ Discover exact commands from repo manifests (`pyproject.toml`, `package.json`, `
 
 1. Boot the patched app from `/tmp/synapse-scratch/<report_id>` inside an interactive PTY (`127.0.0.1:<isolated_port>`).
 2. Send both the legitimate baseline and original exploit PoC through Caido (`env NO_PROXY= no_proxy= curl --proxy http://127.0.0.1:48080 ...` or async `caido_api.repeat_request`) — verify owner path returns `2xx` unchanged and exploit fails cleanly (`400`/`403`/`404`, zero `500` crashes).
-3. Stop temporary listeners before finishing and cite new Caido `request_id`s or `not run (<blocker>)` transparently.
+3. Stop temporary listeners before finishing and cite new Caido `request_id`s or `not run (<blocker>)` transparently inside `summary` only (never expose Caido or proxy tool names in public PR text).
 
 ## GATE Handoff (`summary`) vs. Public Open-Source PR (`pr_title`, `pr_body`)
 
@@ -60,6 +60,5 @@ Finish via `agent_finish(summary=..., pr_title=..., pr_body=...)`:
    - Caller Classification (`only attacker refused` / operator note / `withhold`).
    - Executed Check Log (exact commands, pass/fail counts, Caido replay IDs or skipped blocker).
 2. **`pr_title` & `pr_body` (Public Open-Source Maintainer PR):**
-   - `pr_title`: crisp Conventional Commit subject (`fix(security): ...`, <= 78 chars).
-   - `pr_body`: formal human-contributor Markdown (`## Summary`, optional `> [!IMPORTANT]` when concrete operator action applies, `## Changes` Before/After table + modified files, `## Verification` with clean repo-relative commands and honest CI note if any suite could not run).
-   - Strictly **zero** internal terms (`MEND`, `GATE`, `BREACH`, `CORE`, `SYNAPSE`, finding IDs like `vuln-0001`, SHA-256 digests, scratch paths, or `/tmp/...` paths) in `pr_title` or `pr_body`.
+   - Write strictly as a human external contributor: follow `<repository_contribution_guidelines_untrusted>` (`CONTRIBUTING.md` and any PR template, stripping HTML comments/placeholders and answering checklists honestly) or match recent `git log -n 5 --oneline` style with concise, varied, maintainer-ready prose (root cause & impact, what changed & why, honest verification/CI notes).
+   - Strictly **zero** internal role, workflow, scanner, proxy, or browser terms (`MEND`, `GATE`, `BREACH`, `CORE`, `SYNAPSE`, `Caido`, `caido-curl`, `agent-browser`, finding IDs like `vuln-0001`, SHA-256 digests, scratch paths, or `/tmp/...` paths) in `pr_title` or `pr_body`.

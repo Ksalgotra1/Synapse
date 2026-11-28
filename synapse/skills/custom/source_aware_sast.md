@@ -58,7 +58,8 @@ bounded = scanned[:4000]
 targets_file.write_text("".join(f"{p}\n" for p in bounded), encoding="utf-8")
 print(f"sg-targets: {len(bounded)}")
 PY
-xargs -r -n 200 sg run --pattern '$F($$$ARGS)' --json=stream < "$ART/sg-targets.txt" \
+# Hypothesis-driven AST pass over bounded target files (never a ruleless whole-repo $F($$$ARGS) dump)
+xargs -r -n 200 sg run --pattern 'eval($X)' --json=stream < "$ART/sg-targets.txt" \
   > "$ART/ast-grep.json" 2> "$ART/ast-grep.log" || true
 gitleaks detect --source . --report-format json --report-path "$ART/gitleaks.json" || true
 trufflehog filesystem --no-update --json --no-verification . > "$ART/trufflehog.json" || true
@@ -66,6 +67,13 @@ trufflehog filesystem --no-update --json --no-verification . > "$ART/trufflehog.
 trivy fs --scanners vuln,misconfig --timeout 30m --offline-scan --skip-db-update --skip-check-update --skip-version-check --disable-telemetry \
   --format json --output "$ART/trivy-fs.json" . || true
 ```
+
+## Stage-1 Triage Summary Before Handoff
+
+Before finishing Stage-1 bootstrap, summarize deduplicated SAST/secrets/SCA signals directly in the shared Stage-1 note (`create_note`) alongside risk-clustered route + sink groups so `CORE` can dispatch cohesive Stage-2 workers with matched vulnerability skills and concrete `file:line` pointers:
+- Group top `opengrep` leads by sink family (`file:line` + rule ID) excluding obvious test/fixture noise.
+- Summarize high-signal `gitleaks` / `trufflehog` secret hits (distinguishing real config/runtime credentials from unit-test fixtures).
+- Report SCA coverage clearly: if `trivy fs` logs `Number of language-specific files num=0` despite package manifests (`package.json`, `requirements.txt`, etc.) because no lockfile or `node_modules` is committed, run offline ecosystem fallbacks (`retire --path .`, manifest dependency inspection) and document the lockfile limitation explicitly rather than reporting zero CVEs.
 
 ## Opengrep First Pass
 
@@ -82,13 +90,13 @@ If diff scope is active, restrict to changed files first, then expand only when 
 
 ## AST-Grep Structural Mapping
 
-Use `sg` for structure-aware code hunting:
+Use `sg` for structure-aware, hypothesis-driven code hunting over `/workspace/.source-aware/sg-targets.txt` (keep queries targeted to specific sink/route patterns; avoid whole-repo generic call dumps):
 
 ```bash
-# Ruleless structural pass over deterministic target list (no sgconfig.yml required)
-xargs -r -n 200 sg run --pattern '$F($$$ARGS)' --json=stream \
+# Targeted AST query over deterministic target list (no sgconfig.yml required)
+xargs -r -n 200 sg run --pattern '<SINK_OR_ROUTE_PATTERN>' --json=stream \
   < /workspace/.source-aware/sg-targets.txt \
-  > /workspace/.source-aware/ast-grep.json 2> /workspace/.source-aware/ast-grep.log || true
+  > /workspace/.source-aware/ast-grep-targeted.json 2> /workspace/.source-aware/ast-grep.log || true
 ```
 
 Target high-value patterns such as:

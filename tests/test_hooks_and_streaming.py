@@ -876,3 +876,223 @@ async def test_emit_stopped_on_cancel_and_turn_clock_reset(tmp_path: Path) -> No
         turn_clock=clock,
     )
     assert clock[0] > t0 + 10.0
+
+
+async def test_wakeup_telemetry_pause_isolation_and_finish_scan_coverage_advisory(
+    tmp_path: Path,
+) -> None:
+    from synapse.core.execution import _PERSISTENT_TOOL_CTX_KEYS
+    from synapse.tools.agents_graph import wait_for_agents
+
+    assert "_finish_open_coverage_advised_once" in _PERSISTENT_TOOL_CTX_KEYS
+    wait_props = wait_for_agents.params_json_schema["properties"]
+    assert wait_props["timeout_seconds"]["default"] == 300
+
+    run_dir = tmp_path / "run_telemetry"
+    cov = CoverageStore(run_dir)
+    for i in range(3):
+        cov.record(
+            surface=f"/api/surface_{i}",
+            outcome="needs_follow_up",
+            evidence="Pending probe",
+            category="authorization",
+            agent_id="breach-1",
+            agent_name="B1",
+            role="BREACH",
+        )
+
+    ledger = TokenCostLedger(LlmSettings(input_cost_per_mtok=2.0))
+    ledger.record(model="gpt-5", input_tokens=150_000)  # $0.30 / $10.00 (3.0%)
+    stop_ctrl = MissionBudgetController(max_budget_usd=10.0, budget_policy="stop")
+
+    coord = AgentCoordinator(
+        run_id="r-tel",
+        run_dir=run_dir,
+        settings=Settings(),
+        coverage_store=cov,
+        ledger=ledger,
+        budget_controller=stop_ctrl,
+        max_agents=10,
+        max_concurrency=4,
+    )
+    root_sess = create_agent_session(run_dir, "core-root")
+    coord.register_root(
+        agent_id="core-root", name="Core", role="CORE", task="Root", session=root_sess
+    )
+
+    # Simulate an active child + a stalled child for format_wakeup_prompt telemetry.
+    coord.record_agent_activity("core-root", turns_used=4, last_tool="wait_for_agents")
+    snap = coord.graph_snapshot()
+    assert snap["telemetry"]["agents"]["remaining"] == 9
+    assert snap["telemetry"]["budget"]["pct_used"] == 3.0
+    assert snap["telemetry"]["coverage"]["needs_follow_up"] == 3
+
+    active_wake = AgentCoordinator.format_wakeup_prompt(
+        {
+            "timed_out": True,
+            "messages": [],
+            "agents": [
+                {
+                    "agent_id": "core-root",
+                    "role": "CORE",
+                    "status": "running",
+                    "parent_id": None,
+                },
+                {
+                    "agent_id": "breach-01-aaa",
+                    "role": "BREACH",
+                    "status": "running",
+                    "parent_id": "core-root",
+                    "turns_used": 18,
+                    "max_turns": 80,
+                    "last_tool": "exec_command",
+                    "idle_seconds": 4,
+                },
+            ],
+            "findings": [],
+            "telemetry": snap["telemetry"],
+        }
+    )
+    assert "actively progressing" in active_wake
+    assert (
+        "breach-01-aaa(BREACH): running [turn 18/80, last tool exec_command 4s ago]"
+        in active_wake
+    )
+    assert (
+        "Mission Headroom: agents 1/10 (9 available, concurrency 4) "
+        "| budget $0.30/$10.00 (3.0% used)"
+    ) in active_wake
+    assert (
+        "Coverage Ledger (3): reported=0, ruled_out=0, no_issue_found=0, needs_follow_up=3"
+        in active_wake
+    )
+    assert "finish_scan" not in active_wake  # never urge finish_scan while children run
+
+    stalled_wake = AgentCoordinator.format_wakeup_prompt(
+        {
+            "timed_out": True,
+            "messages": [],
+            "agents": [
+                {
+                    "agent_id": "breach-02-bbb",
+                    "role": "BREACH",
+                    "status": "running",
+                    "parent_id": "core-root",
+                    "turns_used": 10,
+                    "max_turns": 80,
+                    "last_tool": "exec_command",
+                    "idle_seconds": 120,
+                }
+            ],
+            "findings": [],
+        }
+    )
+    assert "breach-02-bbb idle 120s" in stalled_wake
+
+    # Pause policy must NEVER leak budget numbers into telemetry, wakeups, or finish_scan advisory.
+    pause_ctrl = MissionBudgetController(max_budget_usd=10.0, budget_policy="pause")
+    coord_pause = AgentCoordinator(
+        run_id="r-pause-tel",
+        run_dir=run_dir,
+        settings=Settings(),
+        coverage_store=cov,
+        ledger=ledger,
+        budget_controller=pause_ctrl,
+        max_agents=10,
+        max_concurrency=4,
+    )
+    assert "budget" not in coord_pause.mission_telemetry()
+    pause_wake = AgentCoordinator.format_wakeup_prompt(
+        {
+            "timed_out": False,
+            "messages": [],
+            "agents": [],
+            "telemetry": coord_pause.mission_telemetry(),
+        }
+    )
+    assert "budget $" not in pause_wake
+
+    pause_ctx_map: dict[str, Any] = {
+        "agent_id": "core-root",
+        "role": "CORE",
+        "coordinator": coord_pause,
+        "coverage_store": cov,
+        "budget_controller": pause_ctrl,
+        "ledger": ledger,
+    }
+    adv_pause = json.loads(
+        await finish_scan.on_invoke_tool(
+            ToolContext(
+                context=pause_ctx_map,
+                tool_name="finish_scan",
+                tool_call_id="c_adv_p",
+                tool_arguments='{"executive_summary": "Done"}',
+            ),
+            '{"executive_summary": "Done"}',
+        )
+    )
+    assert adv_pause["success"] is False
+    assert adv_pause["advisory"] is True
+    assert "budget $" not in adv_pause["error"]
+
+    # Stop policy: 1st finish_scan with >=3 open rows & <70% budget advises once; 2nd always passes.
+    stop_ctx_map: dict[str, Any] = {
+        "agent_id": "core-root",
+        "role": "CORE",
+        "coordinator": coord,
+        "coverage_store": cov,
+        "budget_controller": stop_ctrl,
+        "ledger": ledger,
+    }
+    fin_1 = json.loads(
+        await finish_scan.on_invoke_tool(
+            ToolContext(
+                context=stop_ctx_map,
+                tool_name="finish_scan",
+                tool_call_id="c_adv_1",
+                tool_arguments='{"executive_summary": "Done"}',
+            ),
+            '{"executive_summary": "Done"}',
+        )
+    )
+    assert fin_1["success"] is False
+    assert fin_1["advisory"] is True
+    assert fin_1["open_needs_follow_up_count"] == 3
+    assert "budget $0.30/$10.00" in fin_1["error"]
+
+    fin_2 = json.loads(
+        await finish_scan.on_invoke_tool(
+            ToolContext(
+                context=stop_ctx_map,
+                tool_name="finish_scan",
+                tool_call_id="c_adv_2",
+                tool_arguments='{"executive_summary": "Concluding despite blockers"}',
+            ),
+            '{"executive_summary": "Concluding despite blockers"}',
+        )
+    )
+    assert fin_2["success"] is True
+
+    # >=70% spent skips advisory immediately on 1st attempt.
+    ledger.record(model="gpt-5", input_tokens=3_500_000)  # total $7.30 (73%)
+    high_budget_ctx: dict[str, Any] = {
+        "agent_id": "core-root",
+        "role": "CORE",
+        "coordinator": coord,
+        "coverage_store": cov,
+        "budget_controller": stop_ctrl,
+        "ledger": ledger,
+    }
+    fin_high = json.loads(
+        await finish_scan.on_invoke_tool(
+            ToolContext(
+                context=high_budget_ctx,
+                tool_name="finish_scan",
+                tool_call_id="c_adv_hi",
+                tool_arguments='{"executive_summary": "High spend wrap"}',
+            ),
+            '{"executive_summary": "High spend wrap"}',
+        )
+    )
+    assert fin_high["success"] is True
+    root_sess.close()

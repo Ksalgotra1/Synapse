@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import threading
+import time
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -48,6 +49,8 @@ logger = logging.getLogger(__name__)
 
 AgentStatus = Literal["queued", "running", "waiting", "completed", "failed", "stopped"]
 _TERMINAL_STATUSES = frozenset({"completed", "failed", "stopped"})
+_ACTIVE_STATUSES = frozenset({"queued", "running", "waiting"})
+_IDLE_STALL_THRESHOLD_S = 90
 
 
 @dataclass
@@ -68,6 +71,10 @@ class AgentNode:
     updated_at: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
     error: str | None = None
     summary: str | None = None
+    turns_used: int = 0
+    max_turns: int | None = None
+    last_tool: str | None = None
+    last_activity_at: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize node metadata cleanly for ``state/agents.json`` and API snapshots."""
@@ -86,6 +93,10 @@ class AgentNode:
             "updated_at": self.updated_at,
             "error": self.error,
             "summary": self.summary,
+            "turns_used": self.turns_used,
+            "max_turns": self.max_turns,
+            "last_tool": self.last_tool,
+            "last_activity_at": self.last_activity_at,
         }
 
 
@@ -216,6 +227,9 @@ class AgentCoordinator:
         self.budget_controller = budget_controller
         self._has_web_search = has_web_search_credentials(settings)
 
+        self._init_runtime_state()
+
+    def _init_runtime_state(self) -> None:
         self._lock = threading.RLock()
         self._semaphore = asyncio.Semaphore(self.max_concurrency)
         self._slot_holders: set[str] = set()
@@ -229,6 +243,7 @@ class AgentCoordinator:
             str, tuple[asyncio.AbstractEventLoop | None, asyncio.Event]
         ] = {}
         self._wait_specs: dict[str, _WaitSpec] = {}
+        self._last_activity_mono: dict[str, float] = {}
         self._root_id: str | None = None
         self._next_child_seq = 1
 
@@ -272,6 +287,7 @@ class AgentCoordinator:
             self._inboxes.clear()
             self._sessions.clear()
             self._wait_specs.clear()
+            self._last_activity_mono.clear()
             self._root_id = str(raw.get("root_id") or "") or None
             for item in raw_agents:
                 if not isinstance(item, Mapping):
@@ -307,6 +323,14 @@ class AgentCoordinator:
                     updated_at=str(item.get("updated_at") or datetime.now(UTC).isoformat()),
                     error=str(item["error"]) if item.get("error") else None,
                     summary=str(item["summary"]) if item.get("summary") else None,
+                    turns_used=int(item.get("turns_used") or 0),
+                    max_turns=(
+                        int(item["max_turns"]) if item.get("max_turns") is not None else None
+                    ),
+                    last_tool=str(item["last_tool"]) if item.get("last_tool") else None,
+                    last_activity_at=(
+                        str(item["last_activity_at"]) if item.get("last_activity_at") else None
+                    ),
                 )
                 self._nodes[aid] = node
                 self._inboxes[aid] = []
@@ -533,6 +557,7 @@ class AgentCoordinator:
     ) -> AgentNode:
         """Register the root mission agent node before executing its loop."""
         with self._lock:
+            now_iso = datetime.now(UTC).isoformat()
             node = AgentNode(
                 agent_id=agent_id,
                 name=name,
@@ -542,11 +567,14 @@ class AgentCoordinator:
                 task=task,
                 skills=[str(s) for s in skills if str(s).strip()],
                 status="running",
+                max_turns=self.max_turns,
+                last_activity_at=now_iso,
             )
             self._root_id = agent_id
             self._nodes[agent_id] = node
             self._sessions[agent_id] = session
             self._inboxes.setdefault(agent_id, [])
+            self._last_activity_mono[agent_id] = time.monotonic()
             self._ensure_wake_event_locked(agent_id)
             self._persist_locked()
             return node
@@ -678,10 +706,122 @@ class AgentCoordinator:
                     active.append(nid)
             return active
 
-    def graph_snapshot(self) -> dict[str, Any]:
-        """Return full mission topology, edges, and summary counts."""
+    def record_agent_activity(
+        self,
+        agent_id: str,
+        *,
+        turns_used: int | None = None,
+        max_turns: int | None = None,
+        last_tool: str | None = None,
+    ) -> None:
+        """Record live in-memory turn/tool activity for *agent_id* without disk thrashing."""
+        now_iso = datetime.now(UTC).isoformat()
+        now_mono = time.monotonic()
         with self._lock:
-            nodes = [node.to_dict() for node in self._nodes.values()]
+            node = self._nodes.get(agent_id)
+            if node is None:
+                return
+            if turns_used is not None:
+                node.turns_used = max(0, int(turns_used))
+            if max_turns is not None:
+                node.max_turns = max(1, int(max_turns))
+            if last_tool:
+                node.last_tool = str(last_tool).strip()
+            node.last_activity_at = now_iso
+            self._last_activity_mono[agent_id] = now_mono
+
+    def remaining_agent_slots(self) -> int:
+        """Return remaining subagent spawn capacity below ``max_agents``."""
+        with self._lock:
+            return max(0, self.max_agents - len(self._nodes))
+
+    def _agent_live_dict_locked(self, node: AgentNode, *, now_mono: float) -> dict[str, Any]:
+        payload = node.to_dict()
+        if node.status in ("running", "waiting") and node.agent_id in self._last_activity_mono:
+            payload["idle_seconds"] = max(
+                0, round(now_mono - self._last_activity_mono[node.agent_id])
+            )
+        return payload
+
+    def _coverage_summary(self) -> dict[str, Any] | None:
+        if self.coverage_store is None:
+            return None
+        entries = self.coverage_store.list_entries()
+        counts: dict[str, int] = {
+            "reported": 0,
+            "ruled_out": 0,
+            "no_issue_found": 0,
+            "not_applicable": 0,
+            "needs_follow_up": 0,
+        }
+        open_follow_ups: list[dict[str, Any]] = []
+        for entry in entries:
+            outcome = str(entry.get("outcome") or "")
+            if outcome in counts:
+                counts[outcome] += 1
+            if outcome == "needs_follow_up" and len(open_follow_ups) < 6:
+                open_follow_ups.append(
+                    {
+                        "coverage_id": entry.get("coverage_id"),
+                        "surface": str(entry.get("surface") or "")[:90],
+                    }
+                )
+        return {
+            "total": len(entries),
+            **counts,
+            "open_follow_ups": open_follow_ups,
+        }
+
+    def _budget_telemetry(self) -> dict[str, Any] | None:
+        ctrl = self.budget_controller
+        if (
+            ctrl is None
+            or ctrl.max_budget_usd is None
+            or ctrl.budget_policy == "pause"
+            or self.ledger is None
+        ):
+            return None
+        spent = float(self.ledger.snapshot().total_cost_usd)
+        limit = float(ctrl.max_budget_usd)
+        pct = round((100.0 * spent / limit), 1) if limit > 0 else 0.0
+        return {
+            "spent_usd": round(spent, 4),
+            "max_budget_usd": round(limit, 2),
+            "pct_used": pct,
+        }
+
+    def mission_telemetry(self) -> dict[str, Any]:
+        """Return compact mission headroom and coverage telemetry for orchestrator visibility."""
+        with self._lock:
+            nodes = list(self._nodes.values())
+            used = len(nodes)
+            running = sum(1 for n in nodes if n.status == "running")
+            completed = sum(1 for n in nodes if n.status == "completed")
+            agent_stats = {
+                "used": used,
+                "max": self.max_agents,
+                "remaining": max(0, self.max_agents - used),
+                "running": running,
+                "completed": completed,
+                "max_concurrency": self.max_concurrency,
+            }
+        telemetry: dict[str, Any] = {"agents": agent_stats}
+        budget = self._budget_telemetry()
+        if budget is not None:
+            telemetry["budget"] = budget
+        coverage = self._coverage_summary()
+        if coverage is not None:
+            telemetry["coverage"] = coverage
+        return telemetry
+
+    def graph_snapshot(self) -> dict[str, Any]:
+        """Return full mission topology, edges, live activity, and mission headroom."""
+        now_mono = time.monotonic()
+        with self._lock:
+            nodes = [
+                self._agent_live_dict_locked(node, now_mono=now_mono)
+                for node in self._nodes.values()
+            ]
             edges = [
                 {"parent_id": n["parent_id"], "child_id": n["agent_id"]}
                 for n in nodes
@@ -691,12 +831,13 @@ class AgentCoordinator:
             for item in nodes:
                 st = str(item["status"])
                 by_status[st] = by_status.get(st, 0) + 1
-            return {
-                "total": len(nodes),
-                "by_status": by_status,
-                "agents": nodes,
-                "edges": edges,
-            }
+        return {
+            "total": len(nodes),
+            "by_status": by_status,
+            "agents": nodes,
+            "edges": edges,
+            "telemetry": self.mission_telemetry(),
+        }
 
     async def spawn_child(
         self,
@@ -860,6 +1001,11 @@ class AgentCoordinator:
         summary_txt = ""
 
         try:
+            child_cap = int(
+                getattr(self.settings.runtime, "child_max_turns", self.max_turns)
+                or self.max_turns
+            )
+            effective_max_turns = min(self.max_turns, max(1, child_cap))
             await self.acquire_slot(node.agent_id)
             with self._lock:
                 if node.status == "stopped":
@@ -870,8 +1016,12 @@ class AgentCoordinator:
                         status="stopped",
                         error="Stopped before execution started.",
                     )
+                now_iso = datetime.now(UTC).isoformat()
                 node.status = "running"
-                node.updated_at = datetime.now(UTC).isoformat()
+                node.max_turns = effective_max_turns
+                node.last_activity_at = now_iso
+                node.updated_at = now_iso
+                self._last_activity_mono[node.agent_id] = time.monotonic()
                 self._persist_locked()
 
             child_ctx = AgentRunContext(
@@ -900,11 +1050,6 @@ class AgentCoordinator:
                 disable_dedupe=self.disable_dedupe,
                 extra={"auto_record_gate_verdict": False},
             )
-            child_cap = int(
-                getattr(self.settings.runtime, "child_max_turns", self.max_turns)
-                or self.max_turns
-            )
-            effective_max_turns = min(self.max_turns, max(1, child_cap))
             loop_res = await run_agent_loop(
                 agent=agent,
                 run_ctx=child_ctx,
@@ -1106,10 +1251,16 @@ class AgentCoordinator:
                 raise KeyError(f"Unknown agent {agent_id!r}.")
 
             if self._inboxes.get(agent_id):
+                now_mono = time.monotonic()
                 return {
                     "status": "ready",
                     "messages": self.drain_inbox(agent_id),
-                    "agents": [n.to_dict() for n in self._nodes.values()],
+                    "agents": [
+                        self._agent_live_dict_locked(n, now_mono=now_mono)
+                        for n in self._nodes.values()
+                    ],
+                    "findings": self._findings_summary(),
+                    "telemetry": self.mission_telemetry(),
                 }
 
             watched = (
@@ -1127,11 +1278,16 @@ class AgentCoordinator:
                 if nid in self._nodes and self._nodes[nid].status not in _TERMINAL_STATUSES
             ]
             if not active_watched:
+                now_mono = time.monotonic()
                 return {
                     "status": "ready",
                     "messages": self.drain_inbox(agent_id),
-                    "agents": [n.to_dict() for n in self._nodes.values()],
+                    "agents": [
+                        self._agent_live_dict_locked(n, now_mono=now_mono)
+                        for n in self._nodes.values()
+                    ],
                     "findings": self._findings_summary(),
+                    "telemetry": self.mission_telemetry(),
                 }
 
             evt = self._ensure_wake_event_locked(agent_id)
@@ -1158,7 +1314,7 @@ class AgentCoordinator:
             spec = self._wait_specs.get(agent_id)
             evt = self._ensure_wake_event_locked(agent_id)
             self._wake_loops[agent_id] = loop
-            timeout_s = spec.timeout_seconds if spec is not None else 120
+            timeout_s = spec.timeout_seconds if spec is not None else 300
             ready_now = bool(self._inboxes.get(agent_id)) or evt.is_set()
 
         timed_out = False
@@ -1171,6 +1327,7 @@ class AgentCoordinator:
             if released:
                 await self.acquire_slot(agent_id)
 
+        now_mono = time.monotonic()
         with self._lock:
             self._wait_specs.pop(agent_id, None)
             node = self._nodes.get(agent_id)
@@ -1179,12 +1336,16 @@ class AgentCoordinator:
                 node.updated_at = datetime.now(UTC).isoformat()
                 self._persist_locked()
             messages = self.drain_inbox(agent_id)
-            agents = [n.to_dict() for n in self._nodes.values()]
+            agents = [
+                self._agent_live_dict_locked(n, now_mono=now_mono)
+                for n in self._nodes.values()
+            ]
         return {
             "timed_out": timed_out,
             "messages": messages,
             "agents": agents,
             "findings": self._findings_summary(),
+            "telemetry": self.mission_telemetry(),
         }
 
     def _collect_descendants_locked(self, root_agent_id: str) -> list[str]:
@@ -1280,11 +1441,111 @@ class AgentCoordinator:
             await asyncio.gather(*tasks_to_cancel, return_exceptions=True)
 
     @staticmethod
+    def _format_agent_status_bit(agent_info: Mapping[str, Any]) -> str:
+        aid = str(agent_info.get("agent_id") or "")
+        role = str(agent_info.get("role") or "")
+        status = str(agent_info.get("status") or "")
+        base = f"{aid}({role}): {status}"
+        if status != "running" or role == "CORE":
+            return base
+        details: list[str] = []
+        turns_used = agent_info.get("turns_used")
+        max_turns = agent_info.get("max_turns")
+        if isinstance(turns_used, int) and turns_used > 0:
+            turn_str = f"turn {turns_used}/{max_turns}" if max_turns else f"turn {turns_used}"
+            details.append(turn_str)
+        last_tool = agent_info.get("last_tool")
+        idle_s = agent_info.get("idle_seconds")
+        if last_tool:
+            if isinstance(idle_s, (int, float)):
+                details.append(f"last tool {last_tool} {int(idle_s)}s ago")
+            else:
+                details.append(f"last tool {last_tool}")
+        elif isinstance(idle_s, (int, float)) and idle_s >= _IDLE_STALL_THRESHOLD_S:
+            details.append(f"idle {int(idle_s)}s")
+        return f"{base} [{', '.join(details)}]" if details else base
+
+    @staticmethod
+    def _format_wakeup_timeout_line(
+        active_children: list[Mapping[str, Any]],
+        stalled_children: list[Mapping[str, Any]],
+    ) -> str:
+        if stalled_children:
+            stalled_bits = ", ".join(
+                f"{a['agent_id']} idle {int(a['idle_seconds'])}s" for a in stalled_children
+            )
+            return (
+                "Periodic wait check-in: some running children have had no recent activity "
+                f"({stalled_bits}); inspect or steer if stuck."
+            )
+        if active_children:
+            return (
+                "Periodic wait check-in: running children are actively progressing; keep "
+                "waiting via `wait_for_agents` unless you want to spawn parallel work or steer."
+            )
+        return "Wait check-in reached; inspect agent graph if needed."
+
+    @staticmethod
+    def _format_telemetry_lines(telemetry: Any) -> list[str]:
+        if not isinstance(telemetry, Mapping):
+            return []
+        lines: list[str] = []
+        ag_stats = telemetry.get("agents")
+        if isinstance(ag_stats, Mapping):
+            headroom = (
+                f"agents {ag_stats.get('used', 0)}/{ag_stats.get('max', 0)} "
+                f"({ag_stats.get('remaining', 0)} available, "
+                f"concurrency {ag_stats.get('max_concurrency', 0)})"
+            )
+            budget = telemetry.get("budget")
+            if isinstance(budget, Mapping):
+                headroom += (
+                    f" | budget ${float(budget.get('spent_usd', 0.0)):.2f}/"
+                    f"${float(budget.get('max_budget_usd', 0.0)):.2f} "
+                    f"({float(budget.get('pct_used', 0.0)):.1f}% used)"
+                )
+            lines.append(f"Mission Headroom: {headroom}")
+        cov = telemetry.get("coverage")
+        if isinstance(cov, Mapping) and int(cov.get("total") or 0) > 0:
+            lines.append(
+                f"Coverage Ledger ({cov['total']}): "
+                f"reported={cov.get('reported', 0)}, "
+                f"ruled_out={cov.get('ruled_out', 0)}, "
+                f"no_issue_found={cov.get('no_issue_found', 0)}, "
+                f"needs_follow_up={cov.get('needs_follow_up', 0)}"
+            )
+            open_rows = cov.get("open_follow_ups") or []
+            if open_rows:
+                sample = "; ".join(
+                    f"{r.get('coverage_id')} ({r.get('surface')})" for r in open_rows[:6]
+                )
+                lines.append(f"Open needs_follow_up sample: {sample}")
+        return lines
+
+    @staticmethod
     def format_wakeup_prompt(wake_payload: Mapping[str, Any]) -> str:
         """Render a concise coordination update message upon returning from wait."""
+        agents = [a for a in (wake_payload.get("agents") or ()) if isinstance(a, Mapping)]
+        active_children = [
+            a
+            for a in agents
+            if a.get("status") in _ACTIVE_STATUSES
+            and (a.get("parent_id") is not None or str(a.get("role") or "").upper() != "CORE")
+        ]
+        stalled_children = [
+            a
+            for a in active_children
+            if a.get("status") == "running"
+            and isinstance(a.get("idle_seconds"), (int, float))
+            and a["idle_seconds"] >= _IDLE_STALL_THRESHOLD_S
+        ]
+
         lines = ["[Agent Coordination Wakeup]"]
         if wake_payload.get("timed_out"):
-            lines.append("Wait timeout reached; inspect remaining running children if needed.")
+            lines.append(
+                AgentCoordinator._format_wakeup_timeout_line(active_children, stalled_children)
+            )
+
         messages = wake_payload.get("messages") or []
         if messages:
             lines.append("Inbox Updates:")
@@ -1293,10 +1554,13 @@ class AgentCoordinator:
                 f"{msg['message']}"
                 for msg in messages
             )
-        agents = wake_payload.get("agents") or []
+
         if agents:
-            status_bits = [f"{a['agent_id']}({a['role']}): {a['status']}" for a in agents]
+            status_bits = [AgentCoordinator._format_agent_status_bit(a) for a in agents]
             lines.append("Agent Graph: " + ", ".join(status_bits))
+
+        lines.extend(AgentCoordinator._format_telemetry_lines(wake_payload.get("telemetry")))
+
         findings = wake_payload.get("findings") or []
         if findings:
             f_bits = [
@@ -1304,10 +1568,20 @@ class AgentCoordinator:
                 for f in findings
             ]
             lines.append(f"Filed Findings ({len(findings)}): " + "; ".join(f_bits))
-        lines.append(
-            "Decide next action: reconcile threat model/coverage, spawn follow-up specialists, "
-            "wait again via `wait_for_agents`, or conclude with `finish_scan` / `agent_finish`."
-        )
+
+        if active_children:
+            lines.append(
+                "Active children are still running: call `wait_for_agents` to keep waiting, "
+                "spawn parallel specialists for uncovered surfaces if concurrency/headroom "
+                "permits, or steer a child only if stalled or off-track."
+            )
+        else:
+            lines.append(
+                "Decide next action: review findings and open `needs_follow_up` coverage rows, "
+                "spawn follow-up specialists to close remaining high-signal gaps while headroom "
+                "permits, or reconcile Threat Model / `list_reports()` / `list_coverage()` and "
+                "conclude with `finish_scan` / `agent_finish`."
+            )
         return "\n".join(lines)
 
 

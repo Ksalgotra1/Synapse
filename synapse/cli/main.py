@@ -11,7 +11,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
+from rich.text import Text
 
 from synapse.cli.remediate import (
     print_remediation_summary,
@@ -487,7 +489,7 @@ async def _cleanup_scan_resources(
             await session_manager.cleanup(run_id)
     cleanup_run_staging(run_id)
     if bus is not None:
-        console.print(f"[dim]Events saved to {bus.events_path}[/dim]")
+        console.print(f"[dim]Events saved to {escape(str(bus.events_path))}[/dim]")
 
 
 def _resolve_scan_role(args: argparse.Namespace) -> RoleType:
@@ -499,7 +501,7 @@ def _resolve_scan_role(args: argparse.Namespace) -> RoleType:
 
 
 def _print_summary_table(console: Console, result: ScanRunResult) -> None:
-    table = Table(title=f"SYNAPSE Mission Summary — {result.run_id}", show_header=True)
+    table = Table(title=Text(f"SYNAPSE Mission Summary — {result.run_id}"), show_header=True)
     table.add_column("Metric", style="bold cyan")
     table.add_column("Value")
     sevs = result.severity_counts
@@ -507,14 +509,14 @@ def _print_summary_table(console: Console, result: ScanRunResult) -> None:
         f"Critical={sevs.get('critical', 0)}  High={sevs.get('high', 0)}  "
         f"Medium={sevs.get('medium', 0)}  Low={sevs.get('low', 0)}  Info={sevs.get('info', 0)}"
     )
-    table.add_row("Status", result.status)
+    table.add_row("Status", Text(result.status))
     mode_tag = "single-agent" if result.single_agent else "hierarchical"
-    table.add_row("Root Role", f"{result.role} ({mode_tag})")
+    table.add_row("Root Role", Text(f"{result.role} ({mode_tag})"))
     table.add_row("Agents Run", str(result.agents_count))
     table.add_row("Findings", f"{result.findings_count} ({sev_txt})")
     table.add_row("Cost (USD)", f"${result.total_cost_usd:.4f}")
-    table.add_row("Markdown Report", str(result.report_md_path))
-    table.add_row("SARIF Report", str(result.sarif_path))
+    table.add_row("Markdown Report", Text(str(result.report_md_path)))
+    table.add_row("SARIF Report", Text(str(result.sarif_path)))
     console.print(table)
 
 
@@ -743,7 +745,7 @@ def _run_async_command(
         console.print("[yellow]Interrupted by operator.[/yellow]")
         return 130
     except Exception as exc:  # noqa: BLE001
-        console.print(f"[bold red]{failure_label}:[/bold red] {exc}")
+        console.print(f"[bold red]{escape(failure_label)}:[/bold red] {escape(str(exc))}")
         return 1
 
 
@@ -822,7 +824,7 @@ def _run_tui_attach(args: argparse.Namespace, console: Console) -> int:
         try:
             run_dir = resolve_run_dir(args.run_id, base_dir=base_dir)
         except FileNotFoundError as exc:
-            console.print(f"[bold red]Run not found:[/bold red] {exc}")
+            console.print(f"[bold red]Run not found:[/bold red] {escape(str(exc))}")
             return 1
     else:
         run_dir = discover_latest_run_dir(base_dir)
@@ -838,7 +840,8 @@ def _run_tui_attach(args: argparse.Namespace, console: Console) -> int:
 
 def _run_replay(args: argparse.Namespace, console: Console) -> int:
     if not args.events_path.is_file():
-        console.print(f"[bold red]Events file not found:[/bold red] {args.events_path}")
+        missing = escape(str(args.events_path))
+        console.print(f"[bold red]Events file not found:[/bold red] {missing}")
         return 1
     replayed = replay_events_file(
         args.events_path,

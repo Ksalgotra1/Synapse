@@ -11,6 +11,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, ClassVar, TypeVar
 
+from rich.markup import escape
 from rich.text import Text
 from textual import work
 from textual.app import App, ComposeResult
@@ -118,6 +119,19 @@ _TAB_BY_DIGIT: dict[str, str] = {
 }
 
 
+def _safe_markup_text(value: Any, *, max_len: int | None = None) -> str:
+    """Return ``value`` as a ``str`` that Textual renders literally.
+
+    ``DataTable`` parses any ``str`` cell containing ``[`` as Rich markup, so agent- and
+    target-controlled text (surfaces, titles, paths) must be truncated first and escaped
+    second; truncating after escaping could split a backslash from the bracket it protects.
+    """
+    raw = "" if value is None else str(value)
+    if max_len is not None:
+        raw = raw[:max_len]
+    return escape(raw)
+
+
 class _WorkGroupCollapsible(Collapsible):
     """Inline collapsible group collapsing consecutive tool/skill/lifecycle work."""
 
@@ -133,7 +147,7 @@ class _WorkGroupCollapsible(Collapsible):
         self._body_static = Static(self._render_body(), classes="work-group-body")
         super().__init__(
             self._body_static,
-            title=format_work_group_summary(self.entries),
+            title=escape(format_work_group_summary(self.entries)),
             collapsed=collapsed,
             classes="trace-card trace-work-group",
         )
@@ -156,7 +170,7 @@ class _WorkGroupCollapsible(Collapsible):
         """Append one work item and refresh both summary title and body in place."""
         self._include_agent = include_agent
         self.entries.append(entry)
-        self.title = format_work_group_summary(self.entries)
+        self.title = escape(format_work_group_summary(self.entries))
         self._body_static.update(self._render_body())
 
 
@@ -488,7 +502,7 @@ class SynapseTUIApp(App[int]):
                 with VerticalScroll(id="trace-scroll"):
                     yield Vertical(id="trace-items")
                     yield Static("", id="live-preview")
-        yield Static("", id="user-prompt-banner")
+        yield Static("", id="user-prompt-banner", markup=False)
         yield Input(
             placeholder=(
                 "\u276f Steer selected agent or type /help  /steer  /remediate  /pr  "
@@ -496,7 +510,7 @@ class SynapseTUIApp(App[int]):
             ),
             id="steer-input",
         )
-        yield Static("SYNAPSE ready", id="telemetry-bar")
+        yield Static("SYNAPSE ready", id="telemetry-bar", markup=False)
         yield Footer()
 
     def palette_commands(self) -> list[tuple[str, Callable[[], Any], str]]:
@@ -818,7 +832,7 @@ class SynapseTUIApp(App[int]):
         rec = self.state_store.agents.get(aid) if aid else None
         if rec is not None:
             if trace_card is not None:
-                trace_card.border_title = f"{rec.role} \u00b7 {rec.name}"
+                trace_card.border_title = escape(f"{rec.role} \u00b7 {rec.name}")
             if strip is not None:
                 txt = Text()
                 txt.append(f"Skills ({len(rec.skills)}): ", style="bold #94A3B8")
@@ -833,7 +847,7 @@ class SynapseTUIApp(App[int]):
         else:
             if trace_card is not None:
                 label = aid if aid else "Viewing All Agents"
-                trace_card.border_title = f"TRACE \u00b7 {label}"
+                trace_card.border_title = escape(f"TRACE \u00b7 {label}")
             if strip is not None:
                 strip.update(
                     Text(
@@ -872,7 +886,7 @@ class SynapseTUIApp(App[int]):
             body_txt = Text(entry.body, style="#CBD5E1")
             return Collapsible(
                 Static(body_txt, classes="trace-body"),
-                title=title,
+                title=escape(title),
                 collapsed=not self.verbose_mode,
                 classes=f"trace-card trace-{entry.kind}",
             )
@@ -1023,7 +1037,7 @@ class SynapseTUIApp(App[int]):
             for item in sorted_items:
                 rid = str(item.get("report_id") or "")
                 sev = str(item.get("severity") or "info").upper()[:4]
-                title = str(item.get("title") or "")[:36]
+                title = _safe_markup_text(item.get("title"), max_len=36)
                 verdict = self.state_store.gate_verdicts.get(rid)
                 gate_txt = (
                     "\u2713"
@@ -1032,7 +1046,14 @@ class SynapseTUIApp(App[int]):
                 )
                 pr = self.state_store.pr_records.get(rid)
                 pr_txt = str(pr.get("status") or "-") if pr else "-"
-                table.add_row(rid, sev, title, gate_txt, pr_txt, key=rid)
+                table.add_row(
+                    _safe_markup_text(rid),
+                    _safe_markup_text(sev),
+                    title,
+                    _safe_markup_text(gate_txt),
+                    _safe_markup_text(pr_txt),
+                    key=rid,
+                )
         if not self._selected_report_id and sorted_items:
             self._selected_report_id = str(sorted_items[0].get("report_id") or "") or None
 
@@ -1052,11 +1073,11 @@ class SynapseTUIApp(App[int]):
                     continue
                 seen.add(dedupe_key)
                 table.add_row(
-                    row.request_id,
-                    row.method,
-                    row.path[:42],
-                    row.status_code,
-                    row.source,
+                    _safe_markup_text(row.request_id),
+                    _safe_markup_text(row.method),
+                    _safe_markup_text(row.path, max_len=42),
+                    _safe_markup_text(row.status_code),
+                    _safe_markup_text(row.source),
                 )
 
     def _update_user_prompt_banner(self) -> None:
@@ -1156,10 +1177,10 @@ class SynapseTUIApp(App[int]):
                 cov_table.clear(columns=False)
                 for item in cov_entries:
                     cov_table.add_row(
-                        str(item.get("coverage_id") or ""),
-                        str(item.get("outcome") or ""),
-                        str(item.get("surface") or "")[:36],
-                        str(item.get("report_id") or "-"),
+                        _safe_markup_text(item.get("coverage_id")),
+                        _safe_markup_text(item.get("outcome")),
+                        _safe_markup_text(item.get("surface"), max_len=36),
+                        _safe_markup_text(item.get("report_id") or "-"),
                     )
 
         notes_list = notes.list_notes()
