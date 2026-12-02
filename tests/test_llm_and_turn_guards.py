@@ -1956,3 +1956,53 @@ async def test_phase2_cache_aware_compaction_and_limiter_invariants(tmp_path: Pa
     )
     assert t3_items is not None
     assert any("<live-mission-state>pinned-t3</live-mission-state>" in str(it) for it in t3_items)
+
+
+def test_model_window_fallback_map_multi_provider_coverage() -> None:
+    from synapse.llm.context_budget import (
+        _MODEL_WINDOW_FALLBACKS_MAP,
+        compute_compaction_thresholds,
+        context_window,
+    )
+
+    assert len(_MODEL_WINDOW_FALLBACKS_MAP) >= 120
+    cs = ContextSettings()
+
+    # GPT-6 series (922K input / 128K output = 1.05M total)
+    w_61, trig_61, ceil_61 = compute_compaction_thresholds("cliproxy/gpt-6.1-sol", cs)
+    assert w_61 == 922_000
+    assert trig_61 == 829_800
+    assert ceil_61 == int(922_000 * 0.95)
+    assert context_window("cliproxy/gpt-6-astra") == 922_000
+    assert context_window("cliproxy/gpt-6.2") == 922_000
+
+    # Longest-prefix precedence checks
+    assert context_window("cliproxy/gpt-5.4-mini") == 272_000
+    assert context_window("cliproxy/gpt-5.4") == 1_050_000
+    assert context_window("cliproxy/qwen3-coder-plus") == 1_000_000
+    assert context_window("cliproxy/qwen3-coder") == 262_144
+    assert context_window("cliproxy/mistral-large-4") == 1_048_576
+    assert context_window("cliproxy/mistral-large-3") == 256_000
+
+    # 2026 & multi-provider proxy / Bedrock / p-notation checks
+    expected = {
+        "cliproxy/deepseek-v4p1-flash": 1_048_576,
+        "cliproxy/gemini-4-argon": 1_048_576,
+        "cliproxy/claude-opus-4-8": 1_000_000,
+        "bedrock/us.anthropic.claude-opus-4-6-v1:0": 1_000_000,
+        "bedrock/us.amazon.nova-premier-v1:0": 1_000_000,
+        "cliproxy/grok-5": 1_500_000,
+        "cliproxy/grok-4.20": 1_000_000,
+        "cliproxy/kimi-k3": 1_048_576,
+        "cliproxy/kimi-k2p5": 262_144,
+        "cliproxy/glm-5p3": 1_048_576,
+        "cliproxy/glm-4p7": 200_000,
+        "cliproxy/minimax-m3.1-flash": 1_048_576,
+        "cliproxy/llama-4-maverick": 1_000_000,
+        "cliproxy/command-a": 256_000,
+        "cliproxy/nemotron-3_5-lightning": 1_048_576,
+        "cliproxy/devstral-medium": 256_000,
+        "cliproxy/sonar-pro": 200_000,
+    }
+    for model_id, expected_window in expected.items():
+        assert context_window(model_id) == expected_window, f"Mismatch for {model_id}"
