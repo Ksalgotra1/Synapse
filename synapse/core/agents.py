@@ -1212,6 +1212,12 @@ class AgentCoordinator:
                 auth_vault_store=self.auth_vault_store,
                 callback_store=self.callback_store,
                 workspace_mounts=self.workspace_mounts,
+                host_caido_url=(
+                    self.session_bundle.get("host_caido_url")
+                    if isinstance(self.session_bundle, Mapping)
+                    else None
+                ),
+                session_bundle=self.session_bundle,
                 interactive=self.interactive,
                 user_input_callback=self.user_input_callback,
                 budget_controller=self.budget_controller,

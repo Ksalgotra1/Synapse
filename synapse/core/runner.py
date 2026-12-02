@@ -790,6 +790,12 @@ async def run_synapse_scan(
             auth_vault_store=auth_vault_store,
             callback_store=callback_store,
             workspace_mounts=workspace_mounts,
+            host_caido_url=(
+                session_bundle.get("host_caido_url")
+                if session_bundle is not None
+                else None
+            ),
+            session_bundle=session_bundle,
             interactive=interactive,
             user_input_callback=effective_user_input_callback,
             operator_inbox=mission_handle.operator_inbox if mission_handle is not None else None,

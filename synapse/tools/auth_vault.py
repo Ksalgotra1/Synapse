@@ -15,6 +15,7 @@ from synapse.report.writer import atomic_write_json
 from synapse.tools.nullish import clean_optional
 from synapse.tools.output_store import bound_and_store
 from synapse.tools.proxy import caido_api
+from synapse.tools.proxy.tools import replay_request_via_ctx
 
 
 if TYPE_CHECKING:
@@ -267,7 +268,7 @@ async def diff_replay(
             res = await (
                 replay_fn(clean_id, modifications=mods)
                 if replay_fn is not None
-                else caido_api.repeat_request(clean_id, modifications=mods)
+                else replay_request_via_ctx(ctx, clean_id, modifications=mods)
             )
         except Exception as exc:  # noqa: BLE001
             rows.append({"principal": pname, "role_label": prole, "error": str(exc)})

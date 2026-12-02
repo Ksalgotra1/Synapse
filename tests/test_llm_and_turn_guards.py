@@ -1753,12 +1753,49 @@ async def test_phase2_cache_aware_compaction_and_limiter_invariants(tmp_path: Pa
         build_blackboard_anchor,
         maybe_compact_session,
     )
+    from synapse.llm.context_budget import compute_compaction_thresholds
     from synapse.tools.blackboard import CoverageStore, NotesStore
 
-    # 1. Effective context window caps 1M+ models cleanly at 200k by default.
+    # 1. Model-native 90%/95% compaction thresholds + CLIProxy alias resolution + explicit cap.
+
     cs = ContextSettings()
+    w_gpt5, trig_gpt5, ceil_gpt5 = compute_compaction_thresholds("gpt-5", cs)
+    assert w_gpt5 == 272_000
+    assert trig_gpt5 == 244_800
+    assert ceil_gpt5 == 258_400
+
+    w_opus, trig_opus, ceil_opus = compute_compaction_thresholds("claude-opus-4-6", cs)
+    assert w_opus == 1_000_000
+    assert trig_opus == 900_000
+    assert ceil_opus == 950_000
+
+    w_54, trig_54, _ = compute_compaction_thresholds("gpt-5.4", cs)
+    assert w_54 == 1_050_000
+    assert trig_54 == 945_000
+
+    w_o3, trig_o3, _ = compute_compaction_thresholds("o3", cs)
+    assert w_o3 == 200_000
+    assert trig_o3 == 180_000
+
+    # CLIProxy / custom router prefixed aliases resolve to native windows
+    w_cp_codex, trig_cp_codex, _ = compute_compaction_thresholds("cliproxy/gpt-5.2-codex", cs)
+    assert w_cp_codex >= 272_000
+    assert trig_cp_codex == int(w_cp_codex * 0.90)
+
+    w_cp_1m, trig_cp_1m, _ = compute_compaction_thresholds(
+        "custom-router/claude-sonnet-4-5[1m]", cs
+    )
+    assert w_cp_1m == 1_000_000
+    assert trig_cp_1m == 900_000
+
+    w_cp_gem, trig_cp_gem, _ = compute_compaction_thresholds("cliproxy/gemini-3-pro", cs)
+    assert w_cp_gem >= 1_000_000
+    assert trig_cp_gem == int(w_cp_gem * 0.90)
+
+    # Explicit effective_context_window cap still works when configured
+    capped = ContextSettings(effective_context_window=200_000)
     usable_1m, _ = _compute_budget(
-        context_settings=cs,
+        context_settings=capped,
         model="gemini/gemini-2.5-pro",
         instructions="sys",
         tools_text="",

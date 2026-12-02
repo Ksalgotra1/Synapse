@@ -338,10 +338,10 @@ class ContextSettings(BaseSettings):
 
     auto_compact: bool = Field(default=True, alias="SYNAPSE_CONTEXT_AUTO_COMPACT")
     compact_buffer_tokens: int = Field(
-        default=20_000, gt=0, alias="SYNAPSE_CONTEXT_BUFFER_TOKENS"
+        default=10_000, gt=0, alias="SYNAPSE_CONTEXT_BUFFER_TOKENS"
     )
     effective_context_window: int = Field(
-        default=200_000, ge=0, alias="SYNAPSE_CONTEXT_EFFECTIVE_MAX_TOKENS"
+        default=0, ge=0, alias="SYNAPSE_CONTEXT_EFFECTIVE_MAX_TOKENS"
     )
     keep_tokens: int = Field(default=20_000, gt=0, alias="SYNAPSE_CONTEXT_KEEP_TOKENS")
     fallback_context_tokens: int = Field(
@@ -353,10 +353,16 @@ class ContextSettings(BaseSettings):
     )
     microcompact_enabled: bool = Field(default=True, alias="SYNAPSE_CONTEXT_MICROCOMPACT")
     microcompact_trigger_ratio: float = Field(
-        default=0.72,
+        default=0.90,
         gt=0.1,
         lt=0.98,
         alias="SYNAPSE_CONTEXT_MICROCOMPACT_RATIO",
+    )
+    hard_usable_ratio: float = Field(
+        default=0.95,
+        gt=0.5,
+        le=0.99,
+        alias="SYNAPSE_CONTEXT_HARD_USABLE_RATIO",
     )
     microcompact_min_chars: int = Field(
         default=1_200,

@@ -58,8 +58,10 @@ def test_context_and_runtime_defaults(monkeypatch) -> None:
     assert settings.runtime.image == "synapse-sandbox:latest"
     assert settings.runtime.backend == "docker"
     assert settings.context.auto_compact is True
-    assert settings.context.compact_buffer_tokens == 20_000
-    assert settings.context.effective_context_window == 200_000
+    assert settings.context.compact_buffer_tokens == 10_000
+    assert settings.context.effective_context_window == 0
+    assert settings.context.microcompact_trigger_ratio == 0.90
+    assert settings.context.hard_usable_ratio == 0.95
     assert settings.context.keep_tokens == 20_000
     assert settings.context.fallback_context_tokens == 200_000
     assert settings.context.summary_max_tokens == 8_192
