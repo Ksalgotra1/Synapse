@@ -181,3 +181,9 @@ def test_resolve_workspace_files_and_diff_scope_on_git_repo(tmp_path: Path) -> N
     assert diff_res.metadata["total_analyzable_files"] == 2
     assert "auth.py" in diff_res.instruction_block
     assert "app.py" in diff_res.instruction_block
+
+
+def test_infer_target_type_preserves_basic_auth_http_url() -> None:
+    kind, details = infer_target_type("https://alice:s3cr3t@app.example.com/api")
+    assert kind == "web_application"
+    assert details["target_url"] == "https://alice:s3cr3t@app.example.com/api"

@@ -18,8 +18,12 @@ from synapse.core.agents import AgentCoordinator
 from synapse.core.execution import AgentLoopResult, AgentRunContext, run_agent_loop
 from synapse.core.hooks import MissionBudgetController
 from synapse.core.inputs import build_initial_task_input
-from synapse.core.sessions import create_agent_session, sanitize_session_for_resume
-from synapse.llm.reasoning_stream import KeyPoolManager
+from synapse.core.sessions import (
+    close_agent_session,
+    create_agent_session,
+    sanitize_session_for_resume,
+)
+from synapse.llm.reasoning_stream import KeyPoolManager, ProviderKeyPoolRegistry
 from synapse.llm.request_log import RequestLogger, TokenCostLedger, summarize_request_log
 from synapse.report.state import ReportState
 from synapse.runtime.mcp_loader import ManagedMCPPool
@@ -57,6 +61,7 @@ class ScanRunResult:
     agents_count: int
     root_result: AgentLoopResult
     total_cost_usd: float
+    has_estimated_cost: bool = False
 
 
 def _extract_executive_summary(
@@ -148,7 +153,8 @@ def _finalize_mission_reports(
     )
     severity_counts = report_state.severity_counts()
     total_findings = len(report_state.list_findings())
-    total_cost = active_ledger.snapshot().total_cost_usd
+    ledger_snap = active_ledger.snapshot()
+    total_cost = ledger_snap.total_cost_usd
     if mission_handle is not None:
         mission_handle.status = root_result.status
         mission_handle.error = root_result.error
@@ -164,6 +170,8 @@ def _finalize_mission_reports(
             "severity_counts": severity_counts,
             "agents_count": agents_count,
             "total_cost_usd": total_cost,
+            "has_estimated_cost": ledger_snap.has_estimated_cost,
+            "pricing_sources": ledger_snap.pricing_sources,
             "report_md_path": str(report_md_path),
             "sarif_path": str(sarif_path),
         },
@@ -183,6 +191,7 @@ def _finalize_mission_reports(
         agents_count=agents_count,
         root_result=root_result,
         total_cost_usd=total_cost,
+        has_estimated_cost=ledger_snap.has_estimated_cost,
     )
 
 
@@ -254,13 +263,13 @@ def _init_mission_provider(
     role: RoleType,
     model_name: str | None,
     provider: ModelProvider | None,
-) -> tuple[str, KeyPoolManager, SynapseProvider | None, ModelProvider]:
+) -> tuple[str, KeyPoolManager | ProviderKeyPoolRegistry, SynapseProvider | None, ModelProvider]:
     effective_model = (model_name or cfg.llm.model_for_role(role) or DEFAULT_MODEL).strip()
-    key_pool = KeyPoolManager(cfg.llm.resolved_api_keys(effective_model))
+    key_registry = ProviderKeyPoolRegistry(cfg)
     if provider is not None:
-        return effective_model, key_pool, None, provider
-    owned_provider = SynapseProvider(cfg, key_provider=lambda _m: key_pool.lease_key())
-    return effective_model, key_pool, owned_provider, owned_provider
+        return effective_model, key_registry, None, provider
+    owned_provider = SynapseProvider(cfg, key_provider=key_registry.lease_key)
+    return effective_model, key_registry, owned_provider, owned_provider
 
 
 def _emit_mission_started(
@@ -320,6 +329,8 @@ def _build_resume_config_snapshot(
             "network_policy": cfg.runtime.network_policy,
             "allow_registries": cfg.runtime.allow_registries,
             "allow_domains": list(cfg.runtime.allow_domains),
+            "allow_cidrs": list(cfg.runtime.allow_cidrs),
+            "allow_subdomains": cfg.runtime.allow_subdomains,
             "exclude_paths": list(cfg.runtime.exclude_paths),
             "max_rps": cfg.runtime.max_rps,
             "allow_oob": cfg.runtime.allow_oob,
@@ -422,7 +433,7 @@ async def _setup_scan_graph(
     req_logger: RequestLogger,
     active_ledger: TokenCostLedger,
     active_provider: ModelProvider,
-    key_pool: KeyPoolManager,
+    key_pool: KeyPoolManager | ProviderKeyPoolRegistry,
     budget_controller: MissionBudgetController,
     effective_user_input_callback: Any,
     session_bundle: dict[str, Any] | None,
@@ -815,6 +826,7 @@ async def run_synapse_scan(
                 coordinator=coordinator,
                 owned_provider=owned_provider,
             )
+            close_agent_session(root_session)
 
     return _finalize_mission_reports(
         resolved_run_id=resolved_run_id,

@@ -34,7 +34,7 @@ from synapse.core.mission_setup import (
     remount_sources_for_cold_run,
 )
 from synapse.core.runner import ScanRunResult, run_synapse_scan
-from synapse.llm.request_log import TokenCostLedger, summarize_request_log
+from synapse.llm.request_log import TokenCostLedger, format_cost_usd, summarize_request_log
 from synapse.report.state import ReportState, resolve_run_dir
 from synapse.runtime import session_manager
 from synapse.runtime.intake import clone_repository, generate_run_name
@@ -168,6 +168,19 @@ def _add_scan_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -
         action="append",
         default=None,
         help="Additional allowed outbound domain, wildcard, or host:port",
+    )
+    scan.add_argument(
+        "--allow-cidr",
+        action="append",
+        default=None,
+        help=(
+            "Additional allowed target IPv4/IPv6 CIDR range (still blocks metadata/link-local)"
+        ),
+    )
+    scan.add_argument(
+        "--allow-subdomains",
+        action="store_true",
+        help="Automatically include wildcard subdomains (*.) for HTTP target domains",
     )
     scan.add_argument(
         "--exclude-path",
@@ -353,6 +366,13 @@ def _build_runtime_cli_overrides(cfg: Settings, args: argparse.Namespace) -> dic
         rt_updates["allow_domains"] = list(
             dict.fromkeys([*cfg.runtime.allow_domains, *extra_domains])
         )
+    extra_cidrs = _parse_skills(getattr(args, "allow_cidr", None))
+    if extra_cidrs:
+        rt_updates["allow_cidrs"] = list(
+            dict.fromkeys([*cfg.runtime.allow_cidrs, *extra_cidrs])
+        )
+    if bool(getattr(args, "allow_subdomains", False)):
+        rt_updates["allow_subdomains"] = True
     extra_excludes = _parse_skills(getattr(args, "exclude_path", None))
     if extra_excludes:
         rt_updates["exclude_paths"] = list(
@@ -513,7 +533,13 @@ def _print_summary_table(console: Console, result: ScanRunResult) -> None:
     table.add_row("Root Role", Text(f"{result.role} ({mode_tag})"))
     table.add_row("Agents Run", str(result.agents_count))
     table.add_row("Findings", f"{result.findings_count} ({sev_txt})")
-    table.add_row("Cost (USD)", f"${result.total_cost_usd:.4f}")
+    table.add_row(
+        "Cost (USD)",
+        format_cost_usd(
+            result.total_cost_usd,
+            has_estimated_cost=getattr(result, "has_estimated_cost", False),
+        ),
+    )
     table.add_row("Markdown Report", Text(str(result.report_md_path)))
     table.add_row("SARIF Report", Text(str(result.sarif_path)))
     console.print(table)
@@ -700,6 +726,7 @@ async def _run_scan(args: argparse.Namespace, console: Console) -> int:
             )
             report_state_after = ReportState.from_run_dir(run_dir)
             rem_agents = sum(1 + len(r.attempts) for r in rem_results)
+            snap_after = ledger.snapshot()
             scan_result = ScanRunResult(
                 run_id=scan_result.run_id,
                 run_dir=scan_result.run_dir,
@@ -714,7 +741,8 @@ async def _run_scan(args: argparse.Namespace, console: Console) -> int:
                 vulns_json_path=scan_result.vulns_json_path,
                 agents_count=scan_result.agents_count + rem_agents,
                 root_result=scan_result.root_result,
-                total_cost_usd=ledger.snapshot().total_cost_usd,
+                total_cost_usd=snap_after.total_cost_usd,
+                has_estimated_cost=snap_after.has_estimated_cost,
             )
         return 0 if scan_result.status == "completed" else 1
     finally:

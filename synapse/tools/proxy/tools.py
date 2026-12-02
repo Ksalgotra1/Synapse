@@ -21,6 +21,7 @@ from caido_sdk_client import BaseError
 from synapse.runtime.caido_handle import CaidoBootstrapHandle
 from synapse.runtime.egress_policy import EgressPolicy, check_request_path
 from synapse.tools.nullish import clean_optional
+from synapse.tools.output_store import bound_and_store
 from synapse.tools.proxy import caido_api
 from synapse.tools.proxy.caido_api import (
     RequestPart,
@@ -278,20 +279,21 @@ async def view_request(
                 ensure_ascii=False,
                 default=str,
             )
-        content = raw_bytes.decode("utf-8", errors="replace")
+        if part == "response":
+            content, decoded_steps = caido_api.decode_raw_http_response_text(raw_bytes)
+        else:
+            content, decoded_steps = raw_bytes.decode("utf-8", errors="replace"), []
 
         if search_pattern:
-            return json.dumps(
-                _format_search_hits(content, search_pattern),
-                ensure_ascii=False,
-                default=str,
-            )
+            res = _format_search_hits(content, search_pattern)
+            if decoded_steps and isinstance(res, dict):
+                res["decoded_from"] = decoded_steps
+            return json.dumps(res, ensure_ascii=False, default=str)
 
-        return json.dumps(
-            _format_text_page(content, page=page, page_size=page_size),
-            ensure_ascii=False,
-            default=str,
-        )
+        page_res = _format_text_page(content, page=page, page_size=page_size)
+        if decoded_steps:
+            page_res["decoded_from"] = decoded_steps
+        return json.dumps(page_res, ensure_ascii=False, default=str)
     except Exception as exc:  # noqa: BLE001
         return _err("view_request", exc)
 
@@ -339,13 +341,21 @@ def _format_search_hits(content: str, pattern: str) -> dict[str, Any]:
         if len(hits) >= 20:
             break
 
-    return {
+    result: dict[str, Any] = {
         "success": True,
         "hits": hits,
         "total_hits": len(hits),
+        "scanned_chars": len(scanned),
+        "total_chars": len(content),
         "truncated": truncated,
         "timed_out": timed_out,
     }
+    if truncated:
+        result["warning"] = (
+            f"Search scanned first {len(scanned)} of {len(content)} characters; "
+            "paginate via page/page_size or save full payload via repeat_request."
+        )
+    return result
 
 
 def _format_text_page(content: str, *, page: int, page_size: int) -> dict[str, Any]:
@@ -393,13 +403,19 @@ async def repeat_request(
     raw_max_rps = getattr(getattr(settings_obj, "runtime", None), "max_rps", None)
     max_rps = float(raw_max_rps) if (raw_max_rps is not None and float(raw_max_rps) > 0) else None
 
-    async def _do(client: Client) -> dict[str, Any] | None:
-        result = await caido_api.get_request_with_client(client, request_id, part="request")
-        if result is None or result.request.raw is None:
-            return None
-        original = result.request
-        raw_str = result.request.raw.decode("utf-8", errors="replace")
-        components = caido_api.parse_raw_request(raw_str)
+    async def _fetch_orig(c: Client) -> Any:
+        return await caido_api.get_request_with_client(c, request_id, part="request")
+
+    try:
+        orig_res = await _call(client, _fetch_orig)
+        if orig_res is None or orig_res.request.raw is None:
+            return json.dumps(
+                {"success": False, "error": f"Request {request_id} not found"},
+                ensure_ascii=False,
+                default=str,
+            )
+        original = orig_res.request
+        components = caido_api.parse_raw_request_bytes(orig_res.request.raw)
         full_url = caido_api.full_url_from_components(original, components, mods)
         modified = caido_api.apply_modifications(components, mods, full_url)
         if excluded_paths:
@@ -409,41 +425,60 @@ async def repeat_request(
                 EgressPolicy(excluded_paths=excluded_paths),
             )
             if not allowed_path:
-                raise PermissionError(f"Blocked by mission excluded_paths guardrail: {path_reason}")
+                return _err(
+                    "repeat_request",
+                    PermissionError(f"Blocked by mission excluded_paths guardrail: {path_reason}"),
+                )
+
+        # Release _caido_call_lock during RPS sleep so concurrent BREACH agents aren't stalled.
         await caido_api.pace_request_async(str(modified["url"]), max_rps=max_rps)
         connection, raw = caido_api.build_raw_request(
             method=modified["method"],
             url=modified["url"],
             headers=modified["headers"],
+            body_bytes=modified.get("body_bytes"),
             body=modified["body"],
+            raw_framing=bool(modified.get("raw_framing", False)),
         )
-        replay = await caido_api.replay_send_raw(client, raw=raw, connection=connection)
+        replay = await _call(
+            client,
+            lambda c: caido_api.replay_send_raw(c, raw=raw, connection=connection),
+        )
         if isinstance(replay, dict):
             replay["effective_method"] = modified["method"]
             replay["effective_url"] = modified["url"]
-        return replay
-
-    try:
-        replay = await _call(client, _do)
-        if replay is None:
-            return json.dumps(
-                {"success": False, "error": f"Request {request_id} not found"},
-                ensure_ascii=False,
-                default=str,
-            )
-        return _format_replay_tool_result(replay)
+        return await _format_and_spill_replay_tool_result(replay)
     except Exception as exc:  # noqa: BLE001
         return _err("repeat_request", exc)
 
 
+async def _format_and_spill_replay_tool_result(replay: dict[str, Any]) -> str:
+    full_response = caido_api.parse_raw_response(replay.get("response_raw"), max_body_chars=None)
+    if full_response is not None:
+        raw_body = str(full_response.get("body") or "")
+        if len(raw_body) > 8192:
+            bounded_body = await bound_and_store(raw_body, max_lines=200, max_bytes=8192)
+            full_response["body"] = bounded_body
+            full_response["body_truncated"] = True
+    return _serialize_replay_payload(replay, full_response)
+
+
 def _format_replay_tool_result(replay: dict[str, Any]) -> str:
-    response = caido_api.parse_raw_response(replay.get("response_raw"))
+    return _serialize_replay_payload(
+        replay, caido_api.parse_raw_response(replay.get("response_raw"))
+    )
+
+
+def _serialize_replay_payload(
+    replay: dict[str, Any],
+    parsed_response: dict[str, Any] | None,
+) -> str:
     payload: dict[str, Any] = {
         "success": replay["status"] == "DONE",
         "status": replay["status"],
         "session_id": replay["session_id"],
         "elapsed_ms": replay["elapsed_ms"],
-        "response": response,
+        "response": parsed_response,
     }
     if replay.get("effective_method"):
         payload["effective_method"] = replay["effective_method"]

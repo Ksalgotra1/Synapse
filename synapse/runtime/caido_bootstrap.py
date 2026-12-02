@@ -124,6 +124,7 @@ async def bootstrap_caido(
     host_url: str,
     container_url: str,
     upstream_proxy: tuple[str, int] | None = None,
+    upstream_denylist: Sequence[str] = (),
 ) -> Client:
     """Connect to Caido and create + select the ephemeral ``sandbox`` project."""
     from caido_sdk_client import Client, TokenAuthOptions
@@ -141,10 +142,14 @@ async def bootstrap_caido(
         )
         await client.project.select(project.id)
         if upstream_proxy is not None:
+            merged_denylist = list(
+                dict.fromkeys(["localhost", "127.0.0.1", "target.local", *upstream_denylist])
+            )
             await configure_caido_upstream_proxy(
                 client,
                 proxy_host=upstream_proxy[0],
                 proxy_port=upstream_proxy[1],
+                denylist=merged_denylist,
             )
     except BaseException:
         with contextlib.suppress(Exception):

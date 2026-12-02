@@ -317,3 +317,29 @@ async def test_target_local_extra_host_and_caido_upstream_denylist() -> None:
     )
     assert proxy_id == "p-1"
     assert "target.local" in captured_vars["input"]["denylist"]
+
+
+def test_deferred_session_supports_pty_and_dotless_docker_denylist() -> None:
+    from agents.sandbox.manifest import Manifest
+
+    from synapse.config import load_settings
+    from synapse.runtime.deferred_session import DeferredSandboxSession
+    from synapse.runtime.session_manager import _extract_dotless_target_hosts
+
+    deferred = DeferredSandboxSession(
+        bring_up=None,  # type: ignore[arg-type]
+        manifest=Manifest(),
+        expected_supports_pty=True,
+    )
+    assert deferred.supports_pty() is True
+
+    cfg = load_settings().model_copy(
+        update={
+            "runtime": load_settings().runtime.model_copy(update={"docker_network": "corp-net"})
+        }
+    )
+    hosts = _extract_dotless_target_hosts(
+        cfg,
+        [{"details": {"target_url": "http://api:8080/v1"}}, {"original": "https://example.com"}],
+    )
+    assert hosts == ["api"]

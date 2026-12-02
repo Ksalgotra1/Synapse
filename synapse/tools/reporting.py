@@ -406,6 +406,7 @@ async def create_vulnerability_report(
             disable_llm=disable_llm,
             llm_judge=inner.get("dedupe_llm_judge"),
             ledger=inner.get("ledger"),
+            request_logger=inner.get("request_logger"),
         )
         if verdict.warning:
             warnings.append(verdict.warning)

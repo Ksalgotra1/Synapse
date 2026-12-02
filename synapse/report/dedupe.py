@@ -15,6 +15,7 @@ import litellm
 
 from synapse.config.loader import load_settings
 from synapse.config.models import DEFAULT_MODEL, normalize_litellm_model_name
+from synapse.llm.pricing import extract_provider_reported_cost
 from synapse.llm.reasoning_stream import (
     KeyPoolManager,
     extract_retry_after,
@@ -26,7 +27,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
 
     from synapse.config.settings import Settings
-    from synapse.llm.request_log import TokenCostLedger
+    from synapse.llm.request_log import RequestLogger, TokenCostLedger
 
 
 logger = logging.getLogger(__name__)
@@ -209,6 +210,7 @@ def _record_dedupe_usage(
     *,
     model_name: str,
     ledger: TokenCostLedger | None,
+    request_logger: RequestLogger | None = None,
 ) -> None:
     if ledger is None or resp is None:
         return
@@ -239,13 +241,30 @@ def _record_dedupe_usage(
     reason_tokens = (
         int(getattr(out_details, "reasoning_tokens", 0) or 0) if out_details else 0
     )
-    ledger.record(
-        model=model_name,
-        input_tokens=in_tokens,
-        cached_input_tokens=cached_tokens,
-        output_tokens=out_tokens,
-        reasoning_tokens=reason_tokens,
+    cost, source = (
+        ledger.record_with_source(
+            model=model_name,
+            input_tokens=in_tokens,
+            cached_input_tokens=cached_tokens,
+            output_tokens=out_tokens,
+            reasoning_tokens=reason_tokens,
+            observed_cost_usd=extract_provider_reported_cost(resp),
+        )
     )
+    if request_logger is not None:
+        request_logger.log(
+            agent_id="dedupe",
+            role="DEDUPE",
+            model=model_name,
+            latency_ms=0.0,
+            status="dedupe",
+            input_tokens=in_tokens,
+            cached_input_tokens=cached_tokens,
+            output_tokens=out_tokens,
+            reasoning_tokens=reason_tokens,
+            cost_usd=cost,
+            pricing_source=source,
+        )
 
 
 async def _default_llm_judge(
@@ -261,6 +280,7 @@ async def _default_llm_judge(
     reasoning_effort: str | None = None,
     extra_body: dict[str, Any] | None = None,
     ledger: TokenCostLedger | None = None,
+    request_logger: RequestLogger | None = None,
 ) -> str:
     normalized = normalize_litellm_model_name(model_name)
     kwargs: dict[str, Any] = {
@@ -293,7 +313,12 @@ async def _default_llm_judge(
             kwargs["api_key"] = leased_key
         try:
             resp = await litellm.acompletion(**kwargs)
-            _record_dedupe_usage(resp, model_name=model_name, ledger=ledger)
+            _record_dedupe_usage(
+                resp,
+                model_name=model_name,
+                ledger=ledger,
+                request_logger=request_logger,
+            )
             choices = getattr(resp, "choices", None) or []
             message = getattr(choices[0], "message", None) if choices else None
             return str(getattr(message, "content", "") or "")
@@ -363,6 +388,7 @@ async def check_duplicate_finding(
     disable_llm: bool = False,
     llm_judge: Callable[[str, str], Awaitable[str]] | None = None,
     ledger: TokenCostLedger | None = None,
+    request_logger: RequestLogger | None = None,
 ) -> DedupeVerdict:
     """Run deterministic dedupe followed by fail-open LLM semantic dedupe."""
     det = check_deterministic_duplicate(candidate, existing)
@@ -418,6 +444,7 @@ async def check_duplicate_finding(
                 reasoning_effort=cfg.dedupe.reasoning_effort,
                 extra_body=extra_body,
                 ledger=ledger,
+                request_logger=request_logger,
             )
         )
         return _parse_judge_json(raw_reply, valid_ids)

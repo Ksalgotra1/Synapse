@@ -768,21 +768,30 @@ async def _run_llm_summary(
     if usage is not None:
         in_tok = int(getattr(usage, "input_tokens", 0) or 0)
         out_tok = int(getattr(usage, "output_tokens", 0) or 0)
+        in_details = getattr(usage, "input_tokens_details", None)
+        cached_tok = int(getattr(in_details, "cached_tokens", 0) or 0) if in_details else 0
+        cache_write_tok = (
+            int(getattr(in_details, "cache_write_tokens", 0) or 0) if in_details else 0
+        )
+        out_details = getattr(usage, "output_tokens_details", None)
+        reason_tok = int(getattr(out_details, "reasoning_tokens", 0) or 0) if out_details else 0
         observed_cost = extract_provider_reported_cost(
             response
         ) or streamed_provider_costs.take(
             getattr(response, "response_id", None) or getattr(response, "id", None)
         )
-        cost = (
-            ledger.record(
+        if ledger is not None:
+            cost, pricing_src = ledger.record_with_source(
                 model=summary_model,
                 input_tokens=in_tok,
+                cached_input_tokens=cached_tok,
+                cache_write_tokens=cache_write_tok,
                 output_tokens=out_tok,
+                reasoning_tokens=reason_tok,
                 observed_cost_usd=observed_cost,
             )
-            if ledger is not None
-            else (observed_cost or 0.0)
-        )
+        else:
+            cost, pricing_src = (observed_cost or 0.0), ("provider" if observed_cost else "unknown")
         if request_logger is not None:
             request_logger.log(
                 agent_id=agent_id or "compaction",
@@ -791,8 +800,12 @@ async def _run_llm_summary(
                 latency_ms=0.0,
                 status="compaction",
                 input_tokens=in_tok,
+                cached_input_tokens=cached_tok,
+                cache_write_tokens=cache_write_tok,
                 output_tokens=out_tok,
+                reasoning_tokens=reason_tok,
                 cost_usd=cost,
+                pricing_source=pricing_src,
             )
 
     summary = _strip_analysis_and_unwrap(_extract_model_response_text(response))

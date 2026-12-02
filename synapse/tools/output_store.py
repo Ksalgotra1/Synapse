@@ -1,12 +1,13 @@
 """Bound oversized tool results before they enter agent history.
 
-Oversized outputs spill to ``/workspace/.synapse-tool-output/<id>.txt`` inside
+Oversized outputs spill to ``/tmp/synapse-tool-output/<id>.txt`` inside
 the container; agents see a balanced head+tail preview plus the spill path.
 """
 
 from __future__ import annotations
 
 import logging
+import re
 import uuid
 from contextvars import ContextVar, Token
 from typing import TYPE_CHECKING
@@ -24,9 +25,13 @@ _WORKSPACE_SPILL_NOTICE = (
     "in the sandbox; read it with exec_command (e.g. `sed -n`, `grep`, `cat`) ...]"
 )
 
-WORKSPACE_SPILL_DIR = "/workspace/.synapse-tool-output"
+SPILL_DIR = "/tmp/synapse-tool-output"  # noqa: S108
+WORKSPACE_SPILL_DIR = SPILL_DIR
 
-_SAMPLE_WORKSPACE_PATH = f"{WORKSPACE_SPILL_DIR}/{'0' * 32}.txt"
+_SAMPLE_WORKSPACE_PATH = f"{SPILL_DIR}/{'0' * 32}.txt"
+
+_ANSI_SGR_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_ANSI_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 
 if TYPE_CHECKING:
     SpillWriter = Callable[[str, str], Awaitable[str | None]]
@@ -47,6 +52,25 @@ def reset_spill_writer(token: Token[SpillWriter | None]) -> None:
     _SPILL_WRITER.reset(token)
 
 
+def sanitize_terminal_noise(text: str) -> str:
+    """Strip ANSI escape sequences and collapse carriage-return progress overwrites."""
+    if "\x1b" in text:
+        text = _ANSI_OSC_RE.sub("", text)
+        text = _ANSI_SGR_RE.sub("", text)
+    if "\r" not in text:
+        return text
+    cleaned_lines: list[str] = []
+    for raw_line in text.split("\n"):
+        if "\r" in raw_line:
+            segments = raw_line.split("\r")
+            # Keep the last non-empty progress segment (or empty if trailing \r only).
+            final_seg = next((seg for seg in reversed(segments) if seg), "")
+            cleaned_lines.append(final_seg)
+        else:
+            cleaned_lines.append(raw_line)
+    return "\n".join(cleaned_lines)
+
+
 def _byte_len(text: str) -> int:
     return len(text.encode("utf-8"))
 
@@ -60,7 +84,11 @@ def _take_prefix(text: str, max_bytes: int) -> str:
             break
         out.append(char)
         budget += size
-    return "".join(out)
+    prefix = "".join(out)
+    nl_pos = prefix.rfind("\n")
+    if nl_pos > 0 and nl_pos >= int(len(prefix) * 0.75):
+        return prefix[:nl_pos]
+    return prefix
 
 
 def _take_suffix(text: str, max_bytes: int) -> str:
@@ -73,7 +101,11 @@ def _take_suffix(text: str, max_bytes: int) -> str:
         out.append(char)
         budget += size
     out.reverse()
-    return "".join(out)
+    suffix = "".join(out)
+    nl_pos = suffix.find("\n")
+    if nl_pos >= 0 and (len(suffix) - (nl_pos + 1)) >= int(len(suffix) * 0.75):
+        return suffix[nl_pos + 1 :]
+    return suffix
 
 
 def _head_tail(
@@ -125,24 +157,26 @@ def _join(head: str, tail: str, notice: str) -> str:
 
 
 def bound_text(text: str, *, max_lines: int, max_bytes: int) -> str:
-    """Return *text* unchanged when within budget, else a head+tail preview."""
-    parts = _head_tail(text, max_lines, max_bytes)
+    """Return cleaned *text* unchanged when within budget, else a newline-snapped preview."""
+    cleaned = sanitize_terminal_noise(text)
+    parts = _head_tail(cleaned, max_lines, max_bytes)
     if parts is None:
-        return text
+        return cleaned
     head, tail, dropped_lines, dropped_bytes = parts
     return _join(head, tail, _TRUNCATION_NOTICE.format(lines=dropped_lines, bytes=dropped_bytes))
 
 
 async def bound_and_store(text: str, *, max_lines: int, max_bytes: int) -> str:
-    """Bound *text* and spill the complete payload to ``/workspace/.synapse-tool-output``."""
+    """Bound cleaned *text* and spill complete output to ``/tmp/synapse-tool-output``."""
+    cleaned = sanitize_terminal_noise(text)
     parts = _head_tail(
-        text,
+        cleaned,
         max_lines,
         max_bytes,
         notice_templates=(_WORKSPACE_SPILL_NOTICE, _TRUNCATION_NOTICE),
     )
     if parts is None:
-        return text
+        return cleaned
     head, tail, dropped_lines, dropped_bytes = parts
 
     writer = _SPILL_WRITER.get()
@@ -155,3 +189,14 @@ async def bound_and_store(text: str, *, max_lines: int, max_bytes: int) -> str:
             return _join(head, tail, notice)
 
     return _join(head, tail, _TRUNCATION_NOTICE.format(lines=dropped_lines, bytes=dropped_bytes))
+
+
+__all__ = [
+    "SPILL_DIR",
+    "WORKSPACE_SPILL_DIR",
+    "bound_and_store",
+    "bound_text",
+    "configure_spill_writer",
+    "reset_spill_writer",
+    "sanitize_terminal_noise",
+]

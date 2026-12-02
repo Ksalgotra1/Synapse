@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import threading
+from contextvars import ContextVar, Token
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, cast
 
@@ -21,14 +23,26 @@ logger = logging.getLogger(__name__)
 
 # Conservative per-1M token USD fallback rates (input, cached_input, cache_write, output)
 # used only when neither provider-reported cost nor LiteLLM catalog pricing exists.
+# Ordered longest/most-specific prefix first to prevent coarse substring collisions.
 _FALLBACK_PRICING_PER_MTOK: tuple[tuple[str, tuple[float, float, float, float]], ...] = (
+    ("gpt-5-nano", (0.05, 0.005, 0.05, 0.40)),
+    ("gpt-5-mini", (0.25, 0.025, 0.25, 2.00)),
     ("gpt-5", (1.25, 0.125, 1.25, 10.00)),
+    ("gpt-4.1-mini", (0.40, 0.10, 0.40, 1.60)),
+    ("gpt-4.1-nano", (0.10, 0.025, 0.10, 0.40)),
     ("gpt-4.1", (2.00, 0.50, 2.00, 8.00)),
+    ("gpt-4o-mini", (0.15, 0.075, 0.15, 0.60)),
     ("gpt-4o", (2.50, 1.25, 2.50, 10.00)),
-    ("o3", (2.00, 0.50, 2.00, 8.00)),
     ("o4-mini", (1.10, 0.275, 1.10, 4.40)),
-    ("claude-sonnet-4", (3.00, 0.30, 3.75, 15.00)),
+    ("o3-mini", (1.10, 0.55, 1.10, 4.40)),
+    ("o3", (2.00, 0.50, 2.00, 8.00)),
+    ("claude-opus-4-6", (5.00, 0.50, 6.25, 25.00)),
+    ("claude-opus-4-5", (5.00, 0.50, 6.25, 25.00)),
     ("claude-opus-4", (15.00, 1.50, 18.75, 75.00)),
+    ("claude-sonnet-4-6", (3.00, 0.30, 3.75, 15.00)),
+    ("claude-sonnet-4-5", (3.00, 0.30, 3.75, 15.00)),
+    ("claude-sonnet-4", (3.00, 0.30, 3.75, 15.00)),
+    ("claude-haiku-4-5", (1.00, 0.10, 1.25, 5.00)),
     ("claude-haiku", (0.80, 0.08, 1.00, 4.00)),
     ("gemini-2.5-pro", (1.25, 0.31, 1.25, 10.00)),
     ("gemini-2.5-flash", (0.15, 0.0375, 0.15, 0.60)),
@@ -36,6 +50,24 @@ _FALLBACK_PRICING_PER_MTOK: tuple[tuple[str, tuple[float, float, float, float]],
     ("deepseek-chat", (0.27, 0.07, 0.27, 1.10)),
 )
 _DEFAULT_FALLBACK_RATES: tuple[float, float, float, float] = (2.0, 0.5, 2.0, 8.0)
+
+_FAKE_RESPONSES_ID = "__fake_id__"
+_RESELLER_CATALOG_PREFIXES: tuple[str, ...] = (
+    "gmi/",
+    "together/",
+    "together_ai/",
+    "fireworks_ai/",
+    "deepinfra/",
+    "replicate/",
+    "featherless_ai/",
+    "novita/",
+    "nscale/",
+    "crusoe/",
+)
+_ACTIVE_STREAM_COST_SLOT: ContextVar[list[float | None] | None] = ContextVar(
+    "_synapse_active_stream_cost_slot",
+    default=None,
+)
 
 _ROUTING_PREFIXES: tuple[str, ...] = (
     "litellm/",
@@ -80,34 +112,71 @@ def _load_model_cost_map() -> dict[str, dict[str, Any]]:
     return cast("dict[str, dict[str, Any]]", raw_map) if isinstance(raw_map, dict) else {}
 
 
-def _match_catalog_entry(model_cost: dict[str, dict[str, Any]], candidate: str) -> str | None:
-    if isinstance(model_cost.get(candidate), dict):
-        return candidate
-    matches = sorted(key for key in model_cost if key.endswith(f"/{candidate}"))
-    if len(matches) == 1:
-        return matches[0]
-    if matches:
-        prices = {
-            (
-                model_cost[k].get("input_cost_per_token"),
-                model_cost[k].get("output_cost_per_token"),
-            )
-            for k in matches
-            if isinstance(model_cost.get(k), dict)
-        }
-        if len(prices) == 1:
-            return matches[0]
+def _catalog_entry_rank(
+    model_cost: dict[str, dict[str, Any]], key: str
+) -> tuple[int, int, int, str]:
+    entry = model_cost.get(key) or {}
+    is_reseller = 1 if key.lower().startswith(_RESELLER_CATALOG_PREFIXES) else 0
+    has_cache_read = 0 if entry.get("cache_read_input_token_cost") is not None else 1
+    slash_depth = key.count("/")
+    return (is_reseller, has_cache_read, slash_depth, key)
+
+
+def _select_preferred_catalog_key(
+    model_cost: dict[str, dict[str, Any]], matches: list[str]
+) -> str | None:
+    non_reseller = [k for k in matches if not k.lower().startswith(_RESELLER_CATALOG_PREFIXES)]
+    if len(non_reseller) == 1:
+        return non_reseller[0]
+    pool = non_reseller or matches
+    # When multiple canonical variants exist, prefer entries that have cache-read pricing.
+    with_cache = [
+        k
+        for k in pool
+        if isinstance(model_cost.get(k), dict)
+        and model_cost[k].get("cache_read_input_token_cost") is not None
+    ]
+    preferred = with_cache or pool
+    if len(preferred) == 1:
+        return preferred[0]
+    prices = {
+        (
+            model_cost[k].get("input_cost_per_token"),
+            model_cost[k].get("output_cost_per_token"),
+            model_cost[k].get("cache_read_input_token_cost"),
+        )
+        for k in preferred
+        if isinstance(model_cost.get(k), dict)
+    }
+    if len(prices) == 1 or (non_reseller and with_cache):
+        return preferred[0]
     return None
+
+
+def _match_catalog_entry(model_cost: dict[str, dict[str, Any]], candidate: str) -> str | None:
+    if isinstance(model_cost.get(candidate), dict) and not candidate.lower().startswith(
+        _RESELLER_CATALOG_PREFIXES
+    ):
+        return candidate
+    matches = sorted(
+        (key for key in model_cost if key == candidate or key.endswith(f"/{candidate}")),
+        key=lambda k: _catalog_entry_rank(model_cost, k),
+    )
+    if not matches:
+        return None
+    return _select_preferred_catalog_key(model_cost, matches)
 
 
 @lru_cache(maxsize=512)
 def resolve_litellm_model(model: str) -> str | None:
-    """Resolve bare or provider-prefixed *model* to a key present in ``litellm.model_cost``."""
+    """Resolve bare or provider-prefixed *model* to a canonical key in ``litellm.model_cost``."""
     raw = str(model or "").strip()
     model_cost = _load_model_cost_map() if raw else {}
     candidates = _strip_routing_prefixes_recursive(raw) if model_cost else []
     for candidate in candidates:
-        if isinstance(model_cost.get(candidate), dict):
+        if isinstance(model_cost.get(candidate), dict) and not candidate.lower().startswith(
+            _RESELLER_CATALOG_PREFIXES
+        ):
             return candidate
     for candidate in candidates:
         matched = _match_catalog_entry(model_cost, candidate)
@@ -155,42 +224,68 @@ def openrouter_stream_cost(usage: Any) -> float | None:
     return total if total > 0 else None
 
 
+def _extract_hidden_params_cost(hidden: Any) -> float | None:
+    if not isinstance(hidden, dict):
+        return None
+    hidden_cost = _positive_float(hidden.get("response_cost"))
+    if hidden_cost is not None:
+        return hidden_cost
+    headers = hidden.get("additional_headers")
+    if isinstance(headers, dict):
+        return _positive_float(headers.get("llm_provider-x-litellm-response-cost"))
+    return None
+
+
 def extract_provider_reported_cost(response_or_usage: Any) -> float | None:
     """Extract exact provider-billed USD from a response object, headers, or usage block."""
     if response_or_usage is None:
         return None
-    hidden = _read_attr_or_key(response_or_usage, "_hidden_params")
-    if isinstance(hidden, dict):
-        hidden_cost = _positive_float(hidden.get("response_cost"))
-        if hidden_cost is not None:
-            return hidden_cost
-        headers = hidden.get("additional_headers")
-        if isinstance(headers, dict):
-            hdr_cost = _positive_float(headers.get("llm_provider-x-litellm-response-cost"))
-            if hdr_cost is not None:
-                return hdr_cost
-
+    tagged = _positive_float(_read_attr_or_key(response_or_usage, "_synapse_provider_cost_usd"))
+    if tagged is not None:
+        return tagged
+    hidden_cost = _extract_hidden_params_cost(
+        _read_attr_or_key(response_or_usage, "_hidden_params")
+    )
+    if hidden_cost is not None:
+        return hidden_cost
     usage = _read_attr_or_key(response_or_usage, "usage")
     if usage is not None:
-        cost = openrouter_stream_cost(usage)
-        if cost is not None:
-            return cost
+        usage_tagged = _positive_float(_read_attr_or_key(usage, "_synapse_provider_cost_usd"))
+        usage_cost = usage_tagged if usage_tagged is not None else openrouter_stream_cost(usage)
+        if usage_cost is not None:
+            return usage_cost
     return openrouter_stream_cost(response_or_usage)
 
 
 class StreamedProviderCosts:
-    """Thread-safe response-ID keyed cache for OpenRouter streamed ``usage.cost`` values."""
+    """Thread-safe response-ID and async-call-slot cache for OpenRouter streamed ``usage.cost``."""
 
     def __init__(self, max_entries: int = 4_096) -> None:
         self._max_entries = max(64, max_entries)
         self._costs: dict[str, float] = {}
         self._lock = threading.Lock()
 
+    def bind_call_slot(self) -> tuple[Token[list[float | None] | None], list[float | None]]:
+        """Bind a per-async-call slot so SDK fake response IDs still capture stream cost."""
+        slot: list[float | None] = [None]
+        token = _ACTIVE_STREAM_COST_SLOT.set(slot)
+        return token, slot
+
+    def reset_call_slot(self, token: Token[list[float | None] | None]) -> None:
+        """Restore previous stream-cost slot after an LLM call completes."""
+        with contextlib.suppress(Exception):
+            _ACTIVE_STREAM_COST_SLOT.reset(token)
+
     def remember(self, response_id: Any, usage: Any) -> float | None:
-        """Store OpenRouter stream cost for *response_id* if present; return stored cost."""
+        """Store OpenRouter stream cost by *response_id* and active async call slot."""
         cost = openrouter_stream_cost(usage)
-        if cost is None or not isinstance(response_id, str) or not response_id:
+        if cost is None:
             return None
+        slot = _ACTIVE_STREAM_COST_SLOT.get()
+        if slot is not None:
+            slot[0] = cost
+        if not isinstance(response_id, str) or not response_id or response_id == _FAKE_RESPONSES_ID:
+            return cost
         with self._lock:
             if len(self._costs) >= self._max_entries:
                 oldest = next(iter(self._costs))
@@ -198,12 +293,19 @@ class StreamedProviderCosts:
             self._costs[response_id] = cost
         return cost
 
-    def take(self, response_id: Any) -> float | None:
-        """Pop and return the remembered streamed cost for *response_id* if available."""
-        if not isinstance(response_id, str) or not response_id:
-            return None
-        with self._lock:
-            return self._costs.pop(response_id, None)
+    def take(self, response_id: Any = None) -> float | None:
+        """Pop streamed cost by *response_id*, falling back to the active async call slot."""
+        if isinstance(response_id, str) and response_id and response_id != _FAKE_RESPONSES_ID:
+            with self._lock:
+                by_id = self._costs.pop(response_id, None)
+            if by_id is not None:
+                return by_id
+        slot = _ACTIVE_STREAM_COST_SLOT.get()
+        if slot is not None and slot[0] is not None:
+            val = slot[0]
+            slot[0] = None
+            return val
+        return None
 
     def clear(self) -> None:
         """Discard all stored response costs cleanly."""
@@ -283,7 +385,9 @@ def litellm_per_token_rates(
         entry.get("cache_read_input_token_cost_above_200k_tokens") if above_200k else None
     ) or entry.get("cache_read_input_token_cost")
     cached_rate = float(cached_read_raw) if cached_read_raw is not None else in_rate
-    cache_write_raw = entry.get("cache_creation_input_token_cost")
+    cache_write_raw = (
+        entry.get("cache_creation_input_token_cost_above_200k_tokens") if above_200k else None
+    ) or entry.get("cache_creation_input_token_cost")
     write_rate = float(cache_write_raw) if cache_write_raw is not None else in_rate
     return in_rate, cached_rate, write_rate, out_rate
 

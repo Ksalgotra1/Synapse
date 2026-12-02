@@ -59,7 +59,7 @@ from synapse.core.mission_setup import (
     resolve_token_for_repo_url,
 )
 from synapse.core.runner import run_synapse_scan
-from synapse.llm.request_log import TokenCostLedger, summarize_request_log
+from synapse.llm.request_log import TokenCostLedger, format_cost_usd, summarize_request_log
 from synapse.remediation.github_pr import publish_github_pr, stage_fix_branch_and_proposal
 from synapse.remediation.pipeline import remediate_findings
 from synapse.report.state import ReportState
@@ -1247,7 +1247,7 @@ class SynapseTUIApp(App[int]):
         self.state_store.live_caido_rows = rows
         self._rebuild_caido_table()
 
-    def _current_telemetry(self) -> tuple[int, int, int, float, str, str]:
+    def _current_telemetry(self) -> tuple[int, int, int, float, bool, str, str]:
         if self.live_handle is not None:
             snap = self.live_handle.ledger.snapshot()
             caido_u = self.live_handle.resolve_caido_url() or self.state_store.caido_url or "-"
@@ -1257,6 +1257,7 @@ class SynapseTUIApp(App[int]):
                 snap.cached_input_tokens,
                 snap.output_tokens,
                 snap.total_cost_usd,
+                snap.has_estimated_cost,
                 model,
                 caido_u,
             )
@@ -1266,6 +1267,7 @@ class SynapseTUIApp(App[int]):
             dl.cached_input_tokens if dl else 0,
             dl.output_tokens if dl else 0,
             dl.total_cost_usd if dl else 0.0,
+            dl.has_estimated_cost if dl else False,
             self.state_store.model_name or "-",
             self.state_store.caido_url or "-",
         )
@@ -1273,7 +1275,8 @@ class SynapseTUIApp(App[int]):
     def _refresh_header_and_telemetry(self) -> None:
         if self._cleaning_up or not self.is_running:
             return
-        in_tok, cached_tok, out_tok, cost, model, caido_u = self._current_telemetry()
+        in_tok, cached_tok, out_tok, cost, has_est, model, caido_u = self._current_telemetry()
+        cost_str = format_cost_usd(cost, has_estimated_cost=has_est)
         elapsed = int(max(0.0, time.monotonic() - self.state_store.started_monotonic))
         mm, ss = divmod(elapsed, 60)
         sev = self.state_store.severity_counts
@@ -1293,7 +1296,7 @@ class SynapseTUIApp(App[int]):
         top.append(" ")
         top.append(f" L:{sev['low']} ", style="bold #0B0E14 on #38BDF8")
         top.append(
-            f"   Caido {caido_u}   |   ${cost:.4f}   |   {mm:02d}:{ss:02d}",
+            f"   Caido {caido_u}   |   {cost_str}   |   {mm:02d}:{ss:02d}",
             style="#94A3B8",
         )
         top_meta = self._main_widget("#top-meta", Static)
@@ -1314,7 +1317,7 @@ class SynapseTUIApp(App[int]):
             f"  |  GATE Approved: {self.state_store.gate_approved_count}"
             f"  |  PRs: {self.state_store.pr_count}"
             f"  |  Tokens In:{in_tok} (Cache:{cached_tok}) Out:{out_tok}"
-            f"  |  ${cost:.4f}  |  Theme:{self.theme}"
+            f"  |  {cost_str}  |  Theme:{self.theme}"
         )
         telemetry_bar = self._main_widget("#telemetry-bar", Static)
         if telemetry_bar is not None:

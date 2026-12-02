@@ -843,6 +843,85 @@ def test_build_mission_tools_role_and_flag_composition() -> None:
     gate_names = {t.name for t in build_mission_tools(role="GATE")}
     assert gate_names == {"get_report", "list_reports", "submit_gate_verdict"}
 
+    leaf_breach_names = {
+        t.name
+        for t in build_mission_tools(role="BREACH", single_agent=False, can_spawn_children=False)
+    }
+    assert {"send_message_to_agent", "view_agent_graph", "create_vulnerability_report"} <= (
+        leaf_breach_names
+    )
+    assert "create_agent" not in leaf_breach_names
+    assert "wait_for_agents" not in leaf_breach_names
+    assert "save_threat_model" not in leaf_breach_names
+    assert "record_coverage" not in leaf_breach_names
+
+
+@pytest.mark.asyncio
+async def test_operator_stop_agent_and_send_message_terminal_self_guards(tmp_path: Path) -> None:
+    from synapse.core.agents import AgentCoordinator, AgentNode
+    from synapse.core.sessions import create_agent_session
+    from synapse.report.state import ReportState
+    from synapse.server.events import MissionEventBus
+    from synapse.tools.agents_graph import send_message_to_agent
+
+    bus = MissionEventBus(tmp_path, run_id="op-stop")
+    coord = AgentCoordinator(
+        run_id="op-stop",
+        run_dir=tmp_path,
+        settings=Settings(),
+        event_bus=bus,
+        report_state=ReportState(tmp_path, run_id="op-stop"),
+    )
+    root_sess = create_agent_session(tmp_path, "core-root")
+    try:
+        coord.register_root(
+            agent_id="core-root", name="CORE", role="CORE", task="Root", session=root_sess
+        )
+        coord._nodes["breach-a"] = AgentNode(
+            agent_id="breach-a",
+            name="BREACH-A",
+            role="BREACH",
+            parent_id="core-root",
+            depth=1,
+            task="Subtask",
+            skills=[],
+            status="running",
+        )
+        ctx_root = _tool_ctx(
+            {
+                "run_dir": str(tmp_path),
+                "agent_id": "core-root",
+                "agent_name": "CORE",
+                "role": "CORE",
+                "coordinator": coord,
+            }
+        )
+        self_msg = json.loads(
+            await send_message_to_agent.on_invoke_tool(
+                ctx_root,
+                json.dumps({"target_agent_id": "core-root", "message": "hello self"}),
+            )
+        )
+        assert self_msg["success"] is False
+        assert "self" in self_msg["error"].lower()
+
+        stopped = await coord.stop_agent(
+            requester_id="operator", target_agent_id="breach-a", reason="operator abort"
+        )
+        assert stopped == ["breach-a"]
+
+        term_msg = json.loads(
+            await send_message_to_agent.on_invoke_tool(
+                ctx_root,
+                json.dumps({"target_agent_id": "breach-a", "message": "late msg"}),
+            )
+        )
+        assert term_msg["success"] is False
+        assert "stopped" in term_msg["error"]
+    finally:
+        root_sess.close()
+        bus.close()
+
 
 def test_create_vulnerability_report_schema_excludes_fix_fields() -> None:
     create_defs = create_vulnerability_report.params_json_schema.get("$defs") or {}

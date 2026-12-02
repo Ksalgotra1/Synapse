@@ -1681,3 +1681,65 @@ async def test_three_tier_compaction_microcompact_cot_cas_and_breaker(tmp_path: 
         assert len(await session.get_items()) < before_rescue
     finally:
         session.close()
+
+
+def test_phase1_pricing_source_stream_slot_and_canonical_cache_match(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    import litellm
+
+    from synapse.llm.pricing import (
+        StreamedProviderCosts,
+        estimate_model_cost_usd,
+        resolve_litellm_model,
+    )
+    from synapse.llm.request_log import (
+        RequestLogger,
+        TokenCostLedger,
+        format_cost_usd,
+        summarize_request_log,
+    )
+
+    fake_catalog = {
+        "gmi/anthropic/claude-opus-4-6": {
+            "input_cost_per_token": 15e-6,
+            "output_cost_per_token": 75e-6,
+        },
+        "anthropic/claude-opus-4-6": {
+            "input_cost_per_token": 5e-6,
+            "output_cost_per_token": 25e-6,
+            "cache_read_input_token_cost": 0.5e-6,
+        },
+    }
+    monkeypatch.setattr(litellm, "model_cost", fake_catalog)
+    resolve_litellm_model.cache_clear()
+    try:
+        resolved_model = resolve_litellm_model("openrouter/anthropic/claude-opus-4-6")
+        assert resolved_model == "anthropic/claude-opus-4-6"
+    finally:
+        resolve_litellm_model.cache_clear()
+
+    costs = StreamedProviderCosts()
+    tok, _slot = costs.bind_call_slot()
+    try:
+        costs.remember("__fake_id__", {"cost": 0.042})
+        taken = costs.take("__fake_id__")
+        assert taken is not None and abs(taken - 0.042) < 1e-9
+    finally:
+        costs.reset_call_slot(tok)
+
+    ledger = TokenCostLedger()
+    _, src_est = ledger.record_with_source(model="anthropic/claude-opus-4-6", input_tokens=1_000)
+    assert src_est == "litellm"
+    fmt = format_cost_usd(1.23, has_estimated_cost=ledger.snapshot().has_estimated_cost)
+    assert fmt == "~$1.2300 est"
+    _, _ = estimate_model_cost_usd(model="anthropic/claude-opus-4-6", observed_cost_usd=0.01)
+
+    req_log = RequestLogger(tmp_path)
+    req_log.log(agent_id="a1", role="CORE", model="m1", latency_ms=10.0, status="ok", cost_usd=0.05)
+    req_log.log(
+        agent_id="a1", role="CORE", model="m1", latency_ms=5.0, status="error", error="boom"
+    )
+    summary = summarize_request_log(tmp_path)
+    assert summary.requests == 1
+    assert abs(summary.total_cost_usd - 0.05) < 1e-9

@@ -587,7 +587,7 @@ RUN set -eux; \
     mkdir -p /etc/chromium.d; \
     printf '%s\n' \
         '# Suppress Chromium background component-updater and Gaia profile calls in sandbox' \
-        'export CHROMIUM_FLAGS="$CHROMIUM_FLAGS --disable-dev-shm-usage --disable-component-update --disable-component-extensions-with-background-pages --disable-extensions --component-updater=url-source=http://127.0.0.1:1/update --gaia-url=http://127.0.0.1:1 --disable-features=AutofillServerCommunication,OptimizationHints,OptimizationGuideModelDownloading,MediaRouter,NetworkTimeServiceQuerying,CertificateTransparencyComponentUpdater,Translate,PasswordLeakDetection"' \
+        'export CHROMIUM_FLAGS="$CHROMIUM_FLAGS --proxy-bypass-list=<-loopback> --disable-dev-shm-usage --disable-component-update --disable-component-extensions-with-background-pages --disable-extensions --component-updater=url-source=http://127.0.0.1:1/update --gaia-url=http://127.0.0.1:1 --disable-features=AutofillServerCommunication,OptimizationHints,OptimizationGuideModelDownloading,MediaRouter,NetworkTimeServiceQuerying,CertificateTransparencyComponentUpdater,Translate,PasswordLeakDetection"' \
         > /etc/chromium.d/synapse-offline; \
     chmod 0644 /etc/chromium.d/synapse-offline; \
     sh -n /etc/chromium.d/synapse-offline

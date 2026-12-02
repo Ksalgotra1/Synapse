@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
+import posixpath
 import shlex
 import weakref
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-from agents import FunctionTool, ToolsToFinalOutputResult, function_tool
+from agents import FunctionTool, ToolOutputImage, ToolsToFinalOutputResult, function_tool
 from agents.sandbox import SandboxAgent
 from agents.sandbox.capabilities import Capability, Shell
 from agents.sandbox.capabilities.tools import ViewImageTool
@@ -55,6 +58,8 @@ _ESCAPE_MAP: tuple[tuple[str, str], ...] = (
     ("\\n", "\n"),
     ("\\t", "\t"),
 )
+# Raise SDK shell pre-truncation high so bound_and_store sees full output and spills cleanly.
+_SDK_SHELL_MAX_OUTPUT_TOKENS = 250_000
 
 
 @function_tool
@@ -136,7 +141,6 @@ def _configure_shell_tools(
 ) -> None:
     max_lines = context_settings.tool_output_max_lines
     max_bytes = context_settings.tool_output_max_bytes
-    max_tokens = context_settings.tool_output_max_tokens
 
     orig_exec = toolset.exec_command.on_invoke_tool
 
@@ -155,9 +159,9 @@ def _configure_shell_tools(
         payload.setdefault("shell", "bash")
         raw_max = payload.get("max_output_tokens")
         payload["max_output_tokens"] = (
-            min(int(raw_max), max_tokens)
+            max(int(raw_max), _SDK_SHELL_MAX_OUTPUT_TOKENS)
             if isinstance(raw_max, int) and raw_max > 0
-            else max_tokens
+            else _SDK_SHELL_MAX_OUTPUT_TOKENS
         )
         try:
             result = await orig_exec(ctx, json.dumps(payload, ensure_ascii=False))
@@ -190,9 +194,9 @@ def _configure_shell_tools(
                 payload["chars"] = _decode_stdin_escapes(chars)
             raw_max = payload.get("max_output_tokens")
             payload["max_output_tokens"] = (
-                min(int(raw_max), max_tokens)
+                min(int(raw_max), _SDK_SHELL_MAX_OUTPUT_TOKENS)
                 if isinstance(raw_max, int) and raw_max > 0
-                else max_tokens
+                else _SDK_SHELL_MAX_OUTPUT_TOKENS
             )
             try:
                 result = await orig_stdin(ctx, json.dumps(payload, ensure_ascii=False))
@@ -212,6 +216,79 @@ def _format_safe_tool_error(tool_name: str, exc: Exception) -> str:
     return f"{tool_name} error: {msg}"
 
 
+_MAX_TMP_IMAGE_BYTES = 5 * 1024 * 1024
+_IMAGE_EXT_MIMES: tuple[tuple[tuple[str, ...], str], ...] = (
+    ((".png",), "image/png"),
+    ((".jpg", ".jpeg"), "image/jpeg"),
+    ((".gif",), "image/gif"),
+    ((".webp",), "image/webp"),
+)
+
+
+def _sniff_image_mime(path: str, payload: bytes) -> str | None:
+    detected: str | None = None
+    if payload.startswith(b"\x89PNG\r\n\x1a\n"):
+        detected = "image/png"
+    elif payload.startswith(b"\xff\xd8\xff"):
+        detected = "image/jpeg"
+    elif payload.startswith((b"GIF87a", b"GIF89a")):
+        detected = "image/gif"
+    elif len(payload) >= 12 and payload[:4] == b"RIFF" and payload[8:12] == b"WEBP":
+        detected = "image/webp"
+    if detected is not None:
+        return detected
+    lowered = path.lower()
+    return next((mime for exts, mime in _IMAGE_EXT_MIMES if lowered.endswith(exts)), None)
+
+
+def _build_runtime_policy_lines(cfg: Settings) -> list[str]:
+    rt = cfg.runtime
+    allow_oob = "yes" if rt.allow_oob else "no"
+    allow_reg = "yes" if rt.allow_registries else "no"
+    lines = [
+        f"Network Policy: {rt.network_policy} (allow_oob={allow_oob}, allow_registries={allow_reg})"
+    ]
+    if rt.max_rps is not None and float(rt.max_rps) > 0:
+        lines.append(f"Rate Limit: {rt.max_rps:g} req/s per host")
+    if rt.allow_domains:
+        lines.append(f"Allowed Extra Domains: {', '.join(rt.allow_domains[:10])}")
+    if rt.allow_cidrs:
+        lines.append(f"Allowed CIDRs: {', '.join(rt.allow_cidrs[:10])}")
+    if rt.allow_subdomains:
+        lines.append("Subdomain Wildcard Scope: enabled")
+    if rt.exclude_paths:
+        lines.append(f"Excluded Paths (DO NOT PROBE): {', '.join(rt.exclude_paths[:15])}")
+    return lines
+
+
+async def _load_tmp_image(tool: ViewImageTool, raw_path: str) -> Any:
+    norm = posixpath.normpath(raw_path)
+    if not norm.startswith("/tmp/"):  # noqa: S108
+        return f"image path `{raw_path}` rejected: unsafe path traversal."
+    try:
+        file_obj = await tool.session.read(Path(norm), user=tool.user)
+        try:
+            payload = file_obj.read(_MAX_TMP_IMAGE_BYTES + 1)
+        finally:
+            file_obj.close()
+        raw_bytes = (
+            payload.encode("utf-8", errors="replace")
+            if isinstance(payload, str)
+            else bytes(payload)
+        )
+        if len(raw_bytes) > _MAX_TMP_IMAGE_BYTES:
+            return f"image path `{norm}` exceeded 5MB size limit"
+        mime = _sniff_image_mime(norm, raw_bytes)
+        if mime is None:
+            return f"image path `{norm}` is not a supported image format"
+        b64 = base64.b64encode(raw_bytes).decode("ascii")
+        return ToolOutputImage(image_url=f"data:{mime};base64,{b64}")
+    except FileNotFoundError:
+        return f"image path `{norm}` was not found"
+    except Exception as exc:  # noqa: BLE001
+        return _format_safe_tool_error("view_image", exc)
+
+
 def _wrap_view_image_tool(
     tool: ViewImageTool,
     *,
@@ -222,6 +299,13 @@ def _wrap_view_image_tool(
     max_bytes = context_settings.tool_output_max_bytes
 
     async def safe_view_invoke(ctx: ToolContext[Any], raw_input: str) -> Any:
+        try:
+            parsed = json.loads(raw_input) if isinstance(raw_input, str) else {}
+        except ValueError:
+            parsed = {}
+        raw_path = str(parsed.get("path") or "").strip() if isinstance(parsed, dict) else ""
+        if raw_path.startswith("/tmp/"):  # noqa: S108
+            return await _load_tmp_image(tool, raw_path)
         try:
             result = await orig_invoke(ctx, raw_input)
         except Exception as exc:  # noqa: BLE001
@@ -393,6 +477,7 @@ def build_synapse_agent(
         interactive=interactive,
         available_tools=registered_tool_names,
         extra_context=extra_context,
+        runtime_policy_lines=_build_runtime_policy_lines(cfg),
     )
 
     tools = [_with_coerced_arguments(t) for t in raw_tools]

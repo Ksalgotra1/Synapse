@@ -5,7 +5,12 @@ from __future__ import annotations
 import os
 from typing import TYPE_CHECKING
 
-from synapse.tools.agents_graph import AGENT_GRAPH_TOOLS, submit_gate_verdict
+from synapse.tools.agents_graph import (
+    AGENT_GRAPH_TOOLS,
+    send_message_to_agent,
+    submit_gate_verdict,
+    view_agent_graph,
+)
 from synapse.tools.nullish import clean_optional
 from synapse.tools.reporting import (
     REPORTING_TOOLS,
@@ -63,9 +68,14 @@ def _finalize_role_tools(
     interactive: bool,
     enable_search: bool,
     include_graph: bool = True,
+    can_spawn_children: bool = True,
 ) -> list[Tool]:
     if include_graph and not single_agent:
-        tools.extend(AGENT_GRAPH_TOOLS)
+        if can_spawn_children:
+            tools.extend(AGENT_GRAPH_TOOLS)
+        else:
+            # Leaf children at max_agent_depth keep graph inspection & messaging without spawning.
+            tools.extend([view_agent_graph, send_message_to_agent])
     if interactive:
         tools.extend(WAIT_FOR_USER_TOOLS)
     if enable_search:
@@ -77,6 +87,7 @@ def build_mission_tools(
     *,
     role: RoleType,
     single_agent: bool = False,
+    can_spawn_children: bool | None = None,
     interactive: bool = False,
     has_web_search: bool | None = None,
     settings: Settings | None = None,
@@ -86,6 +97,11 @@ def build_mission_tools(
     Note: ``think``, ``finish_tool`` (``finish_scan`` / ``agent_finish``), ``load_skill``, and
     ``PROXY_TOOLS`` remain attached cleanly by ``build_synapse_agent``.
     """
+    effective_can_spawn = (
+        (not single_agent)
+        if can_spawn_children is None
+        else bool(can_spawn_children and not single_agent)
+    )
     if role == "GATE":
         # GATE is strictly read-only: no mutation, reporting write, or child delegation tools.
         return _dedupe_tools([get_report, list_reports, submit_gate_verdict])
@@ -112,6 +128,7 @@ def build_mission_tools(
             single_agent=single_agent,
             interactive=interactive,
             enable_search=enable_search,
+            can_spawn_children=effective_can_spawn,
         )
 
     if role == "BREACH":
@@ -125,6 +142,7 @@ def build_mission_tools(
             single_agent=single_agent,
             interactive=interactive,
             enable_search=enable_search,
+            can_spawn_children=effective_can_spawn,
         )
 
     # MEND role: isolate synapse.tools.registry <-> synapse.remediation.verifier cycle.
@@ -138,6 +156,7 @@ def build_mission_tools(
         single_agent=single_agent,
         interactive=interactive,
         enable_search=enable_search,
+        can_spawn_children=effective_can_spawn,
     )
 
 

@@ -22,6 +22,7 @@ from synapse.core.hooks import SUBAGENT_BUDGET_RESERVE
 from synapse.core.inputs import build_child_task_input
 from synapse.core.sessions import (
     clone_session_history,
+    close_agent_session,
     create_agent_session,
     sanitize_session_for_resume,
 )
@@ -37,7 +38,7 @@ if TYPE_CHECKING:
 
     from synapse.config.settings import Settings
     from synapse.core.hooks import MissionBudgetController
-    from synapse.llm.reasoning_stream import KeyPoolManager
+    from synapse.llm.reasoning_stream import KeyPoolManager, ProviderKeyPoolRegistry
     from synapse.llm.request_log import RequestLogger, TokenCostLedger
     from synapse.report.state import ReportState
     from synapse.server.events import MissionEventBus
@@ -65,6 +66,7 @@ class AgentNode:
     depth: int
     task: str
     skills: list[str] = field(default_factory=list)
+    requested_skills: list[str] = field(default_factory=list)
     status: AgentStatus = "queued"
     inherit_context: bool = False
     report_id: str | None = None
@@ -87,6 +89,7 @@ class AgentNode:
             "depth": self.depth,
             "task": self.task,
             "skills": list(self.skills),
+            "requested_skills": list(self.requested_skills),
             "status": self.status,
             "inherit_context": self.inherit_context,
             "report_id": self.report_id,
@@ -178,7 +181,7 @@ class AgentCoordinator:
         interactive: bool = False,
         user_input_callback: Any = None,
         provider: ModelProvider | None = None,
-        key_pool: KeyPoolManager | None = None,
+        key_pool: KeyPoolManager | ProviderKeyPoolRegistry | None = None,
         model_override: str | None = None,
         disable_dedupe: bool = False,
         max_turns: int = 500,
@@ -336,6 +339,10 @@ class AgentCoordinator:
                     depth=int(item.get("depth") or 0),
                     task=str(item.get("task") or ""),
                     skills=[str(s) for s in (item.get("skills") or ()) if str(s).strip()],
+                    requested_skills=(
+                        [str(s) for s in (item.get("requested_skills") or ()) if str(s).strip()]
+                        or [str(s) for s in (item.get("skills") or ()) if str(s).strip()][:5]
+                    ),
                     status=st_typed,
                     inherit_context=bool(item.get("inherit_context", False)),
                     report_id=str(item["report_id"]) if item.get("report_id") else None,
@@ -419,15 +426,17 @@ class AgentCoordinator:
             allow_graph = node.role in ("BREACH", "MEND") and node.depth < self.max_agent_depth
             extra_tools = build_mission_tools(
                 role=node.role,
-                single_agent=not allow_graph,
+                single_agent=False,
+                can_spawn_children=allow_graph,
                 interactive=self.interactive,
                 has_web_search=self._has_web_search,
                 settings=self.settings,
             )
+            init_skills = list(node.requested_skills or node.skills[:5])
             child_agent = build_synapse_agent(
                 name=node.name,
                 role=node.role,
-                skills=list(node.skills),
+                skills=init_skills,
                 scan_mode=self.scan_mode,
                 is_whitebox=self.is_whitebox,
                 is_diff_scoped=self.is_diff_scoped,
@@ -591,6 +600,7 @@ class AgentCoordinator:
                 depth=0,
                 task=task,
                 skills=[str(s) for s in skills if str(s).strip()],
+                requested_skills=[str(s) for s in skills if str(s).strip()][:5],
                 status="running",
                 max_turns=self.max_turns,
                 last_activity_at=now_iso,
@@ -974,7 +984,8 @@ class AgentCoordinator:
         allow_graph = role in ("BREACH", "MEND") and next_depth < self.max_agent_depth
         extra_tools = build_mission_tools(
             role=role,
-            single_agent=not allow_graph,
+            single_agent=False,
+            can_spawn_children=allow_graph,
             interactive=self.interactive,
             has_web_search=self._has_web_search,
             settings=self.settings,
@@ -1013,6 +1024,7 @@ class AgentCoordinator:
                 depth=next_depth,
                 task=task,
                 skills=list(skills),
+                requested_skills=list(skills)[:5],
                 status="queued",
                 inherit_context=effective_inherit,
                 report_id=report_id,
@@ -1163,6 +1175,21 @@ class AgentCoordinator:
             return loop_res
         finally:
             self.release_slot(node.agent_id)
+            close_agent_session(session)
+            with self._lock:
+                self._sessions.pop(node.agent_id, None)
+                used_browser = any("agent_browser" in s for s in node.skills)
+            if used_browser and self.session_bundle is not None:
+                sb_sess = self.session_bundle.get("session")
+                if sb_sess is not None and not getattr(sb_sess, "pending", False):
+                    with contextlib.suppress(Exception):
+                        await sb_sess.exec(
+                            "agent-browser",
+                            "--session",
+                            node.name,
+                            "close",
+                            timeout=5,
+                        )
             self._finalize_child_locked(
                 node=node,
                 final_status=final_status,
@@ -1268,9 +1295,15 @@ class AgentCoordinator:
     ) -> dict[str, Any]:
         """Deliver a mailbox message to *target_agent_id* and wake it if waiting."""
         with self._lock:
+            if target_agent_id == sender_id:
+                raise ValueError("Cannot send a message to self.")
             target = self._nodes.get(target_agent_id)
             if target is None:
                 raise KeyError(f"Unknown target agent {target_agent_id!r}.")
+            if target.status in _TERMINAL_STATUSES:
+                raise ValueError(
+                    f"Cannot send message to {target.status} agent {target_agent_id!r}."
+                )
             sender = self._nodes.get(sender_id)
             default_name = "Operator" if sender_id == "operator" else sender_id
             default_role = "OPERATOR" if sender_id == "operator" else "BREACH"
@@ -1390,7 +1423,7 @@ class AgentCoordinator:
                 }
 
             watched = (
-                [aid.strip() for aid in target_agent_ids if aid.strip()]
+                [aid.strip() for aid in target_agent_ids if str(aid or "").strip()]
                 if target_agent_ids
                 else [
                     nid
@@ -1420,7 +1453,7 @@ class AgentCoordinator:
             evt.clear()
             self._wait_specs[agent_id] = _WaitSpec(
                 reason=reason,
-                target_ids=target_agent_ids if target_agent_ids else None,
+                target_ids=watched if target_agent_ids else None,
                 timeout_seconds=timeout_seconds,
             )
             node.status = "waiting"
@@ -1518,7 +1551,7 @@ class AgentCoordinator:
                 raise KeyError(f"Unknown agent {target_agent_id!r}.")
             if target_agent_id in (self._root_id, requester_id):
                 raise ValueError("Cannot stop root orchestrator or caller via stop_agent.")
-            if requester_id != self._root_id and not self._is_ancestor_locked(
+            if requester_id not in (self._root_id, "operator") and not self._is_ancestor_locked(
                 requester_id, target_agent_id
             ):
                 raise PermissionError(
@@ -1565,6 +1598,11 @@ class AgentCoordinator:
 
         if tasks_to_cancel:
             await asyncio.gather(*tasks_to_cancel, return_exceptions=True)
+        with self._lock:
+            sessions = list(self._sessions.values())
+            self._sessions.clear()
+        for sess in sessions:
+            close_agent_session(sess)
 
     @staticmethod
     def _format_agent_status_bit(agent_info: Mapping[str, Any]) -> str:

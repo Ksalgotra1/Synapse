@@ -342,6 +342,7 @@ def render_system_prompt(
     available_tools: Collection[str] | None = None,
     supports_images: bool = True,
     extra_context: str | None = None,
+    runtime_policy_lines: Sequence[str] | None = None,
     skills_dir: Path | None = None,
 ) -> str:
     """Render ``system_prompt.jinja`` for *role* with shared prefix + ``<cache_point>``."""
@@ -418,6 +419,7 @@ def render_system_prompt(
         interactive=interactive,
         report_tool=report_tool,
         extra_context=extra_context,
+        runtime_policy_lines=list(runtime_policy_lines or ()),
         shared_skills=shared_pairs,
         requested_skills=requested_pairs,
         skills_catalog_xml=catalog_xml,
