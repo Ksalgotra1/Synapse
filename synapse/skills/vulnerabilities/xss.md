@@ -200,6 +200,7 @@ Keep a compact set tuned per context:
 4. Show bypass of stated defenses (sanitizer settings, CSP/Trusted Types) with proof
 5. Separate HTML injection from XSS and state the proven capability
 6. Quantify impact beyond alert: data accessed, action performed, persistence achieved
+7. **SPA Hash-Fragment & Client-Side Evidence:** Because browsers never send `#fragment` routes over HTTP, never suppress or discard a confirmed DOM XSS in Chromium when `#...` does not appear in Caido HTTP History. Cite exact Chromium execution proof (`location.href`, DOM nodes, executed JS marker) plus the baseline SPA page/API Caido `http_exchange_ids`, setting `method="DOM"` when the sink is purely client-side.
 
 ## False Positives
 

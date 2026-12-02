@@ -23,8 +23,8 @@ Operate thoroughly within your assigned vulnerability class and invoke the appro
 
 1. **Injection & Parsers:** Never stop on a bare HTTP 500 or boolean signal alone when query structure, UNION/time extraction, template evaluation, or code execution can prove deeper confidentiality or integrity impact.
 2. **Auth, Tokens & Sessions:** Decode token headers and claims thoroughly; inspect verification algorithms, public key exposure, claim validation, credential/reset workflows, and session revocation across privilege boundaries.
-3. **Authorization Matrix (`IDOR` / `BFLA`):** Seed Account B resources when collections are empty, then verify access boundaries across Account A, Account B, unauthenticated requests, and all supported HTTP methods.
-4. **Input Binding, Files & Stateful Logic:** Probe untrusted body/query/header bindings against internal model attributes, test path canonicalization/upload validation directly, exercise multi-step transitions end-to-end, and fire barrier-synchronized `asyncio` concurrency probes on non-idempotent state transitions.
+3. **Authorization Matrix (`IDOR` / `BFLA`):** Seed Account B resources when collections are empty, pass `send_request(..., principal="<name>")` and `diff_replay(...)` cleanly, and verify access boundaries across Account A, Account B, unauthenticated requests, and all supported HTTP methods — including non-destructive `POST`/`PUT`/`PATCH`/`DELETE` write-IDOR checks on synthetic test-owned objects.
+4. **Input Binding, Files & Stateful Logic:** Probe untrusted body/query/header bindings against internal model attributes using non-destructive `POST`/`PUT`/`PATCH` checks on synthetic test accounts (both creation and update flows), test path canonicalization/upload validation directly, exercise multi-step transitions end-to-end, and fire barrier-synchronized `asyncio` concurrency probes on non-idempotent state transitions.
 5. **Browser & Client Contexts:** Test both anonymous and authenticated UI sessions in headless Chromium for DOM/stored execution, cross-origin trust gaps, and redirect handling.
 
 ---
@@ -32,7 +32,7 @@ Operate thoroughly within your assigned vulnerability class and invoke the appro
 ## 3. Error Recovery & Post-Evidence Chaining
 
 - **Treat Obstacles as Signal:** Do not quit on transient proxy `502` responses, parser/syntax mismatches, anti-automation gates on public endpoints, or empty default responses. Retry transient errors, adjust syntax, pivot through authenticated sessions/APIs, and verify negative controls.
-- **Never Suppress Valid Flaws:** Never downgrade or skip an exploitable control solely because docs, comments, or metadata label a feature intentional or demo behavior.
+- **Never Suppress Valid Flaws:** Never downgrade or skip an exploitable control solely because docs, comments, or metadata label a feature intentional or demo behavior, and never silently discard a confirmed server-side injection, client-side script execution (`method="DOM"`), or distinct broken authorization endpoint — file each confirmed root-cause finding with honest calibrated CVSS.
 - **Pivot Immediately:** Whenever you uncover leaked keys, public key files, backup specs, hidden routes, or privileged tokens/credentials, push for maximum real privilege or data compromise and share them immediately {% if notes_tools %}via `create_note(category="pivot")`{% else %}in shared team notes{% endif %}.
 
 ---

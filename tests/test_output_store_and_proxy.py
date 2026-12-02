@@ -1198,3 +1198,140 @@ async def test_send_request_awaits_caido_bootstrap_and_resolves_deferred_host_ur
 
     for client_obj in session_bundle["_http_clients"].values():
         await client_obj.aclose()
+
+
+async def test_send_request_vault_principal_overrides_and_masked_guard(
+    tmp_path: Any,
+) -> None:
+    from synapse.tools.auth_vault import AuthVaultStore, register_principal
+
+    vault = AuthVaultStore(tmp_path)
+    reg_ctx = ToolContext(
+        context={"auth_vault_store": vault, "agent_id": "breach-auth"},
+        tool_name="register_principal",
+        tool_call_id="c-reg-alice",
+        tool_arguments="{}",
+    )
+    await register_principal.on_invoke_tool(
+        reg_ctx,
+        json.dumps(
+            {
+                "name": "alice",
+                "role_label": "user",
+                "headers": {
+                    "Authorization": "Bearer secret-alice-token",
+                    "X-Custom": "from-vault",
+                },
+                "cookies": {"sid": "cookie-val-1"},
+            }
+        ),
+    )
+
+    seen_headers: list[dict[str, str]] = []
+
+    def _capture(request: httpx.Request) -> httpx.Response:
+        seen_headers.append({k.lower(): v for k, v in request.headers.items()})
+        return httpx.Response(200, json={"ok": True})
+
+    send_ctx = ToolContext(
+        context={
+            "auth_vault_store": vault,
+            "http_transport": httpx.MockTransport(_capture),
+            "caido_client": None,
+        },
+        tool_name="send_request",
+        tool_call_id="c-vault-send",
+        tool_arguments="{}",
+    )
+    ok_res = json.loads(
+        await proxy_tools.send_request.on_invoke_tool(
+            send_ctx,
+            json.dumps(
+                {
+                    "url": "http://target.local/api/me",
+                    "method": "PUT",
+                    "principal": "alice",
+                    "headers": {"X-Custom": "override-val"},
+                    "json_body": {"name": "a"},
+                }
+            ),
+        )
+    )
+    assert ok_res["success"] is True, ok_res
+    assert seen_headers[0]["authorization"] == "Bearer secret-alice-token"
+    assert seen_headers[0]["cookie"] == "sid=cookie-val-1"
+    assert seen_headers[0]["x-custom"] == "override-val"
+
+    missing_res = json.loads(
+        await proxy_tools.send_request.on_invoke_tool(
+            send_ctx,
+            json.dumps({"url": "http://target.local/api/me", "principal": "ghost"}),
+        )
+    )
+    assert missing_res["success"] is False
+    assert "alice" in missing_res["error"]
+    assert "secret-alice-token" not in missing_res["error"]
+
+    masked_res = json.loads(
+        await proxy_tools.send_request.on_invoke_tool(
+            send_ctx,
+            json.dumps(
+                {
+                    "url": "http://target.local/api/me",
+                    "headers": {"Authorization": "Bearer eyJh...xyz1"},
+                }
+            ),
+        )
+    )
+    assert masked_res["success"] is False
+    assert "principal=" in masked_res["error"]
+
+
+async def test_serialized_caido_call_retries_transport_already_connected() -> None:
+    calls = 0
+    closed = 0
+
+    class _Transport:
+        async def close(self) -> None:
+            nonlocal closed
+            closed += 1
+
+    class _FlakyGql:
+        _http_client = SimpleNamespace(transport=_Transport())
+
+        async def query(self, _doc: str, _vars: dict[str, Any] | None = None) -> dict[str, Any]:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise RuntimeError("NetworkUserError: Transport is already connected")
+            return {
+                "request": {
+                    "id": "99",
+                    "host": "target.local",
+                    "port": 80,
+                    "method": "GET",
+                    "path": "/ok",
+                    "query": "",
+                    "isTls": False,
+                    "createdAt": 1_700_000_000_000,
+                    "raw": "GET /ok HTTP/1.1\r\nHost: target.local\r\n\r\n",
+                    "response": None,
+                }
+            }
+
+    client = SimpleNamespace(graphql=_FlakyGql())
+    ctx = ToolContext(
+        context={"caido_client": client},
+        tool_name="view_request",
+        tool_call_id="c-retry-transport",
+        tool_arguments="{}",
+    )
+    out = json.loads(
+        await proxy_tools.view_request.on_invoke_tool(
+            ctx, json.dumps({"request_id": "99", "part": "request"})
+        )
+    )
+    assert out["success"] is True, out
+    assert "/ok" in out["content"]
+    assert calls == 2
+    assert closed == 1

@@ -1136,6 +1136,8 @@ async def _poll_replay_session_entry(session: Any) -> Any:
                     return entry
         except Exception as exc:  # noqa: BLE001
             logger.debug("Caido replay entry poll retrying after transient error: %s", exc)
+            if "Transport is already connected" in str(exc):
+                await asyncio.sleep(0.5)
         await asyncio.sleep(_REPLAY_POLL_INTERVAL_SECONDS)
 
 

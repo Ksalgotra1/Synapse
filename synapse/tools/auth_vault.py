@@ -192,10 +192,23 @@ def register_principal(
 
 @function_tool
 def list_principals(ctx: RunContextWrapper[Any]) -> str:
-    """List registered authentication principals with secrets masked."""
+    """List registered authentication principals with masked secret previews.
+
+    Pass principal names directly to ``send_request(principal=...)`` or
+    ``diff_replay(principal_names=[...])`` rather than copying masked previews.
+    """
     principals = _vault_store(ctx).list_masked()
     return json.dumps(
-        {"success": True, "count": len(principals), "principals": principals},
+        {
+            "success": True,
+            "count": len(principals),
+            "principals": principals,
+            "usage_hint": (
+                "Pass principal names directly to send_request(principal='<name>') or "
+                "diff_replay(principal_names=['<name>']); never copy masked token strings "
+                "into headers."
+            ),
+        },
         ensure_ascii=False,
     )
 

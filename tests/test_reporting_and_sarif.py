@@ -1259,3 +1259,67 @@ async def test_phase3_dedupe_evidence_archival_non_http_cap_and_list_reports(
     assert first["confidence"] == "high"
     assert first["http_exchange_ids"] == [10]
     assert first["primary_location"] == "app/routes.py:44"
+
+
+@pytest.mark.asyncio
+async def test_create_vulnerability_report_dom_method_preserves_high_confidence(
+    tmp_path: Path,
+) -> None:
+    state = ReportState(tmp_path / "run_dom", run_id="run-dom")
+    ctx = ToolContext(
+        context={
+            "run_dir": str(tmp_path / "run_dom"),
+            "run_id": "run-dom",
+            "agent_id": "b-dom",
+            "agent_name": "BREACH-DOM",
+            "role": "BREACH",
+            "report_state": state,
+            "disable_dedupe": True,
+        },
+        tool_name="create_vulnerability_report",
+        tool_call_id="c-dom",
+        tool_arguments="{}",
+    )
+    res = json.loads(
+        await create_vulnerability_report.on_invoke_tool(
+            ctx,
+            json.dumps(
+                {
+                    "title": "Client-side SPA DOM XSS in search fragment",
+                    "description": "Untrusted query renders into innerHTML in SPA search view.",
+                    "impact": "Executes arbitrary JS in victim browser origin.",
+                    "target": "http://target.local:3000",
+                    "technical_analysis": (
+                        "Verified DOM node creation + window.__xss=1 in Chromium."
+                    ),
+                    "poc_description": "Open http://target.local:3000/#/search?q=<img ...>",
+                    "poc_script_code": "agent-browser open 'http://target.local:3000/#/search?q=..'",
+                    "remediation_steps": "Avoid bypassSecurityTrustHtml and encode search text.",
+                    "cvss_breakdown": {
+                        "attack_vector": "N",
+                        "attack_complexity": "L",
+                        "privileges_required": "N",
+                        "user_interaction": "R",
+                        "scope": "C",
+                        "confidentiality": "L",
+                        "integrity": "L",
+                        "availability": "N",
+                    },
+                    "counterevidence": "Inert text control verified in Chromium.",
+                    "confidence": "high",
+                    "confidence_rationale": "Executed JS marker verified in headless Chromium.",
+                    "severity_change_conditions": "Stored persistence would elevate severity.",
+                    "cwe": "CWE-79",
+                    "endpoint": "/#/search?q=",
+                    "method": "DOM",
+                    "http_exchange_ids": [],
+                }
+            ),
+        )
+    )
+    assert res["success"] is True, res
+    assert not res["warnings"]
+    stored = state.get_finding(res["report_id"])
+    assert stored is not None
+    assert stored["confidence"] == "high"
+    assert not stored.get("unverified_http_evidence")

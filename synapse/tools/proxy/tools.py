@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import dataclasses
 import functools
+import inspect
 import json
 import logging
 import re
@@ -71,10 +73,32 @@ async def _ctx_client(ctx: RunContextWrapper[Any]) -> Client | None:
     return client
 
 
+async def _reset_caido_transport(client: Any) -> None:
+    gql_client = getattr(client, "graphql", None)
+    http_client = getattr(gql_client, "_http_client", None) or getattr(
+        gql_client, "_client", None
+    )
+    transport = getattr(http_client, "transport", None)
+    close_fn = getattr(transport, "close", None)
+    if callable(close_fn):
+        with contextlib.suppress(Exception):
+            res = close_fn()
+            if inspect.isawaitable(res):
+                await res
+
+
 async def serialized_caido_call[T](client: Client, fn: Callable[[Client], Awaitable[T]]) -> T:
     """Serialize any Caido GraphQL call over the running event loop lock."""
     async with _caido_call_lock():
-        return await fn(client)
+        try:
+            return await fn(client)
+        except Exception as exc:
+            if "Transport is already connected" not in str(exc):
+                raise
+            logger.debug("Caido GraphQL transport still connected; resetting and retrying once")
+            await _reset_caido_transport(client)
+            await asyncio.sleep(0.2)
+            return await fn(client)
 
 
 async def _call[T](client: Client, fn: Callable[[Client], Awaitable[T]]) -> T:
@@ -999,18 +1023,132 @@ async def _dispatch_with_idempotent_retry(
     raise RuntimeError("Unreachable HTTP retry exit")
 
 
+_MASKED_AUTH_HEADER_KEYS = frozenset(
+    {
+        "authorization",
+        "proxy-authorization",
+        "x-api-key",
+        "api-key",
+        "x-auth-token",
+        "x-csrf-token",
+        "cookie",
+    }
+)
+
+
+def _detect_masked_auth_header(headers: Mapping[str, Any] | None) -> str | None:
+    if not headers:
+        return None
+    for raw_k, raw_v in headers.items():
+        key_l = str(raw_k).strip().lower()
+        if not (
+            key_l in _MASKED_AUTH_HEADER_KEYS or "token" in key_l or "secret" in key_l
+        ):
+            continue
+        val_s = str(raw_v or "").strip()
+        if "..." in val_s or val_s == "***":
+            return (
+                f"Header {str(raw_k)!r} appears to contain a masked preview value from "
+                "list_principals(). Pass send_request(..., principal='<name>') instead of "
+                "copying masked token strings into headers."
+            )
+    return None
+
+
+def _merge_cookie_header(headers: dict[str, str], cookies: Mapping[str, Any]) -> None:
+    if not cookies:
+        return
+    cookie_map: dict[str, str] = {}
+    existing_key = next((k for k in headers if k.lower() == "cookie"), None)
+    if existing_key is not None:
+        for pair in headers.pop(existing_key).split(";"):
+            if "=" in pair:
+                ck, cv = pair.split("=", 1)
+                if ck.strip():
+                    cookie_map[ck.strip()] = cv.strip()
+    for ck, cv in cookies.items():
+        if str(ck).strip():
+            cookie_map[str(ck).strip()] = str(cv)
+    if cookie_map:
+        headers["Cookie"] = "; ".join(f"{ck}={cv}" for ck, cv in cookie_map.items())
+
+
+def _resolve_principal_headers(
+    ctx: RunContextWrapper[Any],
+    principal: str,
+    explicit_headers: Mapping[str, str] | None,
+) -> tuple[dict[str, str], str | None]:
+    from synapse.tools.auth_vault import _vault_store  # noqa: PLC0415
+
+    store = _vault_store(ctx)
+    entry = store.get_raw(principal)
+    if entry is None:
+        available = [str(p.get("name")) for p in store.list_masked() if p.get("name")]
+        return (
+            {},
+            f"Unknown principal {principal!r} in auth vault. Available principals: {available}.",
+        )
+    merged: dict[str, str] = {str(k): str(v) for k, v in (entry.get("headers") or {}).items()}
+    _merge_cookie_header(merged, entry.get("cookies") or {})
+    if explicit_headers:
+        for k, v in explicit_headers.items():
+            key_s = str(k)
+            for existing_k in [ek for ek in merged if ek.lower() == key_s.lower()]:
+                merged.pop(existing_k, None)
+            merged[key_s] = str(v)
+    return merged, None
+
+
+def _prepare_send_headers(
+    ctx: RunContextWrapper[Any],
+    headers: dict[str, str] | None,
+    principal: str | None,
+) -> tuple[dict[str, str], str | None]:
+    masked_err = _detect_masked_auth_header(headers)
+    if masked_err is not None:
+        return {}, masked_err
+    effective_headers: dict[str, str] = dict(headers or {})
+    clean_principal = clean_optional(principal)
+    if clean_principal is not None:
+        effective_headers, principal_err = _resolve_principal_headers(
+            ctx, clean_principal, headers
+        )
+        if principal_err is not None:
+            return {}, principal_err
+    hdr_err = _validate_request_headers(effective_headers)
+    if hdr_err is not None:
+        return {}, hdr_err
+    return effective_headers, None
+
+
+def _check_send_guardrails(
+    inner: dict[str, Any], norm_method: str, clean_url: str
+) -> str | None:
+    egress_policy: EgressPolicy | None = inner.get("egress_policy")
+    if egress_policy is not None:
+        allowed, reason = check_request_path(norm_method, clean_url, policy=egress_policy)
+        if not allowed:
+            return f"Blocked by mission policy: {reason}"
+    allowed_ex, ex_reason = caido_api.check_excluded_path(norm_method, clean_url)
+    if not allowed_ex:
+        return f"Blocked by excluded_paths: {ex_reason}"
+    return None
+
+
 @function_tool(timeout=60, strict_mode=False)
 async def send_request(
     ctx: RunContextWrapper[Any],
     url: str,
+    *,
     method: str = "GET",
     headers: dict[str, str] | None = None,
     body: str | None = None,
     json_body: dict[str, Any] | list[Any] | None = None,
     follow_redirects: bool = False,
     timeout_seconds: float = 20.0,
+    principal: str | None = None,
 ) -> str:
-    """Send an active HTTP probe through Caido (enforcing egress and excluded_paths guardrails)."""
+    """Send an active HTTP probe through Caido (optionally injecting an auth ``principal``)."""
     norm_method = str(method or "GET").strip().upper() or "GET"
     clean_url = str(url or "").strip()
     parsed = urlsplit(clean_url)
@@ -1020,27 +1158,16 @@ async def send_request(
             ensure_ascii=False,
         )
 
-    hdr_err = _validate_request_headers(headers)
+    effective_headers, hdr_err = _prepare_send_headers(ctx, headers, principal)
     if hdr_err is not None:
         return json.dumps({"success": False, "error": hdr_err}, ensure_ascii=False)
 
     inner: dict[str, Any] = ctx.context if isinstance(ctx.context, dict) else {}
-    egress_policy: EgressPolicy | None = inner.get("egress_policy")
-    if egress_policy is not None:
-        allowed, reason = check_request_path(norm_method, clean_url, policy=egress_policy)
-        if not allowed:
-            return json.dumps(
-                {"success": False, "error": f"Blocked by mission policy: {reason}"},
-                ensure_ascii=False,
-            )
-    allowed_ex, ex_reason = caido_api.check_excluded_path(norm_method, clean_url)
-    if not allowed_ex:
-        return json.dumps(
-            {"success": False, "error": f"Blocked by excluded_paths: {ex_reason}"},
-            ensure_ascii=False,
-        )
+    guardrail_err = _check_send_guardrails(inner, norm_method, clean_url)
+    if guardrail_err is not None:
+        return json.dumps({"success": False, "error": guardrail_err}, ensure_ascii=False)
 
-    req_kwargs: dict[str, Any] = {"headers": dict(headers or {})}
+    req_kwargs: dict[str, Any] = {"headers": effective_headers}
     if json_body is not None:
         req_kwargs["json"] = json_body
     elif body is not None:

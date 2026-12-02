@@ -161,6 +161,17 @@ async def test_live_docker_caido_proxy_end_to_end_smoke(tmp_path: Path) -> None:
             by_principal["smoke-user"]["body_sha256_prefix"]
             != by_principal["unauthenticated"]["body_sha256_prefix"]
         )
+
+        # 5. send_request(principal="smoke-user") injects vault creds cleanly through Caido
+        sr_auth = json.loads(
+            await send_request.on_invoke_tool(
+                _ctx("send_request"),
+                json.dumps({"url": target_url, "method": "GET", "principal": "smoke-user"}),
+            )
+        )
+        assert sr_auth["success"] is True, sr_auth
+        assert sr_auth["status_code"] == 200, sr_auth
+        assert "auth=Bearer smoke-tok-123" in sr_auth["body"]
     finally:
         await session_manager.cleanup(scan_id)
         server.shutdown()
