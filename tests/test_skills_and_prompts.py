@@ -1641,3 +1641,29 @@ def test_web_surface_discovery_skill_aliases_and_no_speed_priming() -> None:
 
     ffuf_text = (SKILLS_ROOT / "tooling" / "ffuf.md").read_text(encoding="utf-8")
     assert "-O simple|json" in ffuf_text
+
+
+@pytest.mark.asyncio
+async def test_phase2_load_skill_compact_partial_batch_and_preloaded_header() -> None:
+    prompt_txt = render_system_prompt(agent_name="B-Pre", role="BREACH", skills=["xss"])
+    assert "Preloaded Skills (already injected above; do not re-load):" in prompt_txt
+
+    ctx = ToolContext(
+        context={"role": "BREACH", "preloaded_skills": set()},
+        tool_name="load_skill",
+        tool_call_id="c-p2",
+        tool_arguments='{"skills":["idor"]}',
+    )
+    single_res = json.loads(
+        await load_skill.on_invoke_tool(ctx, json.dumps({"skills": ["idor"]}))
+    )
+    assert single_res["success"] is True
+    assert "content" not in single_res
+    assert "content" in single_res["results"][0]
+
+    partial_res = json.loads(
+        await load_skill.on_invoke_tool(ctx, json.dumps({"skills": ["xxe", "nonexistent_x"]}))
+    )
+    assert partial_res["success"] is True
+    assert [r["skill"] for r in partial_res["results"]] == ["vulnerabilities/xxe"]
+    assert len(partial_res["errors"]) == 1

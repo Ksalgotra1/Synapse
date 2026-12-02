@@ -179,7 +179,7 @@ class LlmSettings(BaseSettings):
         alias="SYNAPSE_FORCE_REQUIRED_TOOL_CHOICE",
     )
     parallel_tool_calls: bool = Field(
-        default=False,
+        default=True,
         alias="SYNAPSE_PARALLEL_TOOL_CALLS",
     )
     prompt_cache: bool = Field(
@@ -340,11 +340,17 @@ class ContextSettings(BaseSettings):
     compact_buffer_tokens: int = Field(
         default=20_000, gt=0, alias="SYNAPSE_CONTEXT_BUFFER_TOKENS"
     )
-    keep_tokens: int = Field(default=8_000, gt=0, alias="SYNAPSE_CONTEXT_KEEP_TOKENS")
+    effective_context_window: int = Field(
+        default=200_000, ge=0, alias="SYNAPSE_CONTEXT_EFFECTIVE_MAX_TOKENS"
+    )
+    keep_tokens: int = Field(default=20_000, gt=0, alias="SYNAPSE_CONTEXT_KEEP_TOKENS")
     fallback_context_tokens: int = Field(
         default=200_000, gt=0, alias="SYNAPSE_CONTEXT_FALLBACK_TOKENS"
     )
-    summary_max_tokens: int = Field(default=4_096, gt=0, alias="SYNAPSE_CONTEXT_SUMMARY_TOKENS")
+    summary_max_tokens: int = Field(default=8_192, gt=0, alias="SYNAPSE_CONTEXT_SUMMARY_TOKENS")
+    min_turns_between_compactions: int = Field(
+        default=6, ge=0, alias="SYNAPSE_CONTEXT_MIN_TURNS_BETWEEN_COMPACTIONS"
+    )
     microcompact_enabled: bool = Field(default=True, alias="SYNAPSE_CONTEXT_MICROCOMPACT")
     microcompact_trigger_ratio: float = Field(
         default=0.72,

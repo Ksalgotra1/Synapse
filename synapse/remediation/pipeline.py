@@ -825,18 +825,33 @@ async def _run_single_attempt(
         rw_gate = SharedExclusiveGate()
         session_bundle["_egress_rw_gate"] = rw_gate
 
-    async with rw_gate.shared():
-        mend_res = await run_agent_loop(
-            agent=mend_agent,
-            run_ctx=mend_ctx,
-            initial_input=mend_input,
-            session_bundle=session_bundle,
-            sqlite_session=mend_session,
-            max_turns=max_turns,
-            provider=provider,
-            key_pool=active_pool,
-            require_finish_tool=True,
-        )
+    egress_client = (
+        session_bundle.get("egress_client") if isinstance(session_bundle, dict) else None
+    )
+    try:
+        async with rw_gate.shared():
+            mend_res = await run_agent_loop(
+                agent=mend_agent,
+                run_ctx=mend_ctx,
+                initial_input=mend_input,
+                session_bundle=session_bundle,
+                sqlite_session=mend_session,
+                max_turns=max_turns,
+                provider=provider,
+                key_pool=active_pool,
+                require_finish_tool=True,
+            )
+    finally:
+        if egress_client is not None and bus is not None:
+            with contextlib.suppress(Exception):
+                for blk in await egress_client.drain_blocked():
+                    bus.emit(
+                        "egress_blocked",
+                        agent_id=mend_id,
+                        agent_name=f"MEND {report_id}",
+                        role="MEND",
+                        data=blk,
+                    )
     if mend_res.status != "completed":
         return None, None, "", mend_res.error or f"MEND terminated with status={mend_res.status}"
 

@@ -1743,3 +1743,179 @@ def test_phase1_pricing_source_stream_slot_and_canonical_cache_match(
     summary = summarize_request_log(tmp_path)
     assert summary.requests == 1
     assert abs(summary.total_cost_usd - 0.05) < 1e-9
+
+
+async def test_phase2_cache_aware_compaction_and_limiter_invariants(tmp_path: Path) -> None:
+    from synapse.config.tool_call_limits import TurnToolCallLimiter
+    from synapse.llm.compaction import (
+        _compute_budget,
+        _run_compaction_tiers,
+        build_blackboard_anchor,
+        maybe_compact_session,
+    )
+    from synapse.tools.blackboard import CoverageStore, NotesStore
+
+    # 1. Effective context window caps 1M+ models cleanly at 200k by default.
+    cs = ContextSettings()
+    usable_1m, _ = _compute_budget(
+        context_settings=cs,
+        model="gemini/gemini-2.5-pro",
+        instructions="sys",
+        tools_text="",
+    )
+    assert usable_1m <= 200_000
+
+    # 2. Tier-2 receives UN-STUBBED original items when Tier-1 cannot bring tokens <= 85%.
+    seen_t2_inputs: list[str] = []
+
+    class _MockSummaryProv:
+        def get_model(self, _name: str) -> Any:
+            class _M:
+                async def get_response(self, **kwargs: Any) -> Any:
+                    seen_t2_inputs.append(str(kwargs.get("input", "")))
+                    return SimpleNamespace(
+                        output=[
+                            SimpleNamespace(
+                                content=[SimpleNamespace(text="<summary>ok</summary>")]
+                            )
+                        ],
+                        usage=None,
+                    )
+
+            return _M()
+
+    class _MemSess:
+        def __init__(self, init: list[dict[str, Any]]) -> None:
+            self._items = list(init)
+
+        async def get_items(self) -> list[dict[str, Any]]:
+            return list(self._items)
+
+        async def clear_session(self) -> None:
+            self._items.clear()
+
+        async def add_items(self, items: list[dict[str, Any]]) -> None:
+            self._items.extend(items)
+
+    marker = "EXACT_RAW_TOKEN_987654"
+    big_items = [
+        {"role": "user", "content": "Mission scope"},
+        {"type": "function_call", "call_id": "c1", "name": "exec_command", "arguments": "{}"},
+        {"type": "function_call_output", "call_id": "c1", "output": marker + ("A" * 2_000)},
+        {
+            "type": "function_call",
+            "call_id": "cp",
+            "name": "create_vulnerability_report",
+            "arguments": "{}",
+        },
+        {"type": "function_call_output", "call_id": "cp", "output": "R" * 4_000},
+        {"type": "function_call", "call_id": "c2", "name": "think", "arguments": "{}"},
+        {"type": "function_call_output", "call_id": "c2", "output": "B" * 100},
+    ]
+    sess = _MemSess(big_items)
+    compacted_ok = await _run_compaction_tiers(
+        sess,  # type: ignore[arg-type]
+        list(big_items),
+        used_tokens=5_000,
+        usable_budget=250,
+        static_tokens=0,
+        force=False,
+        context_settings=ContextSettings(
+            effective_context_window=200_000,
+            keep_tokens=50,
+            compact_buffer_tokens=100,
+            microcompact_enabled=True,
+            microcompact_min_chars=500,
+        ),
+        model="gpt-4o",
+        provider=_MockSummaryProv(),  # type: ignore[arg-type]
+        role="BREACH",
+        blackboard_anchor="<live-mission-state>keep</live-mission-state>",
+        ledger=None,
+        request_logger=None,
+        agent_id="b1",
+        failure_counter=[0],
+        on_compacted=None,
+        spill_writer=None,
+    )
+    assert compacted_ok is True
+    assert seen_t2_inputs and marker in seen_t2_inputs[0]
+
+    # 3. Hysteresis skips non-forced compaction inside cooldown window.
+    cooldown_sess = _MemSess(big_items)
+    skipped = await maybe_compact_session(
+        cooldown_sess,
+        context_settings=ContextSettings(min_turns_between_compactions=6),
+        force=False,
+        model="gpt-4o",
+        current_turn=10,
+        last_compacted_turn=7,
+    )
+    assert skipped is False
+
+    # 4. Anchor pins environment/credential notes & needs_follow_up coverage beyond caps.
+    notes = NotesStore(tmp_path)
+    notes.create(
+        title="Env Anchor", content="PORT=9000", category="environment",
+        tags=None, agent_id="b1", agent_name="B1", role="BREACH",
+    )
+    for idx in range(20):
+        notes.create(
+            title=f"Noise {idx}", content="x", category="recon",
+            tags=None, agent_id="b1", agent_name="B1", role="BREACH",
+        )
+    cov = CoverageStore(tmp_path)
+    for idx in range(22):
+        cov.record(
+            surface=f"/s/{idx}", outcome="ruled_out", evidence="safe",
+            category=f"cat-{idx}", agent_id="b1", agent_name="B1", role="BREACH",
+        )
+    cov.record(
+        surface="/s/followup", outcome="needs_follow_up", evidence="check",
+        category="ssrf", agent_id="b1", agent_name="B1", role="BREACH",
+    )
+    anchor = build_blackboard_anchor(
+        notes_store=notes,
+        coverage_store=cov,
+        instruction="Strict tenant scope",
+        diff_scope="api/routes.py",
+    )
+    assert "Env Anchor" in anchor
+    assert "/s/followup" in anchor
+    assert "Strict tenant scope" in anchor
+    assert "api/routes.py" in anchor
+
+    # 5. TurnToolCallLimiter suppresses argument delta events using raw item.id too.
+    limiter = TurnToolCallLimiter(max_calls=1)
+
+    async def _stream() -> Any:
+        yield SimpleNamespace(
+            type="response.output_item.added",
+            output_index=0,
+            item=SimpleNamespace(type="function_call", id="it_1", call_id="c_1"),
+        )
+        yield SimpleNamespace(
+            type="response.output_item.added",
+            output_index=1,
+            item=SimpleNamespace(type="function_call", id="it_2", call_id="c_2"),
+        )
+        yield SimpleNamespace(
+            type="response.function_call_arguments.delta", item_id="it_2", delta="{}"
+        )
+
+    out_events = [ev async for ev in limiter.filter_stream(_stream())]
+    assert len(out_events) == 1
+    assert out_events[0].item.id == "it_1"
+
+    # 6. Tier-3 deterministic fallback attaches <live-mission-state>.
+    from synapse.llm.compaction import _deterministic_fallback_items
+
+    t3_items, _ = _deterministic_fallback_items(
+        big_items,
+        keep_tokens=50,
+        force=True,
+        masked=0,
+        blackboard_anchor="<live-mission-state>pinned-t3</live-mission-state>",
+    )
+    assert t3_items is not None
+    assert any("<live-mission-state>pinned-t3</live-mission-state>" in str(it) for it in t3_items)

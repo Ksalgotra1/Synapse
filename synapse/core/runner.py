@@ -446,6 +446,7 @@ async def _setup_scan_graph(
     is_whitebox: bool,
     is_diff_scoped: bool,
     diff_scope: str | None,
+    instruction: str | None = None,
     model_name: str | None,
     max_turns: int,
     max_agents: int | None,
@@ -481,6 +482,8 @@ async def _setup_scan_graph(
             scan_mode=scan_mode,
             is_whitebox=is_whitebox,
             is_diff_scoped=bool(is_diff_scoped or diff_scope),
+            instruction=instruction,
+            diff_scope=diff_scope,
             has_web_target=has_web,
             is_hybrid_mode=is_hybrid,
             interactive=interactive,
@@ -694,6 +697,7 @@ async def run_synapse_scan(
             is_whitebox=is_whitebox,
             is_diff_scoped=is_diff_scoped,
             diff_scope=diff_scope,
+            instruction=instruction,
             model_name=model_name,
             max_turns=max_turns,
             max_agents=max_agents,
@@ -776,6 +780,8 @@ async def run_synapse_scan(
             budget_controller=budget_controller,
             is_root=True,
             disable_dedupe=disable_dedupe,
+            instruction=instruction,
+            diff_scope=diff_scope,
         )
 
         egress_client = session_bundle.get("egress_client") if session_bundle else None

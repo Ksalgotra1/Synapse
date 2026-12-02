@@ -54,13 +54,16 @@ def test_context_and_runtime_defaults(monkeypatch) -> None:
     reset_settings_cache()
 
     settings = load_settings()
+    assert settings.llm.parallel_tool_calls is True
     assert settings.runtime.image == "synapse-sandbox:latest"
     assert settings.runtime.backend == "docker"
     assert settings.context.auto_compact is True
     assert settings.context.compact_buffer_tokens == 20_000
-    assert settings.context.keep_tokens == 8_000
+    assert settings.context.effective_context_window == 200_000
+    assert settings.context.keep_tokens == 20_000
     assert settings.context.fallback_context_tokens == 200_000
-    assert settings.context.summary_max_tokens == 4_096
+    assert settings.context.summary_max_tokens == 8_192
+    assert settings.context.min_turns_between_compactions == 6
     assert settings.context.tool_output_max_tokens == 8_000
     assert settings.context.tool_output_max_lines == 2_000
     assert settings.context.tool_output_max_bytes == 50 * 1024

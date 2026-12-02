@@ -729,3 +729,84 @@ async def test_phase1_spill_hygiene_wire_decode_and_bytes_safe_replay() -> None:
     assert hits["total_chars"] == len(big)
     assert hits["truncated"] is True
     assert "warning" in hits
+
+
+async def test_phase2_compact_list_requests_and_sitemap_request_ids() -> None:
+    from datetime import UTC, datetime
+
+    req_dt = datetime(2026, 1, 1, tzinfo=UTC)
+    edge = SimpleNamespace(
+        cursor="c" * 75,
+        node=SimpleNamespace(
+            request=SimpleNamespace(
+                id="r-1",
+                host="example.com",
+                port=443,
+                method="GET",
+                path="/api",
+                query="",
+                is_tls=True,
+                created_at=req_dt,
+            ),
+            response=SimpleNamespace(
+                id="resp-1",
+                status_code=200,
+                length=12,
+                created_at=req_dt,
+                roundtrip_time=5,
+            ),
+        ),
+    )
+
+    async def _fake_list(*_a: Any, **_kw: Any) -> Any:
+        return SimpleNamespace(
+            edges=[edge],
+            page_info=SimpleNamespace(
+                has_next_page=False,
+                has_previous_page=False,
+                start_cursor="sc",
+                end_cursor="ec",
+            ),
+        )
+
+    orig_lr = caido_api.list_requests_with_client
+    caido_api.list_requests_with_client = _fake_list  # type: ignore[assignment]
+    try:
+        ctx = ToolContext(
+            context={"caido_client": SimpleNamespace()},
+            tool_name="list_requests",
+            tool_call_id="c-lr",
+            tool_arguments="{}",
+        )
+        res = json.loads(await proxy_tools.list_requests.on_invoke_tool(ctx, "{}"))
+    finally:
+        caido_api.list_requests_with_client = orig_lr  # type: ignore[assignment]
+    assert "cursor" not in res["entries"][0]
+    assert res["page_info"]["end_cursor"] == "ec"
+
+    class _FakeGql:
+        async def query(self, doc: str, variables: dict[str, Any] | None = None) -> dict[str, Any]:
+            assert "requests(" in doc and "id method path" in doc
+            del variables
+            return {
+                "sitemapEntry": {
+                    "id": "sm-1",
+                    "kind": "REQUEST",
+                    "label": "/api",
+                    "hasDescendants": False,
+                    "request": {"id": "req-primary", "method": "GET", "path": "/api"},
+                    "requests": {
+                        "edges": [
+                            {"node": {"id": "req-rel", "method": "POST", "path": "/api"}}
+                        ],
+                        "count": {"value": 1},
+                    },
+                }
+            }
+
+    sm = await caido_api.view_sitemap_entry_with_client(
+        SimpleNamespace(graphql=_FakeGql()),  # type: ignore[arg-type]
+        "sm-1",
+    )
+    assert sm["entry"]["request"]["id"] == "req-primary"
+    assert sm["entry"]["related_requests"]["requests"][0]["id"] == "req-rel"

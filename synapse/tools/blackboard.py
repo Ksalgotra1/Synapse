@@ -190,6 +190,7 @@ class NotesStore:
         content: str | None = None,
         category: str | None = None,
         tags: list[str] | None = None,
+        append: bool = False,
     ) -> dict[str, Any]:
         """Update fields on an existing note."""
         with self._lock:
@@ -199,7 +200,12 @@ class NotesStore:
             if title is not None and title.strip():
                 existing["title"] = title.strip()
             if content is not None and content.strip():
-                existing["content"] = content.strip()
+                if append and str(existing.get("content") or "").strip():
+                    existing["content"] = (
+                        f"{str(existing['content']).rstrip()}\n\n{content.strip()}"
+                    )
+                else:
+                    existing["content"] = content.strip()
             if category is not None and category.strip():
                 existing["category"] = category.strip()
             if tags is not None:
@@ -376,14 +382,41 @@ class CoverageStore:
         now = datetime.now(UTC).isoformat()
         actor = {"agent_id": agent_id, "agent_name": agent_name, "role": role}
         norm_classes = _normalize_attack_classes(attack_classes_tested)
+        norm_cat = (category or "general").strip() or "general"
+        clean_target = clean_optional(target)
+        dedupe_key = ((clean_target or "").lower(), clean_surface.lower(), norm_cat.lower())
         with self._lock:
+            existing_cid = next(
+                (
+                    ek
+                    for ek, ev in self._entries.items()
+                    if (
+                        str(ev.get("target") or "").strip().lower(),
+                        str(ev.get("surface") or "").strip().lower(),
+                        str(ev.get("category") or "general").strip().lower(),
+                    )
+                    == dedupe_key
+                ),
+                None,
+            )
+            if existing_cid is not None:
+                return self._update_locked(
+                    existing_cid,
+                    outcome=outcome,
+                    evidence=clean_evidence,
+                    report_id=report_id,
+                    attack_classes_tested=norm_classes,
+                    agent_id=agent_id,
+                    agent_name=agent_name,
+                    role=role,
+                )
             cid = f"cov-{self._seq:04d}"
             self._seq += 1
             entry: dict[str, Any] = {
                 "coverage_id": cid,
                 "surface": clean_surface,
-                "category": (category or "general").strip() or "general",
-                "target": clean_optional(target),
+                "category": norm_cat,
+                "target": clean_target,
                 "outcome": outcome,
                 "evidence": clean_evidence,
                 "report_id": clean_optional(report_id),
@@ -407,6 +440,55 @@ class CoverageStore:
             self._persist_locked()
             return dict(entry)
 
+    def get(self, coverage_id: str) -> dict[str, Any] | None:
+        """Return a single full coverage row including immutable ``history``."""
+        with self._lock:
+            item = self._entries.get(coverage_id)
+            return dict(item) if item is not None else None
+
+    def _update_locked(
+        self,
+        coverage_id: str,
+        *,
+        outcome: CoverageOutcome,
+        evidence: str,
+        report_id: str | None = None,
+        attack_classes_tested: list[str] | None = None,
+        agent_id: str,
+        agent_name: str,
+        role: str,
+    ) -> dict[str, Any]:
+        now = datetime.now(UTC).isoformat()
+        actor = {"agent_id": agent_id, "agent_name": agent_name, "role": role}
+        incoming_classes = _normalize_attack_classes(attack_classes_tested)
+        existing = self._entries.get(coverage_id)
+        if existing is None:
+            raise KeyError(f"Coverage entry {coverage_id!r} not found.")
+        resolved_report = clean_optional(report_id) or existing.get("report_id")
+        merged_classes = _normalize_attack_classes(
+            list(existing.get("attack_classes_tested") or ()) + incoming_classes
+        )
+        history = list(existing.get("history") or [])
+        history.append(
+            {
+                "outcome": outcome,
+                "evidence": evidence,
+                "report_id": resolved_report,
+                "attack_classes_tested": list(incoming_classes or merged_classes),
+                "timestamp": now,
+                **actor,
+            }
+        )
+        existing["outcome"] = outcome
+        existing["evidence"] = evidence
+        existing["report_id"] = resolved_report
+        existing["attack_classes_tested"] = merged_classes
+        existing["updated_by"] = actor
+        existing["updated_at"] = now
+        existing["history"] = history
+        self._persist_locked()
+        return dict(existing)
+
     def update(
         self,
         coverage_id: str,
@@ -423,38 +505,17 @@ class CoverageStore:
         clean_evidence = str(evidence or "").strip()
         if not clean_evidence:
             raise ValueError("Updated evidence is required.")
-
-        now = datetime.now(UTC).isoformat()
-        actor = {"agent_id": agent_id, "agent_name": agent_name, "role": role}
-        incoming_classes = _normalize_attack_classes(attack_classes_tested)
         with self._lock:
-            existing = self._entries.get(coverage_id)
-            if existing is None:
-                raise KeyError(f"Coverage entry {coverage_id!r} not found.")
-            resolved_report = clean_optional(report_id) or existing.get("report_id")
-            merged_classes = _normalize_attack_classes(
-                list(existing.get("attack_classes_tested") or ()) + incoming_classes
+            return self._update_locked(
+                coverage_id,
+                outcome=outcome,
+                evidence=clean_evidence,
+                report_id=report_id,
+                attack_classes_tested=attack_classes_tested,
+                agent_id=agent_id,
+                agent_name=agent_name,
+                role=role,
             )
-            history = list(existing.get("history") or [])
-            history.append(
-                {
-                    "outcome": outcome,
-                    "evidence": clean_evidence,
-                    "report_id": resolved_report,
-                    "attack_classes_tested": list(incoming_classes or merged_classes),
-                    "timestamp": now,
-                    **actor,
-                }
-            )
-            existing["outcome"] = outcome
-            existing["evidence"] = clean_evidence
-            existing["report_id"] = resolved_report
-            existing["attack_classes_tested"] = merged_classes
-            existing["updated_by"] = actor
-            existing["updated_at"] = now
-            existing["history"] = history
-            self._persist_locked()
-            return dict(existing)
 
     def list_entries(
         self,
@@ -510,30 +571,59 @@ def create_note(
     return json.dumps({"success": True, **entry}, ensure_ascii=False)
 
 
+def _compact_note_row(note: dict[str, Any]) -> dict[str, Any]:
+    raw_content = str(note.get("content") or "")
+    return {
+        "note_id": note.get("note_id"),
+        "category": note.get("category"),
+        "title": note.get("title"),
+        "author": note.get("author") or note.get("created_by"),
+        "tags": list(note.get("tags") or ()),
+        "content_preview": raw_content[:160],
+        "char_len": len(raw_content),
+        "updated_at": note.get("updated_at"),
+    }
+
+
+def _mark_notes_seen(ctx: RunContextWrapper[Any], note_ids: list[str]) -> None:
+    if isinstance(ctx.context, dict) and note_ids:
+        seen = {str(x) for x in (ctx.context.get("_last_notes_seen_ids") or ()) if x}
+        seen.update(nid for nid in note_ids if nid)
+        ctx.context["_last_notes_seen_ids"] = sorted(seen)
+
+
 @function_tool
 def list_notes(
     ctx: RunContextWrapper[Any],
     category: str | None = None,
     search: str | None = None,
+    include_content: bool = False,
+    unread_only: bool = False,
 ) -> str:
-    """List shared notes, optionally filtered by category or search substring."""
+    """List shared notes (compact index by default; set include_content=True for full bodies)."""
     notes = _get_store(ctx, "notes_store", NotesStore).list_notes(
         category=clean_optional(category),
         search=clean_optional(search),
     )
-    if isinstance(ctx.context, dict):
-        seen = {str(x) for x in (ctx.context.get("_last_notes_seen_ids") or ()) if x}
-        seen.update(str(n.get("note_id") or "") for n in notes if n.get("note_id"))
-        ctx.context["_last_notes_seen_ids"] = sorted(seen)
-    return json.dumps({"success": True, "count": len(notes), "notes": notes}, ensure_ascii=False)
+    if unread_only and isinstance(ctx.context, dict):
+        seen_already = {str(x) for x in (ctx.context.get("_last_notes_seen_ids") or ()) if x}
+        notes = [n for n in notes if str(n.get("note_id") or "") not in seen_already]
+    _mark_notes_seen(ctx, [str(n.get("note_id") or "") for n in notes if n.get("note_id")])
+    out_notes = notes if include_content else [_compact_note_row(n) for n in notes]
+    return json.dumps(
+        {"success": True, "count": len(out_notes), "notes": out_notes},
+        ensure_ascii=False,
+    )
 
 
 @function_tool
 def get_note(ctx: RunContextWrapper[Any], note_id: str) -> str:
-    """Fetch a single shared note by *note_id*."""
-    note = _get_store(ctx, "notes_store", NotesStore).get(note_id.strip())
+    """Fetch a single shared note by *note_id* and mark it seen."""
+    clean_id = note_id.strip()
+    note = _get_store(ctx, "notes_store", NotesStore).get(clean_id)
     if note is None:
         return json.dumps({"success": False, "error": f"Note {note_id!r} not found."})
+    _mark_notes_seen(ctx, [clean_id])
     return json.dumps({"success": True, **note}, ensure_ascii=False)
 
 
@@ -545,8 +635,9 @@ def update_note(
     content: str | None = None,
     category: str | None = None,
     tags: list[str] | None = None,
+    append: bool = False,
 ) -> str:
-    """Update an existing shared note."""
+    """Update or append to an existing shared note."""
     try:
         updated = _get_store(ctx, "notes_store", NotesStore).update(
             note_id.strip(),
@@ -554,6 +645,7 @@ def update_note(
             content=clean_optional(content),
             category=clean_optional(category),
             tags=tags,
+            append=append,
         )
     except KeyError as exc:
         return json.dumps({"success": False, "error": str(exc)}, ensure_ascii=False)
@@ -718,26 +810,57 @@ def update_coverage(
     return json.dumps(payload, ensure_ascii=False)
 
 
+def _compact_coverage_row(entry: dict[str, Any]) -> dict[str, Any]:
+    raw_evidence = str(entry.get("evidence") or "")
+    report_ids: list[str] = []
+    if entry.get("report_id"):
+        report_ids.append(str(entry["report_id"]))
+    return {
+        "coverage_id": entry.get("coverage_id"),
+        "target": entry.get("target"),
+        "surface": entry.get("surface"),
+        "category": entry.get("category"),
+        "outcome": entry.get("outcome"),
+        "evidence_preview": raw_evidence[:160],
+        "report_id": entry.get("report_id"),
+        "report_ids": report_ids,
+        "attack_classes_tested": list(entry.get("attack_classes_tested") or ()),
+        "updated_at": entry.get("updated_at"),
+        "history_count": len(entry.get("history") or ()),
+    }
+
+
 @function_tool
 def list_coverage(
     ctx: RunContextWrapper[Any],
     outcome: CoverageOutcome | None = None,
     category: str | None = None,
+    include_history: bool = False,
 ) -> str:
-    """List shared coverage ledger entries, optionally filtering by outcome or category."""
+    """List shared coverage ledger entries (compact by default; include_history=True for logs)."""
     entries = _get_store(ctx, "coverage_store", CoverageStore).list_entries(
         outcome=outcome,
         category=clean_optional(category),
     )
+    out_entries = entries if include_history else [_compact_coverage_row(e) for e in entries]
     return json.dumps(
-        {"success": True, "count": len(entries), "entries": entries},
+        {"success": True, "count": len(out_entries), "entries": out_entries},
         ensure_ascii=False,
     )
 
 
+@function_tool
+def get_coverage(ctx: RunContextWrapper[Any], coverage_id: str) -> str:
+    """Fetch a single shared coverage row including full evidence and immutable audit history."""
+    entry = _get_store(ctx, "coverage_store", CoverageStore).get(coverage_id.strip())
+    if entry is None:
+        return json.dumps({"success": False, "error": f"Coverage entry {coverage_id!r} not found."})
+    return json.dumps({"success": True, **entry}, ensure_ascii=False)
+
+
 NOTE_TOOLS = [create_note, list_notes, get_note, update_note, delete_note]
 TODO_TOOLS = [create_todo, list_todos, update_todo, mark_todo_done]
-COVERAGE_TOOLS = [record_coverage, update_coverage, list_coverage]
+COVERAGE_TOOLS = [record_coverage, update_coverage, list_coverage, get_coverage]
 
 __all__ = [
     "COVERAGE_TOOLS",
@@ -752,6 +875,7 @@ __all__ = [
     "create_note",
     "create_todo",
     "delete_note",
+    "get_coverage",
     "get_note",
     "is_coarse_coverage_surface",
     "list_coverage",

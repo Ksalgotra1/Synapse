@@ -159,7 +159,7 @@ def _err(name: str, exc: Exception) -> str:
 async def list_requests(
     ctx: RunContextWrapper[Any],
     httpql_filter: str | None = None,
-    first: int = 50,
+    first: int = 25,
     after: str | None = None,
     sort_by: SortBy = "timestamp",
     sort_order: SortOrder = "desc",
@@ -204,7 +204,6 @@ async def list_requests(
                     response_payload["roundtrip_ms"] = resp.roundtrip_time
             entries.append(
                 {
-                    "cursor": edge.cursor,
                     "request": {
                         "id": req.id,
                         "host": req.host,
@@ -219,7 +218,7 @@ async def list_requests(
                 },
             )
 
-        return json.dumps(
+        serialized = json.dumps(
             {
                 "success": True,
                 "entries": entries,
@@ -233,6 +232,7 @@ async def list_requests(
             ensure_ascii=False,
             default=str,
         )
+        return await bound_and_store(serialized, max_lines=400, max_bytes=24_576)
     except Exception as exc:  # noqa: BLE001
         return _err("list_requests", exc)
 

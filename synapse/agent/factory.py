@@ -157,6 +157,9 @@ def _configure_shell_tools(
             logger.debug("Repaired exec_command arguments (%s)", warning)
         _rewrite_absolute_workdir(payload)
         payload.setdefault("shell", "bash")
+        raw_yield = payload.get("yield_time_ms")
+        if isinstance(raw_yield, int | float) and 0 < raw_yield < 250:
+            payload["yield_time_ms"] = 250
         raw_max = payload.get("max_output_tokens")
         payload["max_output_tokens"] = (
             max(int(raw_max), _SDK_SHELL_MAX_OUTPUT_TOKENS)
@@ -170,8 +173,9 @@ def _configure_shell_tools(
         result_str = str(result)
         if not payload.get("tty") and "Command timed out" in result_str:
             result_str += (
-                "\n[SYNAPSE hint] If starting a background daemon or interactive prompt, "
-                "re-run with `tty=true` and interact via `write_stdin`."
+                "\n[SYNAPSE hint] If starting a background server or interactive prompt, "
+                "detach it with `nohup cmd >/tmp/srv.log 2>&1 </dev/null &` or re-run with "
+                "`tty=true` and interact via `write_stdin`."
             )
         return await bound_and_store(result_str, max_lines=max_lines, max_bytes=max_bytes)
 

@@ -34,6 +34,7 @@ from synapse.core.hooks import (
     LLM_TURN_KEY,
     BudgetExceededError,
     BudgetPausedError,
+    MidRunCompactionInterruptError,
     MissionBudgetController,
     SubagentBudgetReservedError,
     UsageBudgetHooks,
@@ -45,6 +46,7 @@ from synapse.llm.compaction import (
     is_context_overflow,
     maybe_compact_session,
 )
+from synapse.llm.context_budget import context_window
 from synapse.llm.pricing import extract_provider_reported_cost, streamed_provider_costs
 from synapse.llm.reasoning_stream import (
     KeyPoolManager,
@@ -129,6 +131,8 @@ class AgentRunContext:
     supports_images: bool = True
     report_id: str | None = None
     disable_dedupe: bool = False
+    instruction: str | None = None
+    diff_scope: str | None = None
     loaded_skills: set[str] = field(default_factory=set)
     tool_flags: dict[str, bool] = field(default_factory=dict)
     extra: dict[str, Any] = field(default_factory=dict)
@@ -139,6 +143,8 @@ class AgentRunContext:
     _agent_reasoning_tokens: int = field(default=0, init=False, repr=False)
     _agent_cost_usd: float = field(default=0.0, init=False, repr=False)
     _last_input_tokens: int = field(default=0, init=False, repr=False)
+    _last_compact_check_turn: int | None = field(default=None, init=False, repr=False)
+    _last_compacted_turn: int | None = field(default=None, init=False, repr=False)
     _compaction_failures: list[int] = field(default_factory=lambda: [0], init=False, repr=False)
 
     def to_tool_context(self) -> dict[str, Any]:
@@ -316,6 +322,7 @@ def _record_usage_once(
     resp_id = getattr(resp, "response_id", None) or getattr(resp, "id", None)
     observed_cost = extract_provider_reported_cost(resp) or streamed_provider_costs.take(resp_id)
     ctx._last_input_tokens = in_tokens
+    ctx._last_compact_check_turn = None
 
     cost = 0.0
     pricing_src = "unknown"
@@ -424,7 +431,24 @@ async def _salvage_stream_to_session(
         and len(replay) >= len(pre_run_items)
         and replay[: len(pre_run_items)] == pre_run_items
     )
-    desired = replay if has_prefix else [*pre_run_items, *replay]
+    if has_prefix:
+        desired = replay
+    else:
+        seen_sigs = [json.dumps(it, sort_keys=True, default=str) for it in pre_run_items]
+        replay_sigs = [json.dumps(it, sort_keys=True, default=str) for it in replay]
+        overlap = 0
+        for k in range(min(len(seen_sigs), len(replay_sigs)), 0, -1):
+            if seen_sigs[:k] == replay_sigs[:k]:
+                overlap = k
+                break
+        if overlap > 0:
+            desired = [*pre_run_items, *replay[overlap:]]
+        else:
+            seen_set = set(seen_sigs)
+            extra = [
+                it for it, sig in zip(replay, replay_sigs, strict=True) if sig not in seen_set
+            ]
+            desired = [*pre_run_items, *extra]
     if len(desired) <= len(pre_run_items):
         return
     cleaned = _strip_dangling_calls(desired)
@@ -584,9 +608,26 @@ async def _compact_with_context(
         notes_store=run_ctx.notes_store,
         threat_model_store=run_ctx.threat_model_store,
         coordinator=run_ctx.coordinator,
+        instruction=run_ctx.instruction,
+        diff_scope=run_ctx.diff_scope,
     )
     spill_writer = _make_spill_writer(sandbox_session)
     resolved_model = model_name or run_ctx.model_name
+    current_turn = int(run_ctx.extra.get(LLM_TURN_KEY, 0) or 0)
+
+    def _handle_compacted(payload: dict[str, Any]) -> None:
+        run_ctx._last_compacted_turn = current_turn
+        if payload.get("tier") in (0, 2, 3):
+            preloaded = (
+                set(get_agent_preloaded_skills(agent)) if agent is not None else set()
+            )
+            run_ctx.loaded_skills.clear()
+            run_ctx.loaded_skills.update(preloaded)
+            run_ctx.extra["loaded_skills"] = run_ctx.loaded_skills
+            if run_ctx.coordinator is not None:
+                run_ctx.coordinator.reset_dynamic_loaded_skills(run_ctx.agent_id)
+        _emit_event(run_ctx, "context_compacted", payload)
+
     compacted = await maybe_compact_session(
         sqlite_session,
         context_settings=cfg.context,
@@ -603,11 +644,42 @@ async def _compact_with_context(
         request_logger=run_ctx.request_logger,
         agent_id=run_ctx.agent_id,
         failure_counter=run_ctx._compaction_failures,
-        on_compacted=lambda payload: _emit_event(run_ctx, "context_compacted", payload),
+        on_compacted=_handle_compacted,
+        current_turn=current_turn,
+        last_compacted_turn=None if force else run_ctx._last_compacted_turn,
     )
+    run_ctx._last_compact_check_turn = current_turn
     if compacted:
         run_ctx._last_input_tokens = 0
     return compacted
+
+
+def _should_trigger_midrun_compaction(
+    run_ctx: AgentRunContext,
+    *,
+    cfg: Settings,
+    model_name: str,
+) -> bool:
+    if not cfg.context.auto_compact or run_ctx._last_input_tokens <= 0:
+        return False
+    current_turn = int(run_ctx.extra.get(LLM_TURN_KEY, 0) or 0)
+    if run_ctx._last_compact_check_turn == current_turn:
+        return False
+    if run_ctx._last_compacted_turn is not None:
+        min_gap = int(getattr(cfg.context, "min_turns_between_compactions", 0) or 0)
+        if min_gap > 0 and (current_turn - run_ctx._last_compacted_turn) < min_gap:
+            return False
+    raw_win = context_window(model_name, fallback=cfg.context.fallback_context_tokens)
+    eff_cap = int(getattr(cfg.context, "effective_context_window", 0) or 0)
+    window = min(raw_win, eff_cap) if eff_cap > 0 else raw_win
+    reserve = max(cfg.context.compact_buffer_tokens, min(20_000, max(1, window // 4)))
+    usable = max(cfg.context.keep_tokens, window - reserve)
+    trigger = (
+        int(usable * cfg.context.microcompact_trigger_ratio)
+        if cfg.context.microcompact_enabled
+        else usable
+    )
+    return run_ctx._last_input_tokens > trigger
 
 
 async def _attempt_recovery(
@@ -885,6 +957,11 @@ async def _stream_single_attempt(
         started_at=clock_ref[0],
         recorded_keys=recorded_keys,
     )
+    if sqlite_session is not None and run_ctx.settings is not None:
+        cfg_ref = run_ctx.settings
+        tool_ctx["_on_midrun_compact_check"] = lambda: _should_trigger_midrun_compaction(
+            run_ctx, cfg=cfg_ref, model_name=model_name
+        )
     stream_res = Runner.run_streamed(
         agent,
         input=current_input,
@@ -1022,7 +1099,6 @@ def _build_steering_input_filter(
             )
 
         lines = [
-            "",
             "[LIVE OPERATOR / COORDINATION MESSAGES]",
             "Account for these newly received messages immediately on your next step:",
         ]
@@ -1030,11 +1106,19 @@ def _build_steering_input_filter(
             sender_name = str(msg.get("sender_name") or msg.get("sender_id") or "Operator")
             sender_role = str(msg.get("sender_role") or "OPERATOR")
             lines.append(f"- [{sender_role}] {sender_name}: {msg.get('message', '')}")
-        base_inst = call_data.model_data.instructions or ""
-        updated_inst = f"{base_inst}\n" + "\n".join(lines) if base_inst else "\n".join(lines[1:])
+        steer_text = "\n".join(lines)
+        tail_items = (
+            list(filtered_input)
+            if isinstance(filtered_input, list)
+            else ([{"role": "user", "content": str(filtered_input)}] if filtered_input else [])
+        )
+        last_item = tail_items[-1] if tail_items else None
+        if not (isinstance(last_item, Mapping) and last_item.get("content") == steer_text):
+            tail_items.append({"role": "user", "content": steer_text})
+        # Append steering at tail to preserve prefix KV cache on instructions and earlier turns.
         return ModelInputData(
-            input=filtered_input,
-            instructions=updated_inst,
+            input=tail_items,
+            instructions=call_data.model_data.instructions,
         )
 
     return _filter
@@ -1062,7 +1146,8 @@ async def _run_with_transient_retries(
     active_input = current_input
     last_error: str | None = None
 
-    for attempt in range(1, _MAX_TRANSIENT_ATTEMPTS + 1):
+    attempt = 1
+    while attempt <= _MAX_TRANSIENT_ATTEMPTS:
         turn_clock = [time.monotonic()]
         if sqlite_session is not None:
             max_imgs = 0 if not run_ctx.supports_images else cfg.runtime.max_context_images
@@ -1100,6 +1185,9 @@ async def _run_with_transient_retries(
                 turn_clock=turn_clock,
                 hooks=hooks,
             )
+        except MidRunCompactionInterruptError:
+            active_input = "Continue from where your previous step paused after context compaction."
+            continue
         except (
             asyncio.CancelledError,
             BudgetPausedError,
@@ -1142,6 +1230,7 @@ async def _run_with_transient_retries(
             if retry:
                 if next_input is not None:
                     active_input = next_input
+                attempt += 1
                 continue
             logger.exception("Agent %s failed: %s", run_ctx.agent_name, err_msg)
             return False, None, False, last_error

@@ -138,6 +138,7 @@ class _WaitSpec:
     reason: str
     target_ids: list[str] | None
     timeout_seconds: int
+    wait_mode: Literal["any", "all"] = "any"
 
 
 def _extract_summary_from_output(output: Any) -> str:
@@ -176,6 +177,8 @@ class AgentCoordinator:
         scan_mode: str = "default",
         is_whitebox: bool = True,
         is_diff_scoped: bool = False,
+        instruction: str | None = None,
+        diff_scope: str | None = None,
         has_web_target: bool | None = None,
         is_hybrid_mode: bool | None = None,
         interactive: bool = False,
@@ -212,6 +215,8 @@ class AgentCoordinator:
         self.scan_mode = scan_mode
         self.is_whitebox = is_whitebox
         self.is_diff_scoped = is_diff_scoped
+        self.instruction = instruction
+        self.diff_scope = diff_scope
         inferred_web, inferred_hybrid = classify_target_modes(targets, is_whitebox=is_whitebox)
         self.has_web_target = inferred_web if has_web_target is None else bool(has_web_target)
         self.is_hybrid_mode = inferred_hybrid if is_hybrid_mode is None else bool(is_hybrid_mode)
@@ -471,6 +476,8 @@ class AgentCoordinator:
                     max_turns=self._effective_child_max_turns(),
                     is_whitebox=self.is_whitebox,
                     is_hybrid_mode=self.is_hybrid_mode,
+                    instruction=self.instruction,
+                    diff_scope=self.diff_scope,
                     available_notes=self._snapshot_notes_index(),
                 )
             if self.event_bus is not None:
@@ -571,13 +578,27 @@ class AgentCoordinator:
         parent_id = node.parent_id if node is not None else None
         for waiter_id, spec in list(self._wait_specs.items()):
             watched = spec.target_ids
-            if (watched is None and parent_id == waiter_id) or (
+            relevant = (watched is None and parent_id == waiter_id) or (
                 watched is not None and changed_agent_id in watched
-            ):
-                self._signal_event(
-                    self._ensure_wake_event_locked(waiter_id),
-                    self._wake_loops.get(waiter_id),
+            )
+            if not relevant:
+                continue
+            if spec.wait_mode == "all":
+                effective = (
+                    watched
+                    if watched is not None
+                    else [nid for nid, item in self._nodes.items() if item.parent_id == waiter_id]
                 )
+                still_active = any(
+                    nid in self._nodes and self._nodes[nid].status not in _TERMINAL_STATUSES
+                    for nid in effective
+                )
+                if still_active:
+                    continue
+            self._signal_event(
+                self._ensure_wake_event_locked(waiter_id),
+                self._wake_loops.get(waiter_id),
+            )
 
     def register_root(
         self,
@@ -770,6 +791,16 @@ class AgentCoordinator:
         with self._lock:
             return max(0, self.max_agents - len(self._nodes))
 
+    def reset_dynamic_loaded_skills(self, agent_id: str) -> list[str]:
+        """Reset *agent_id*'s tracked skills back to initial requested skills after compaction."""
+        with self._lock:
+            node = self._nodes.get(agent_id)
+            if node is None:
+                return []
+            node.skills = list(node.requested_skills)
+            self._persist_locked()
+            return list(node.skills)
+
     def _agent_live_dict_locked(self, node: AgentNode, *, now_mono: float) -> dict[str, Any]:
         payload = node.to_dict()
         if node.status in ("running", "waiting") and node.agent_id in self._last_activity_mono:
@@ -777,6 +808,41 @@ class AgentCoordinator:
                 0, round(now_mono - self._last_activity_mono[node.agent_id])
             )
         return payload
+
+    def _compact_agents_snapshot_locked(self, *, now_mono: float) -> list[dict[str, Any]]:
+        findings = self.report_state.list_findings() if self.report_state is not None else []
+        counts_by_agent: dict[str, int] = {}
+        for f in findings:
+            aid = str(f.get("agent_id") or "")
+            if aid:
+                counts_by_agent[aid] = counts_by_agent.get(aid, 0) + 1
+        unread_notes_count = (
+            len(self.notes_store.list_notes()) if self.notes_store is not None else 0
+        )
+        rows: list[dict[str, Any]] = []
+        for n in self._nodes.values():
+            summary_txt = str(n.summary or "").strip()
+            row: dict[str, Any] = {
+                "agent_id": n.agent_id,
+                "name": n.name,
+                "role": n.role,
+                "parent_id": n.parent_id,
+                "depth": n.depth,
+                "status": n.status,
+                "turns_used": n.turns_used,
+                "max_turns": n.max_turns,
+                "findings_count": counts_by_agent.get(n.agent_id, 0),
+                "summary_preview": summary_txt[:300] if summary_txt else None,
+                "unread_notes_count": unread_notes_count,
+                "last_tool": n.last_tool,
+                "error": n.error,
+            }
+            if n.status in ("running", "waiting") and n.agent_id in self._last_activity_mono:
+                row["idle_seconds"] = max(
+                    0, round(now_mono - self._last_activity_mono[n.agent_id])
+                )
+            rows.append(row)
+        return rows
 
     def _coverage_summary(self) -> dict[str, Any] | None:
         if self.coverage_store is None:
@@ -1058,6 +1124,8 @@ class AgentCoordinator:
                 max_turns=self._effective_child_max_turns(),
                 is_whitebox=self.is_whitebox,
                 is_hybrid_mode=self.is_hybrid_mode,
+                instruction=self.instruction,
+                diff_scope=self.diff_scope,
                 available_notes=self._snapshot_notes_index(),
             )
             if self.event_bus is not None:
@@ -1402,6 +1470,7 @@ class AgentCoordinator:
         reason: str,
         target_agent_ids: list[str] | None,
         timeout_seconds: int,
+        wait_mode: Literal["any", "all"] = "any",
     ) -> dict[str, Any]:
         """Enter wait state unless unread messages or terminal children are already ready."""
         with self._lock:
@@ -1414,10 +1483,7 @@ class AgentCoordinator:
                 return {
                     "status": "ready",
                     "messages": self.drain_inbox(agent_id),
-                    "agents": [
-                        self._agent_live_dict_locked(n, now_mono=now_mono)
-                        for n in self._nodes.values()
-                    ],
+                    "agents": self._compact_agents_snapshot_locked(now_mono=now_mono),
                     "findings": self._findings_summary(),
                     "telemetry": self.mission_telemetry(),
                 }
@@ -1441,10 +1507,7 @@ class AgentCoordinator:
                 return {
                     "status": "ready",
                     "messages": self.drain_inbox(agent_id),
-                    "agents": [
-                        self._agent_live_dict_locked(n, now_mono=now_mono)
-                        for n in self._nodes.values()
-                    ],
+                    "agents": self._compact_agents_snapshot_locked(now_mono=now_mono),
                     "findings": self._findings_summary(),
                     "telemetry": self.mission_telemetry(),
                 }
@@ -1455,12 +1518,14 @@ class AgentCoordinator:
                 reason=reason,
                 target_ids=watched if target_agent_ids else None,
                 timeout_seconds=timeout_seconds,
+                wait_mode="all" if wait_mode == "all" else "any",
             )
             node.status = "waiting"
             node.updated_at = datetime.now(UTC).isoformat()
             self._persist_locked()
             return {
                 "status": "waiting",
+                "wait_mode": "all" if wait_mode == "all" else "any",
                 "reason": reason,
                 "waiting_for": active_watched,
                 "timeout_seconds": timeout_seconds,
@@ -1495,10 +1560,7 @@ class AgentCoordinator:
                 node.updated_at = datetime.now(UTC).isoformat()
                 self._persist_locked()
             messages = self.drain_inbox(agent_id)
-            agents = [
-                self._agent_live_dict_locked(n, now_mono=now_mono)
-                for n in self._nodes.values()
-            ]
+            agents = self._compact_agents_snapshot_locked(now_mono=now_mono)
         return {
             "timed_out": timed_out,
             "messages": messages,

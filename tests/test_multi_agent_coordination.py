@@ -863,8 +863,9 @@ async def test_operator_steer_defers_during_active_tool_call(tmp_path: Path) -> 
     assert seen_turn2
     turn2_inst, turn2_inp = seen_turn2[0]
     assert "sandbox-pty-ok" in turn2_inp
-    assert "[LIVE OPERATOR / COORDINATION MESSAGES]" in turn2_inst
-    assert "Focus on report summary after tool." in turn2_inst
+    assert "[LIVE OPERATOR / COORDINATION MESSAGES]" in turn2_inp
+    assert "Focus on report summary after tool." in turn2_inp
+    assert "[LIVE OPERATOR / COORDINATION MESSAGES]" not in turn2_inst
 
 
 def test_task_input_renders_diff_mcp_excluded_and_child_workspace_fields() -> None:
@@ -1528,3 +1529,80 @@ async def test_spawn_child_rollback_on_failure_and_telemetry_coarse_rows(
     assert "Coverage Ledger (2): reported=1, ruled_out=0, no_issue_found=1" in "\n".join(
         AgentCoordinator._format_telemetry_lines(telem_safe)
     )
+
+
+@pytest.mark.asyncio
+async def test_phase2_wait_mode_all_and_reset_dynamic_loaded_skills(tmp_path: Path) -> None:
+    from synapse.core.sessions import create_agent_session
+    from synapse.tools.agents_graph import wait_for_agents
+
+    run_dir = tmp_path / "run_wait_all"
+    bus = MissionEventBus(run_dir, run_id="wait-all")
+    coord = AgentCoordinator(
+        run_id="wait-all",
+        run_dir=run_dir,
+        settings=Settings(),
+        event_bus=bus,
+        report_state=ReportState(run_dir, run_id="wait-all"),
+    )
+    root_sess = create_agent_session(run_dir, "core-root")
+    try:
+        coord.register_root(
+            agent_id="core-root", name="CORE", role="CORE", task="Root", session=root_sess
+        )
+        with coord._lock:
+            from synapse.core.agents import AgentNode
+
+            coord._nodes["b1"] = AgentNode(
+                agent_id="b1", name="B1", role="BREACH", parent_id="core-root",
+                depth=1, task="Very long task " * 100, skills=["vulnerabilities/xss"],
+                requested_skills=["vulnerabilities/xss"], status="running",
+            )
+            coord._nodes["b2"] = AgentNode(
+                agent_id="b2", name="B2", role="BREACH", parent_id="core-root",
+                depth=1, task="T2", skills=[], requested_skills=[], status="running",
+            )
+        from agents.tool_context import ToolContext
+
+        ctx = ToolContext(
+            context={
+                "run_dir": str(run_dir),
+                "agent_id": "core-root",
+                "role": "CORE",
+                "coordinator": coord,
+            },
+            tool_name="wait_for_agents",
+            tool_call_id="c-wait-all",
+            tool_arguments="{}",
+        )
+        wait_res = json.loads(
+            await wait_for_agents.on_invoke_tool(
+                ctx, json.dumps({"reason": "Wave 1", "agent_ids": ["b1", "b2"], "wait_mode": "all"})
+            )
+        )
+        assert wait_res["status"] == "waiting"
+        assert wait_res["wait_mode"] == "all"
+
+        wake_evt = coord._wake_events["core-root"]
+        with coord._lock:
+            coord._nodes["b1"].status = "completed"
+            coord._notify_waiters_locked("b1")
+        assert wake_evt.is_set() is False
+
+        with coord._lock:
+            coord._nodes["b2"].status = "completed"
+            coord._notify_waiters_locked("b2")
+        assert wake_evt.is_set() is True
+
+        wake_payload = await coord.await_wakeup("core-root")
+        b1_row = next(a for a in wake_payload["agents"] if a["agent_id"] == "b1")
+        assert "task" not in b1_row
+        assert "summary_preview" in b1_row
+
+        coord.record_loaded_skills("b1", ["vulnerabilities/idor"])
+        assert "vulnerabilities/idor" in coord.get_node("b1").skills  # type: ignore[union-attr]
+        reset_list = coord.reset_dynamic_loaded_skills("b1")
+        assert reset_list == ["vulnerabilities/xss"]
+    finally:
+        root_sess.close()
+        bus.close()

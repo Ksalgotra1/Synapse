@@ -234,7 +234,8 @@ SANDBOX RUNTIME (`kalilinux/kali-rolling`, non-root user `pentester`, shared `/w
 - Whitebox Source Mounted: {{ "yes" if is_whitebox else "no" }}
 - Diff Scoped: {{ "yes" if is_diff_scoped else "no" }}
 - Parallel Tool Calls: {{ "enabled" if parallel_tool_calls else "disabled" }}
-- Caido Proxy Inside Container: {{ "http://127.0.0.1:48080 (Root CA at /app/certs/ca.crt)" if has_proxy else "disabled" }}
+{% if shared_skills %}- Preloaded Skills (already injected above; do not re-load): {{ shared_skills | map(attribute=0) | join(', ') }}
+{% endif %}- Caido Proxy Inside Container: {{ "http://127.0.0.1:48080 (Root CA at /app/certs/ca.crt)" if has_proxy else "disabled" }}
 {% for line in runtime_policy_lines %}- {{ line }}
 {% endfor %}{% if extra_context %}- Additional Context: {{ extra_context }}{% endif %}
 </runtime_context>

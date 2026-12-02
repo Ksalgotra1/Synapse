@@ -106,7 +106,7 @@ async def _synapse_retry_policy(context: RetryPolicyContext) -> RetryDecision:
 
 
 DEFAULT_MODEL_RETRY = ModelRetrySettings(
-    max_retries=4,
+    max_retries=0,
     backoff=ModelRetryBackoffSettings(
         initial_delay=2.0,
         max_delay=MAX_RETRY_AFTER_SECONDS,

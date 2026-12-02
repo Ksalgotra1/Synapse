@@ -706,10 +706,12 @@ async def test_live_midturn_steering_single_agent_and_wait_for_user(tmp_path: Pa
     tool_started = asyncio.Event()
     prompt_asked = asyncio.Event()
     seen_inst: list[str] = []
+    seen_inp: list[str] = []
     seen_prompt_answer: list[str] = []
 
     async def _steering_turns(turn: int, inst: str, inp: Any) -> AsyncIterator[Any]:
         seen_inst.append(inst)
+        seen_inp.append(json.dumps(inp))
         if turn == 1:
             # First call a shell tool, pause inside session.exec so operator can steer mid-streak!
             for item in _tool_turn(
@@ -813,8 +815,9 @@ async def test_live_midturn_steering_single_agent_and_wait_for_user(tmp_path: Pa
                 break
             await asyncio.sleep(0.02)
         assert final["status"] == "completed"
-        assert any("[LIVE OPERATOR / COORDINATION MESSAGES]" in i for i in seen_inst)
-        assert any("Prioritize multi-tenant header checks" in i for i in seen_inst)
+        assert len(set(seen_inst)) == 1
+        assert any("[LIVE OPERATOR / COORDINATION MESSAGES]" in p for p in seen_inp)
+        assert any("Prioritize multi-tenant header checks" in p for p in seen_inp)
         assert any("acme-staging" in s for s in seen_prompt_answer)
 
         # Steering an inactive mission returns 409 Conflict cleanly.

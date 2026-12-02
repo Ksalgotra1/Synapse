@@ -1148,9 +1148,9 @@ query GetSitemapEntry($id: ID!) {
     sitemapEntry(id: $id) {
         id kind label hasDescendants
         metadata { ... on SitemapEntryMetadataDomain { isTls port } }
-        request { method path response { statusCode length roundtripTime } }
+        request { id method path response { statusCode length roundtripTime } }
         requests(first: 30, order: {by: CREATED_AT, ordering: DESC}) {
-            edges { node { method path response { statusCode length } } }
+            edges { node { id method path response { statusCode length } } }
             count { value }
         }
     }
@@ -1180,6 +1180,8 @@ def _clean_sitemap_request_summary(req: dict[str, Any] | None) -> dict[str, Any]
     if not req:
         return None
     out: dict[str, Any] = {}
+    if req.get("id"):
+        out["id"] = req["id"]
     if req.get("method"):
         out["method"] = req["method"]
     if req.get("path"):
@@ -1262,6 +1264,8 @@ async def view_sitemap_entry_with_client(
     primary = entry.get("request") or {}
     if primary:
         primary_clean: dict[str, Any] = {}
+        if primary.get("id"):
+            primary_clean["id"] = primary["id"]
         if primary.get("method"):
             primary_clean["method"] = primary["method"]
         if primary.get("path"):

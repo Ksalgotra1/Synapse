@@ -213,14 +213,18 @@ def send_message_to_agent(
     return json.dumps({"success": True, **delivered}, ensure_ascii=False)
 
 
+WaitMode = Literal["any", "all"]
+
+
 @function_tool
 def wait_for_agents(
     ctx: RunContextWrapper[Any],
     reason: str,
     agent_ids: list[str] | None = None,
     timeout_seconds: int = 300,
+    wait_mode: WaitMode = "any",
 ) -> str:
-    """Block until child agents finish or deliver an inbox message without burning tokens."""
+    """Block until child agents finish (`any` or `all`) or deliver an inbox message."""
     _, caller_id, _, _ = _actor_meta(ctx)
     coordinator = _get_coordinator(ctx)
     if coordinator is None:
@@ -228,12 +232,14 @@ def wait_for_agents(
 
     clean_reason = str(reason or "").strip() or "Waiting for subagent completion or updates"
     bounded_timeout = max(1, min(int(timeout_seconds), 600))
+    normalized_mode: WaitMode = "all" if str(wait_mode).strip().lower() == "all" else "any"
     try:
         outcome = coordinator.prepare_wait(
             agent_id=caller_id,
             reason=clean_reason,
             target_agent_ids=agent_ids,
             timeout_seconds=bounded_timeout,
+            wait_mode=normalized_mode,
         )
     except (KeyError, ValueError, PermissionError) as exc:
         return json.dumps({"success": False, "error": str(exc)}, ensure_ascii=False)

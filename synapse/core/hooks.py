@@ -56,6 +56,10 @@ class BudgetPausedError(RuntimeError):
         self.operator_pause = operator_pause
 
 
+class MidRunCompactionInterruptError(RuntimeError):
+    """Control signal raised at a turn boundary when context crosses the compaction threshold."""
+
+
 def validate_budget_usd(max_budget_usd: float | None) -> float | None:
     """Validate optional positive finite USD budget threshold."""
     if max_budget_usd is None:
@@ -483,9 +487,12 @@ class UsageBudgetHooks(RunHooks[dict[str, Any]]):
         system_prompt: str | None,  # noqa: ARG002
         input_items: list[TResponseInputItem],
     ) -> None:
-        """Check pause/budget limits before each call and inject single-shot band warnings."""
+        """Check pause/budget/compaction gates before each call and inject band warnings."""
         ctx_map = context.context if isinstance(context.context, dict) else {}
         cost = self._check_budget_gates(ctx_map, before_call=True)
+        midrun_cb = ctx_map.get("_on_midrun_compact_check")
+        if callable(midrun_cb) and midrun_cb():
+            raise MidRunCompactionInterruptError("Mid-run turn-boundary compaction needed.")
         self._inject_turn_warning_if_needed(ctx_map, input_items)
         self._inject_budget_warning_if_needed(ctx_map, input_items, cost=cost)
 
@@ -509,6 +516,7 @@ __all__ = [
     "SUBAGENT_BUDGET_RESERVE",
     "BudgetExceededError",
     "BudgetPausedError",
+    "MidRunCompactionInterruptError",
     "MissionBudgetController",
     "SubagentBudgetReservedError",
     "UsageBudgetHooks",
