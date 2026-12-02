@@ -1463,3 +1463,52 @@ async def test_enriched_wakeup_unread_notes_and_depth_headroom_advisory(
     assert res_open_pause["open_gaps_with_headroom"] is True
     assert "budget $" not in res_open_pause["error"]
     root_sess.close()
+
+
+async def test_usage_budget_hooks_repeated_tool_error_circuit_breaker() -> None:
+    from types import SimpleNamespace
+
+    from agents import RunContextWrapper
+
+    from synapse.core.hooks import UsageBudgetHooks
+
+    hooks = UsageBudgetHooks(max_turns=50)
+    ctx_map: dict[str, Any] = {"role": "BREACH", "agent_id": "b-cb"}
+    wrap = RunContextWrapper(ctx_map)
+    fake_agent: Any = SimpleNamespace(name="B1")
+    fake_tool: Any = SimpleNamespace(name="view_request")
+
+    for req_id in ("101", "102"):
+        await hooks.on_tool_end(
+            wrap,
+            fake_agent,
+            fake_tool,
+            json.dumps({"success": False, "error": f"view_request failed: Request {req_id} bad"}),
+        )
+    items: list[Any] = [{"role": "user", "content": "probe"}]
+    await hooks.on_llm_start(wrap, fake_agent, None, items)
+    assert len(items) == 1
+
+    # 3rd consecutive normalized identical error triggers circuit breaker
+    await hooks.on_tool_end(
+        wrap,
+        fake_agent,
+        fake_tool,
+        json.dumps({"success": False, "error": "view_request failed: Request 103 bad"}),
+    )
+    await hooks.on_llm_start(wrap, fake_agent, None, items)
+    assert len(items) == 2
+    assert "[Tool Circuit Breaker]" in items[-1]["content"]
+    assert "`view_request` failed 3x consecutively" in items[-1]["content"]
+
+    # Subsequent success resets streak cleanly
+    await hooks.on_tool_end(wrap, fake_agent, fake_tool, json.dumps({"success": True}))
+    await hooks.on_tool_end(
+        wrap,
+        fake_agent,
+        fake_tool,
+        json.dumps({"success": False, "error": "view_request failed: Request 104 bad"}),
+    )
+    items_after: list[Any] = [{"role": "user", "content": "probe2"}]
+    await hooks.on_llm_start(wrap, fake_agent, None, items_after)
+    assert len(items_after) == 1

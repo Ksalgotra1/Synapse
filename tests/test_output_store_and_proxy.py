@@ -3,16 +3,20 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
+from datetime import UTC, datetime
 from enum import Enum
 from types import SimpleNamespace
 from typing import Any, Self
 
+import httpx
 import pytest
 from agents import RunContextWrapper
 from agents.tool_context import ToolContext
 from caido_sdk_client.types import ConnectionInfoInput
 
+from synapse.runtime.caido_handle import CaidoBootstrapHandle
 from synapse.tools.nullish import clean_optional, is_nullish
 from synapse.tools.output_store import (
     WORKSPACE_SPILL_DIR,
@@ -105,13 +109,86 @@ def test_caido_raw_http_builders_and_parsers() -> None:
 
 
 class _FakeGraphQL:
-    def __init__(self, existing: set[str]) -> None:
+    def __init__(
+        self,
+        existing: set[str],
+        raw_req: bytes = b"GET /api/items HTTP/1.1\r\nHost: target.local\r\n\r\n",
+        raw_resp: bytes = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nsecret_token=abc123",
+    ) -> None:
         self._existing = existing
+        self._raw_req = raw_req
+        self._raw_resp = raw_resp
 
-    async def query(self, query: str, variables: dict) -> dict:
+    async def query(self, query: str, variables: dict[str, Any]) -> dict[str, Any]:
         if "RequestExists" in query:
             rid = variables["id"]
             return {"request": {"id": rid} if rid in self._existing else None}
+        if "GetRequest" in query:
+            rid = variables["id"]
+            if rid not in self._existing:
+                return {"request": None}
+            inc_req = bool(variables.get("includeRequestRaw"))
+            inc_resp = bool(variables.get("includeResponseRaw"))
+            node: dict[str, Any] = {
+                "id": rid,
+                "host": "target.local",
+                "port": 80,
+                "method": "GET",
+                "path": "/api/items",
+                "query": "",
+                "isTls": False,
+                "createdAt": 1764705627525,
+                "response": {
+                    "id": f"resp-{rid}",
+                    "statusCode": 200,
+                    "roundtripTime": 12,
+                    "length": len(self._raw_resp),
+                    "createdAt": 1764705627537,
+                },
+            }
+            if inc_req:
+                node["raw"] = base64.b64encode(self._raw_req).decode("ascii")
+            if inc_resp:
+                node["response"]["raw"] = base64.b64encode(self._raw_resp).decode("ascii")
+            return {"request": node}
+        if "ListRequests" in query:
+            inc_req = bool(variables.get("includeRequestRaw"))
+            inc_resp = bool(variables.get("includeResponseRaw"))
+            edges = []
+            for rid in sorted(self._existing):
+                node_lr: dict[str, Any] = {
+                    "id": rid,
+                    "host": "target.local",
+                    "port": 80,
+                    "method": "GET",
+                    "path": "/api/items",
+                    "query": "",
+                    "isTls": False,
+                    "createdAt": 1764705627525,
+                    "response": {
+                        "id": f"resp-{rid}",
+                        "statusCode": 200,
+                        "roundtripTime": 12,
+                        "length": len(self._raw_resp),
+                        "createdAt": 1764705627537,
+                    },
+                }
+                if inc_req:
+                    node_lr["raw"] = base64.b64encode(self._raw_req).decode("ascii")
+                if inc_resp:
+                    node_lr["response"]["raw"] = base64.b64encode(self._raw_resp).decode("ascii")
+                edges.append({"cursor": f"cur-{rid}", "node": node_lr})
+            return {
+                "requests": {
+                    "edges": edges,
+                    "pageInfo": {
+                        "hasNextPage": False,
+                        "hasPreviousPage": False,
+                        "startCursor": edges[0]["cursor"] if edges else None,
+                        "endCursor": edges[-1]["cursor"] if edges else None,
+                    },
+                }
+            }
         if "GetSitemapRoots" in query:
             return {
                 "sitemapRootEntries": {
@@ -138,19 +215,11 @@ class _FakeGraphQL:
 
 
 class _FakeRequestManager:
-    def __init__(self, raw_req: bytes, raw_resp: bytes) -> None:
-        self._raw_req = raw_req
-        self._raw_resp = raw_resp
+    async def list(self) -> Any:  # pragma: no cover - must never be called
+        raise AssertionError("client.request.list() must not be called")
 
-    async def get(self, request_id: str, opts) -> object | None:
-        if request_id != "req-1":
-            return None
-        return SimpleNamespace(
-            request=SimpleNamespace(
-                id="req-1", host="target.local", is_tls=False, raw=self._raw_req
-            ),
-            response=SimpleNamespace(id="resp-1", raw=self._raw_resp),
-        )
+    async def get(self, *_args: Any, **_kwargs: Any) -> Any:  # pragma: no cover
+        raise AssertionError("client.request.get() must not be called")
 
 
 async def test_proxy_tools_with_mock_caido_client() -> None:
@@ -160,8 +229,8 @@ async def test_proxy_tools_with_mock_caido_client() -> None:
     raw_req = b"GET /api/items HTTP/1.1\r\nHost: target.local\r\n\r\n"
     raw_resp = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nsecret_token=abc123"
     fake_client = SimpleNamespace(
-        graphql=_FakeGraphQL(existing={"req-1"}),
-        request=_FakeRequestManager(raw_req, raw_resp),
+        graphql=_FakeGraphQL(existing={"req-1"}, raw_req=raw_req, raw_resp=raw_resp),
+        request=_FakeRequestManager(),
     )
     run_ctx = RunContextWrapper({"caido_client": fake_client})
 
@@ -590,7 +659,10 @@ async def test_caido_modifications_query_path_headers_body_and_repeat_request(
 
     monkeypatch.setattr(caido_api, "replay_send_raw", _fake_replay_send_raw)
     raw_req = b"GET /rest/search?q=orig HTTP/1.1\r\nHost: target.local\r\n\r\n"
-    fake_client = SimpleNamespace(request=_FakeRequestManager(raw_req, b""))
+    fake_client = SimpleNamespace(
+        graphql=_FakeGraphQL(existing={"req-1"}, raw_req=raw_req, raw_resp=b""),
+        request=_FakeRequestManager(),
+    )
     rep_args = json.dumps({"request_id": "req-1", "modifications": {"query": {"q": "new val"}}})
     rep_ctx = ToolContext(
         context={"caido_client": fake_client},
@@ -810,3 +882,319 @@ async def test_phase2_compact_list_requests_and_sitemap_request_ids() -> None:
     )
     assert sm["entry"]["request"]["id"] == "req-primary"
     assert sm["entry"]["related_requests"]["requests"][0]["id"] == "req-rel"
+
+
+async def test_caido_direct_graphql_contract_and_view_both() -> None:
+    seen_vars: list[tuple[str, dict[str, Any]]] = []
+    raw_req = b"GET /api/orders?id=7 HTTP/1.1\r\nHost: shop.local\r\n\r\n"
+    raw_resp = b'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{"ok":true}'
+
+    class _ContractGql:
+        async def query(self, doc: str, variables: dict[str, Any]) -> dict[str, Any]:
+            seen_vars.append((doc, variables))
+            if "ListRequests" in doc:
+                return {
+                    "requests": {
+                        "edges": [
+                            {
+                                "cursor": "c1",
+                                "node": {
+                                    "id": "901",
+                                    "host": "shop.local",
+                                    "port": 3001,
+                                    "method": "GET",
+                                    "path": "/api/orders",
+                                    "query": "id=7",
+                                    "isTls": False,
+                                    "createdAt": 1764705627525,
+                                    "response": {
+                                        "id": "resp-901",
+                                        "statusCode": 200,
+                                        "roundtripTime": 8,
+                                        "length": len(raw_resp),
+                                        "createdAt": 1764705627533,
+                                    },
+                                },
+                            }
+                        ],
+                        "pageInfo": {
+                            "hasNextPage": False,
+                            "hasPreviousPage": False,
+                            "startCursor": "c1",
+                            "endCursor": "c1",
+                        },
+                    }
+                }
+            if "GetRequest" in doc:
+                node: dict[str, Any] = {
+                    "id": variables["id"],
+                    "host": "shop.local",
+                    "port": 3001,
+                    "method": "GET",
+                    "path": "/api/orders",
+                    "query": "id=7",
+                    "isTls": False,
+                    "createdAt": 1764705627525,
+                    "response": {
+                        "id": "resp-901",
+                        "statusCode": 200,
+                        "roundtripTime": 8,
+                        "length": len(raw_resp),
+                        "createdAt": 1764705627533,
+                    },
+                }
+                if variables.get("includeRequestRaw"):
+                    node["raw"] = base64.b64encode(raw_req).decode("ascii")
+                if variables.get("includeResponseRaw"):
+                    node["response"]["raw"] = base64.b64encode(raw_resp).decode("ascii")
+                return {"request": node}
+            raise AssertionError(f"Unexpected GraphQL doc: {doc}")
+
+    class _ExplodingReqMgr:
+        def __getattr__(self, name: str) -> Any:
+            raise AssertionError(f"client.request.{name} must not be accessed")
+
+    client = SimpleNamespace(graphql=_ContractGql(), request=_ExplodingReqMgr())
+    conn = await caido_api.list_requests_with_client(
+        client, httpql_filter='req.path.eq:"/api/orders"', first=10
+    )
+    assert len(conn.edges) == 1
+    entry = conn.edges[0].node
+    assert entry.id == "901"
+    assert entry.request.raw is None
+    assert entry.response is not None and entry.response.raw is None
+    assert entry.request.created_at.tzinfo == UTC
+    assert seen_vars[0][1]["includeRequestRaw"] is False
+    assert seen_vars[0][1]["includeResponseRaw"] is False
+    assert seen_vars[0][1]["filter"] == {"code": 'req.path.eq:"/api/orders"'}
+
+    both_ctx = ToolContext(
+        context={"caido_client": client},
+        tool_name="view_request",
+        tool_call_id="c-both",
+        tool_arguments='{"request_id": "901", "part": "both"}',
+    )
+    both = json.loads(
+        await proxy_tools.view_request.on_invoke_tool(
+            both_ctx, json.dumps({"request_id": "901", "part": "both"})
+        )
+    )
+    assert both["success"] is True
+    assert "=== REQUEST ===" in both["content"]
+    assert "=== RESPONSE ===" in both["content"]
+    assert "GET /api/orders?id=7" in both["content"]
+    assert '{"ok":true}' in both["content"]
+
+
+async def test_send_request_headers_pooling_retry_err_and_lookup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Empty exception messages include exception class name.
+    err_payload = json.loads(proxy_tools._err("send_request", httpx.ReadTimeout("")))
+    assert err_payload["success"] is False
+    assert err_payload["error"] == "send_request failed: ReadTimeout"
+
+    # 2. Invalid header names & non-ASCII header values fail fast cleanly.
+    bad_ctx = ToolContext(
+        context={},
+        tool_name="send_request",
+        tool_call_id="c-bad",
+        tool_arguments="{}",
+    )
+    bad_name = json.loads(
+        await proxy_tools.send_request.on_invoke_tool(
+            bad_ctx,
+            json.dumps(
+                {
+                    "url": "http://target.local/api",
+                    "headers": {"},": "bad"},
+                }
+            ),
+        )
+    )
+    assert bad_name["success"] is False
+    assert "Invalid HTTP header name" in bad_name["error"]
+
+    bad_ascii = json.loads(
+        await proxy_tools.send_request.on_invoke_tool(
+            bad_ctx,
+            json.dumps(
+                {
+                    "url": "http://target.local/api",
+                    "headers": {"Authorization": "Bearer abc한"},
+                }
+            ),
+        )
+    )
+    assert bad_ascii["success"] is False
+    assert "non-latin-1" in bad_ascii["error"]
+
+    # 3. Pooled client reuse + idempotent GET retry once on ReadTimeout + exact ID correlation.
+    created_clients = 0
+    seen_methods: list[str] = []
+
+    class _PoolGql:
+        async def query(self, _doc: str, variables: dict[str, Any]) -> dict[str, Any]:
+            assert 'req.host.eq:"target.local"' in variables["filter"]["code"]
+            now_ms = int(datetime.now(UTC).timestamp() * 1000)
+            return {
+                "requests": {
+                    "edges": [
+                        {
+                            "cursor": "c-wrong",
+                            "node": {
+                                "id": "444",
+                                "host": "target.local",
+                                "port": 80,
+                                "method": "GET",
+                                "path": "/items",
+                                "query": "x=other",
+                                "isTls": False,
+                                "createdAt": now_ms,
+                                "response": {
+                                    "id": "r444",
+                                    "statusCode": 404,
+                                    "length": 2,
+                                    "createdAt": now_ms,
+                                },
+                            },
+                        },
+                        {
+                            "cursor": "c-right",
+                            "node": {
+                                "id": "555",
+                                "host": "target.local",
+                                "port": 80,
+                                "method": "GET",
+                                "path": "/items",
+                                "query": "x=1",
+                                "isTls": False,
+                                "createdAt": now_ms,
+                                "response": {
+                                    "id": "r555",
+                                    "statusCode": 200,
+                                    "length": 4,
+                                    "createdAt": now_ms,
+                                },
+                            },
+                        },
+                    ],
+                    "pageInfo": {"hasNextPage": False, "hasPreviousPage": False},
+                }
+            }
+
+    def fake_make_async_client(**_kwargs: Any) -> httpx.AsyncClient:
+        nonlocal created_clients
+        created_clients += 1
+
+        def _handler(request: httpx.Request) -> httpx.Response:
+            seen_methods.append(request.method)
+            if request.method == "GET" and seen_methods.count("GET") == 1:
+                raise httpx.ReadTimeout("", request=request)
+            if request.method == "POST":
+                raise httpx.ReadTimeout("", request=request)
+            return httpx.Response(200, text="ok")
+
+        return httpx.AsyncClient(transport=httpx.MockTransport(_handler))
+
+    async def _fast_sleep(_sec: float) -> None:
+        return None
+
+    monkeypatch.setattr(caido_api, "make_async_http_client", fake_make_async_client)
+    monkeypatch.setattr(proxy_tools.asyncio, "sleep", _fast_sleep)
+
+    bundle: dict[str, Any] = {"_http_clients": {}}
+    pool_ctx = ToolContext(
+        context={
+            "host_caido_url": "http://127.0.0.1:48080",
+            "caido_client": SimpleNamespace(graphql=_PoolGql()),
+            "session_bundle": bundle,
+        },
+        tool_name="send_request",
+        tool_call_id="c-pool",
+        tool_arguments="{}",
+    )
+    res_get = json.loads(
+        await proxy_tools.send_request.on_invoke_tool(
+            pool_ctx, json.dumps({"url": "http://target.local/items?x=1", "method": "GET"})
+        )
+    )
+    assert res_get["success"] is True
+    assert res_get["status_code"] == 200
+    assert res_get["request_id"] == "555"
+    assert seen_methods == ["GET", "GET"]
+
+    # Second GET call reuses pooled AsyncClient (created_clients stays 1)
+    res_get2 = json.loads(
+        await proxy_tools.send_request.on_invoke_tool(
+            pool_ctx, json.dumps({"url": "http://target.local/items?x=1", "method": "GET"})
+        )
+    )
+    assert res_get2["success"] is True
+    assert created_clients == 1
+
+    # Non-idempotent POST does NOT retry on ReadTimeout and surfaces class name
+    res_post = json.loads(
+        await proxy_tools.send_request.on_invoke_tool(
+            pool_ctx, json.dumps({"url": "http://target.local/items?x=1", "method": "POST"})
+        )
+    )
+    assert res_post["success"] is False
+    assert res_post["error"] == "send_request failed: ReadTimeout"
+    assert seen_methods.count("POST") == 1
+
+    for client_obj in bundle["_http_clients"].values():
+        await client_obj.aclose()
+
+
+async def test_send_request_awaits_caido_bootstrap_and_resolves_deferred_host_url(
+    monkeypatch: Any,
+) -> None:
+    session_bundle: dict[str, Any] = {"host_caido_url": None, "_http_clients": {}}
+    captured_proxy_urls: list[str | None] = []
+
+    class _EmptyGql:
+        async def query(self, _doc: str, _vars: dict[str, Any] | None = None) -> dict[str, Any]:
+            return {
+                "requests": {
+                    "edges": [],
+                    "pageInfo": {"hasNextPage": False, "hasPreviousPage": False},
+                }
+            }
+
+    async def _bootstrap() -> Any:
+        await asyncio.sleep(0)
+        session_bundle["host_caido_url"] = "http://127.0.0.1:49111"
+        return SimpleNamespace(graphql=_EmptyGql())
+
+    handle = CaidoBootstrapHandle(asyncio.create_task(_bootstrap()))
+
+    def fake_make_async_client(**kwargs: Any) -> httpx.AsyncClient:
+        captured_proxy_urls.append(kwargs.get("proxy_url"))
+        return httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda _req: httpx.Response(200, text="ok"))
+        )
+
+    monkeypatch.setattr(caido_api, "make_async_http_client", fake_make_async_client)
+
+    ctx = ToolContext(
+        context={
+            "caido_client": handle,
+            "host_caido_url": None,
+            "session_bundle": session_bundle,
+        },
+        tool_name="send_request",
+        tool_call_id="c-bootstrap-race",
+        tool_arguments="{}",
+    )
+    out = json.loads(
+        await proxy_tools.send_request.on_invoke_tool(
+            ctx, json.dumps({"url": "http://target.local/ready", "method": "GET"})
+        )
+    )
+    assert out["success"] is True, out
+    assert out["status_code"] == 200
+    assert captured_proxy_urls == ["http://127.0.0.1:49111"]
+
+    for client_obj in session_bundle["_http_clients"].values():
+        await client_obj.aclose()

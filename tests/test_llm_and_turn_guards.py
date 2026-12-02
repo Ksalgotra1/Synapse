@@ -2006,3 +2006,185 @@ def test_model_window_fallback_map_multi_provider_coverage() -> None:
     }
     for model_id, expected_window in expected.items():
         assert context_window(model_id) == expected_window, f"Mismatch for {model_id}"
+
+
+async def test_model_failover_and_quota_pause_on_cooldown(tmp_path: Path) -> None:
+    import asyncio
+
+    from openai.types.responses import ResponseOutputMessage, ResponseOutputText
+
+    from synapse.agent.factory import build_synapse_agent
+    from synapse.core.execution import AgentRunContext, run_agent_loop
+    from synapse.llm.reasoning_stream import is_quota_or_auth_exhausted
+    from tests.test_event_bus_and_cli import _InMemorySandboxSession
+
+    cooldown_exc = RuntimeError(
+        "Error code: 429 - {'error': {'code': 'model_cooldown', "
+        "'message': 'All credentials for model gpt-6-luna are cooling down'}}"
+    )
+    assert is_quota_or_auth_exhausted(cooldown_exc) is True
+    assert is_transient_model_error(cooldown_exc) is False
+
+    # 1. Failover from exhausted primary model to configured fallback model
+    from agents import Model, ModelProvider
+
+    seen_models: list[str] = []
+
+    class _FailoverProvider(ModelProvider):
+        def get_model(self, model_name: str | None) -> Model:
+            seen_models.append(str(model_name))
+
+            class _M(Model):
+                async def get_response(self, *_a: Any, **_kw: Any) -> ModelResponse:
+                    raise NotImplementedError
+
+                async def stream_response(self, *_a: Any, **_kw: Any) -> AsyncIterator[Any]:
+                    if model_name == "gpt-6-luna":
+                        raise cooldown_exc
+                    resp = Response.model_construct(
+                        id="resp-fb",
+                        created_at=0.0,
+                        model="gpt-5.4",
+                        object="response",
+                        output=[
+                            ResponseOutputMessage(
+                                id="msg-1",
+                                type="message",
+                                role="assistant",
+                                status="completed",
+                                content=[
+                                    ResponseOutputText(
+                                        type="output_text", text="done", annotations=[]
+                                    )
+                                ],
+                            )
+                        ],
+                        parallel_tool_calls=True,
+                        tool_choice="auto",
+                        tools=[],
+                        usage=Usage(input_tokens=10, output_tokens=5, total_tokens=15),
+                    )
+                    yield ResponseCompletedEvent(
+                        type="response.completed", response=resp, sequence_number=1
+                    )
+
+            return _M()
+
+    emitted: list[tuple[str, dict[str, Any]]] = []
+
+    class _Bus:
+        is_closed = False
+
+        def emit(self, ev_type: str, **kwargs: Any) -> None:
+            emitted.append((ev_type, kwargs))
+
+    cfg_fb = Settings(
+        llm=LlmSettings(model="gpt-6-luna", fallback_models=["gpt-5.4"])
+    )
+    agent_fb = build_synapse_agent(
+        name="GateFailover", role="GATE", model_name="gpt-6-luna", include_proxy_tools=False
+    )
+    ctx_fb = AgentRunContext(
+        run_id="r-fb",
+        run_dir=tmp_path,
+        agent_id="g-fb",
+        agent_name="GateFailover",
+        role="GATE",
+        settings=cfg_fb,
+        event_bus=_Bus(),  # type: ignore[arg-type]
+    )
+    res_fb = await run_agent_loop(
+        agent=agent_fb,
+        run_ctx=ctx_fb,
+        initial_input="review",
+        session_bundle={"session": _InMemorySandboxSession(tmp_path)},
+        provider=_FailoverProvider(),
+    )
+    assert res_fb.status == "completed"
+    assert seen_models == ["gpt-6-luna", "gpt-5.4"]
+    failover_events = [d for t, d in emitted if t == "model_failover"]
+    assert len(failover_events) == 1
+    assert failover_events[0]["data"]["from_model"] == "gpt-6-luna"
+    assert failover_events[0]["data"]["to_model"] == "gpt-5.4"
+
+    # 2. quota_exhausted_policy="pause" parks gracefully and resumes on unpause
+    fail_first = [True]
+
+    class _PauseProvider(ModelProvider):
+        def get_model(self, model_name: str | None) -> Model:
+            class _M(Model):
+                async def get_response(self, *_a: Any, **_kw: Any) -> ModelResponse:
+                    raise NotImplementedError
+
+                async def stream_response(self, *_a: Any, **_kw: Any) -> AsyncIterator[Any]:
+                    if fail_first[0]:
+                        fail_first[0] = False
+                        raise cooldown_exc
+                    resp = Response.model_construct(
+                        id="resp-ok",
+                        created_at=0.0,
+                        model=str(model_name),
+                        object="response",
+                        output=[
+                            ResponseOutputMessage(
+                                id="msg-2",
+                                type="message",
+                                role="assistant",
+                                status="completed",
+                                content=[
+                                    ResponseOutputText(
+                                        type="output_text", text="resumed", annotations=[]
+                                    )
+                                ],
+                            )
+                        ],
+                        parallel_tool_calls=True,
+                        tool_choice="auto",
+                        tools=[],
+                        usage=Usage(input_tokens=10, output_tokens=5, total_tokens=15),
+                    )
+                    yield ResponseCompletedEvent(
+                        type="response.completed", response=resp, sequence_number=1
+                    )
+
+            return _M()
+
+    cfg_pause = Settings(llm=LlmSettings(model="gpt-6-luna", quota_exhausted_policy="pause"))
+    agent_p = build_synapse_agent(
+        name="GatePause", role="GATE", model_name="gpt-6-luna", include_proxy_tools=False
+    )
+    emitted_p: list[tuple[str, dict[str, Any]]] = []
+
+    class _BusP:
+        is_closed = False
+
+        def emit(self, ev_type: str, **kwargs: Any) -> None:
+            emitted_p.append((ev_type, kwargs))
+
+    ctx_p = AgentRunContext(
+        run_id="r-pause",
+        run_dir=tmp_path,
+        agent_id="g-pause",
+        agent_name="GatePause",
+        role="GATE",
+        settings=cfg_pause,
+        event_bus=_BusP(),  # type: ignore[arg-type]
+    )
+
+    async def _unpause_soon() -> None:
+        while ctx_p.budget_controller is None or not ctx_p.budget_controller.paused:
+            await asyncio.sleep(0.01)
+        ctx_p.budget_controller.resume()
+
+    task_res, _ = await asyncio.gather(
+        run_agent_loop(
+            agent=agent_p,
+            run_ctx=ctx_p,
+            initial_input="review",
+            session_bundle={"session": _InMemorySandboxSession(tmp_path)},
+            provider=_PauseProvider(),  # type: ignore[arg-type]
+        ),
+        _unpause_soon(),
+    )
+    assert task_res.status == "completed"
+    assert any(t == "mission_status" and d["data"]["status"] == "paused" for t, d in emitted_p)

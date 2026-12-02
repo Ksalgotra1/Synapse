@@ -122,3 +122,21 @@ def test_resolved_api_keys_and_pool_registry_isolate_provider_families(monkeypat
     cfg = load_settings()
     reg = ProviderKeyPoolRegistry(cfg)
     assert reg.pool_for("anthropic/claude-sonnet-4-5") is not reg.pool_for("openai/gpt-5")
+
+
+def test_fallback_models_and_quota_exhausted_policy_settings(monkeypatch) -> None:
+    default_llm = LlmSettings()
+    assert default_llm.fallback_models == []
+    assert default_llm.quota_exhausted_policy == "fail"
+
+    monkeypatch.setenv("SYNAPSE_FALLBACK_MODELS", "gpt-5.4, claude-sonnet-4-6 , gemini-3-pro")
+    monkeypatch.setenv("SYNAPSE_QUOTA_EXHAUSTED_POLICY", "PAUSE")
+    reset_settings_cache()
+    try:
+        cfg = load_settings()
+        assert cfg.llm.fallback_models == ["gpt-5.4", "claude-sonnet-4-6", "gemini-3-pro"]
+        assert cfg.llm.quota_exhausted_policy == "pause"
+    finally:
+        monkeypatch.delenv("SYNAPSE_FALLBACK_MODELS", raising=False)
+        monkeypatch.delenv("SYNAPSE_QUOTA_EXHAUSTED_POLICY", raising=False)
+        reset_settings_cache()

@@ -146,12 +146,19 @@ def _vault_store(ctx: RunContextWrapper[Any]) -> AuthVaultStore:
     return created
 
 
-def _extract_response_fingerprint(raw_resp: str | None) -> tuple[int | None, int, str]:
+def _extract_response_fingerprint(
+    raw_resp: str | bytes | bytearray | None,
+) -> tuple[int | None, int, str]:
     if not raw_resp:
         return None, 0, ""
-    parsed = caido_api.parse_raw_response(raw_resp.encode("utf-8", errors="replace"))
+    raw_bytes = (
+        bytes(raw_resp)
+        if isinstance(raw_resp, bytes | bytearray)
+        else raw_resp.encode("utf-8", errors="replace")
+    )
+    parsed = caido_api.parse_raw_response(raw_bytes)
     if parsed is None:
-        return None, len(raw_resp), hashlib.sha256(raw_resp.encode("utf-8")).hexdigest()[:12]
+        return None, len(raw_bytes), hashlib.sha256(raw_bytes).hexdigest()[:12]
     body = str(parsed.get("body") or "")
     digest = hashlib.sha256(body.encode("utf-8", errors="replace")).hexdigest()[:12]
     return int(parsed["status_code"]), int(parsed.get("length") or len(body)), digest
@@ -280,7 +287,7 @@ async def diff_replay(
                 "principal": pname,
                 "role_label": prole,
                 "request_id": res.get("request_id"),
-                "status": res.get("status") or status,
+                "status": status if status is not None else res.get("status"),
                 "body_length": body_len,
                 "body_sha256_prefix": body_sha,
                 "elapsed_ms": res.get("elapsed_ms"),

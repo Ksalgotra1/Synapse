@@ -751,6 +751,7 @@ async def create_or_reuse(
             on_ready=_on_deferred_ready,
             expected_supports_pty=(backend_name == "docker"),
         )
+        bundle["_http_clients"] = {}
         _record_runtime_state(
             scan_id,
             bundle,
@@ -777,6 +778,7 @@ async def create_or_reuse(
         "host_caido_url": host_caido_url,
         "_gateway_holder": gw_holder,
         "_gateway_state": gw_state,
+        "_http_clients": {},
         "egress_client": gw_state.get("egress_client") if gw_state else None,
         "egress_sidecar_id": gw_state.get("sidecar_id") if gw_state else None,
         "internal_network_id": gw_state.get("network_id") if gw_state else None,
@@ -853,6 +855,15 @@ async def cleanup(scan_id: str) -> None:
                 scan_id,
             )
     finally:
+        http_clients = bundle.pop("_http_clients", None)
+        if isinstance(http_clients, dict):
+            for http_client in list(http_clients.values()):
+                try:
+                    await http_client.aclose()
+                except Exception:
+                    logger.debug(
+                        "cleanup(%s): http_client.aclose() raised", scan_id, exc_info=True
+                    )
         gw_state = bundle.get("_gateway_state") or gw_holder.get("state")
         if gw_state is not None:
             try:

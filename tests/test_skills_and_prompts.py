@@ -1638,7 +1638,7 @@ def test_web_surface_discovery_skill_aliases_and_no_speed_priming() -> None:
         encoding="utf-8"
     )
     assert "-duc" in wsd_text
-    assert "-rate 40" in wsd_text
+    assert "-rate 25" in wsd_text
     assert "-O simple" in wsd_text
     assert "/tmp/js_triage.py" in wsd_text
 

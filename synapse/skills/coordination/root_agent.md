@@ -23,7 +23,7 @@ Spawn **one** Stage-1 specialist first so sibling hunters inherit a complete sur
   - Enumerate **every** concrete backend route AND frontend/SPA route + DOM sink (`file:line` leads, no `/api/*` or SPA catch-alls).
   - Verify the live URL or boot **1** shared app instance, register/seed **2 non-admin accounts** (Account A & Account B), inspect tokens/cookies, and publish a **Sink-Indexed Attack-Surface Map** grouped by vulnerability signal {% if notes_tools %}via `create_note(category="environment")`{% else %}in shared team notes{% endif %}.
 - **Black-box (live URL/IP only, no source):** `skills=["reconnaissance/web_surface_discovery", "reconnaissance/js_analysis", "tooling/agent_browser"]` (add `reconnaissance/asset_discovery` for multi-domain/external scopes)
-  - Execute active soft-404-calibrated directory/file/spec discovery (`ffuf -ac`, `dirsearch`, `katana`) across root and discovered prefixes to uncover API docs, metrics/health routes, static/backup/archive/key directories, and hidden endpoints.
+  - Execute active soft-404-calibrated directory/file/spec discovery (`ffuf -ac -t 8 -rate 25`, `katana`) across root and discovered prefixes to uncover API docs, metrics/health routes, static/backup/archive/key directories, and hidden endpoints. Keep bulk fuzzing bounded (`-t 8 -rate 25`) and sequential so single-threaded targets and Caido do not stall.
   - Extract and beautify **all** served JS entry bundles and lazy-loaded chunks plus `.js.map` source maps; recover every relative/absolute API path, HTTP verb, DTO field, client route/role guard, and DOM sink.
   - Whenever open registration exists, provision **2 independent non-admin accounts (Account A & Account B)**, inspect issued tokens/cookies/claims, explore BOTH unauthenticated and authenticated browser flows via `agent-browser`, map parameters/HTTP methods, and publish the complete **Attack-Surface Map** (including Account A & B credentials/tokens/IDs) {% if notes_tools %}via `create_note(category="environment")`{% else %}in shared team notes{% endif %}.
 
@@ -35,7 +35,7 @@ Once Stage 1 returns, {% if notes_tools %}call `list_notes()` and `get_note()` o
 3. **Two seeded non-admin accounts** (credentials/tokens/user IDs) whenever registration is available,
 4. Dual-state (unauthenticated + authenticated) UI/XHR exploration notes and auth/JWT structure.
 
-If Stage 1 returned a shallow pass missing directory fuzzing, JS endpoint extraction, or seeded accounts, **dispatch a focused recon-completion specialist before Stage 2** (never launch Stage 2 hunters blind).
+If Stage 1 returned a shallow pass missing directory fuzzing, JS endpoint extraction, or seeded accounts, **dispatch and wait for a focused recon-completion specialist *before* Stage 2** (never launch Stage 2 hunters blind or run a duplicate full-wordlist sweep concurrently with active Stage-2 exploitation specialists).
 
 {% if threat_model_tools and threat_model_write_tools %}
 Write the initial canonical Threat Model with `save_threat_model` immediately after verifying the Stage-1 deliverables (roles, trust boundaries, concrete entrypoints, auth/token design, and exposed artifacts).

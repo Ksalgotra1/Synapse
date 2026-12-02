@@ -198,7 +198,7 @@ def _add_scan_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -
         "--child-max-turns",
         type=int,
         default=None,
-        help="Maximum LLM turns per spawned BREACH subagent (default: 80)",
+        help="Maximum LLM turns per spawned BREACH subagent (default: 100)",
     )
     scan.add_argument(
         "--allow-oob",
@@ -232,6 +232,21 @@ def _add_scan_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -
         choices=["stop", "pause"],
         default=None,
         help="Behavior when max budget is reached (default: stop)",
+    )
+    scan.add_argument(
+        "--fallback-model",
+        action="append",
+        default=None,
+        help=(
+            "Ordered fallback model(s) on hard quota/cooldown exhaustion "
+            "(repeatable or comma-separated)"
+        ),
+    )
+    scan.add_argument(
+        "--quota-policy",
+        choices=["fail", "pause"],
+        default=None,
+        help="Behavior when all active/fallback models hit quota exhaustion (default: fail)",
     )
 
 
@@ -337,6 +352,11 @@ def _build_llm_cli_overrides(args: argparse.Namespace) -> dict[str, Any]:
         llm_updates["max_budget_usd"] = val
     if getattr(args, "budget_policy", None):
         llm_updates["budget_policy"] = args.budget_policy
+    fallback_models = _parse_skills(getattr(args, "fallback_model", None))
+    if fallback_models:
+        llm_updates["fallback_models"] = fallback_models
+    if getattr(args, "quota_policy", None):
+        llm_updates["quota_exhausted_policy"] = args.quota_policy
     return llm_updates
 
 

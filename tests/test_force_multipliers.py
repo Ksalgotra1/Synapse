@@ -59,39 +59,38 @@ async def test_make_async_http_client_and_send_request_guardrails(
 
     transport = httpx.MockTransport(_handler)
 
-    class _MockRequestList:
-        def __init__(self) -> None:
-            self.edges = [
-                SimpleNamespace(
-                    node=SimpleNamespace(
-                        request=SimpleNamespace(
-                            id="42",
-                            host="target.local",
-                            port=8080,
-                            method="POST",
-                            path="/api/items?tag=a",
-                            query="tag=a",
-                            is_tls=False,
-                            created_at=datetime.now(UTC),
-                        ),
-                        response=None,
-                    )
-                )
-            ]
-
     class _MockCaido:
-        class _Req:
-            def list(self) -> Any:
-                class _B:
-                    def __getattr__(self, _k: str) -> Any:
-                        return lambda *_a, **_kw: self
+        class _Gql:
+            async def query(self, _doc: str, _vars: dict[str, Any]) -> dict[str, Any]:
+                now_ms = int(datetime.now(UTC).timestamp() * 1000)
+                return {
+                    "requests": {
+                        "edges": [
+                            {
+                                "cursor": "c-42",
+                                "node": {
+                                    "id": "42",
+                                    "host": "target.local",
+                                    "port": 8080,
+                                    "method": "POST",
+                                    "path": "/api/items",
+                                    "query": "tag=a",
+                                    "isTls": False,
+                                    "createdAt": now_ms,
+                                    "response": {
+                                        "id": "resp-42",
+                                        "statusCode": 200,
+                                        "length": 18,
+                                        "createdAt": now_ms,
+                                    },
+                                },
+                            }
+                        ],
+                        "pageInfo": {"hasNextPage": False, "hasPreviousPage": False},
+                    }
+                }
 
-                    async def execute(self) -> Any:
-                        return _MockRequestList()
-
-                return _B()
-
-        request = _Req()
+        graphql = _Gql()
 
     ctx_map: dict[str, Any] = {
         "http_transport": transport,
@@ -484,16 +483,31 @@ async def test_send_request_uses_host_caido_url_and_diff_replay_uses_host_client
         replay_calls.append((request_id, modifications))
         hdrs = (modifications or {}).get("headers") or {}
         if hdrs.get("Authorization") == "Bearer alice-secret":
-            return {"status": 200, "body_preview": '{"user":"alice"}', "headers": {}}
-        return {"status": 401, "body_preview": '{"error":"unauth"}', "headers": {}}
+            return {
+                "status": "DONE",
+                "response_raw": b'HTTP/1.1 200 OK\r\nContent-Length: 16\r\n\r\n{"user":"alice"}',
+                "elapsed_ms": 5,
+            }
+        return {
+            "status": "DONE",
+            "response_raw": (
+                b'HTTP/1.1 401 Unauthorized\r\nContent-Length: 18\r\n\r\n{"error":"unauth"}'
+            ),
+            "elapsed_ms": 4,
+        }
 
     monkeypatch.setattr("synapse.tools.auth_vault.replay_request_via_ctx", fake_replay_via_ctx)
     diff = json.loads(await diff_replay.on_invoke_tool(diff_ctx, json.dumps({"request_id": "77"})))
     assert diff["success"] is True
-    assert {r["principal"]: r["status"] for r in diff["matrix"]} == {
+    by_principal = {r["principal"]: r for r in diff["matrix"]}
+    assert {k: v["status"] for k, v in by_principal.items()} == {
         "unauthenticated": 401,
         "alice": 200,
     }
+    assert (
+        by_principal["alice"]["body_sha256_prefix"]
+        != by_principal["unauthenticated"]["body_sha256_prefix"]
+    )
     assert replay_calls[0][0] == "77"
     assert replay_calls[1][1] is not None
     assert replay_calls[1][1]["headers"]["Authorization"] == "Bearer alice-secret"

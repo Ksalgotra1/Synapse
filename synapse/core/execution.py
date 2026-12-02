@@ -223,6 +223,8 @@ def _emit_event(
         "tool_call",
         "tool_result",
         "context_compacted",
+        "model_failover",
+        "mission_status",
     ],
     data: dict[str, Any],
 ) -> None:
@@ -1131,48 +1133,219 @@ def _build_steering_input_filter(
     return _filter
 
 
+@dataclass(slots=True)
+class _LoopRuntimeState:
+    """Mutable per-loop LLM routing/pool state shared across failover & resume cycles."""
+
+    cfg: Settings
+    model_name: str
+    pool: KeyPoolManager
+    key_registry: ProviderKeyPoolRegistry | None
+    last_leased_key: list[str | None]
+    model_provider: ModelProvider
+    model_settings: Any
+    hooks: UsageBudgetHooks
+    using_custom_provider: bool
+    exhausted_models: set[str]
+
+
+def _shared_exhausted_models(run_ctx: AgentRunContext) -> set[str]:
+    coord = run_ctx.coordinator
+    if coord is not None:
+        existing = getattr(coord, "_exhausted_models", None)
+        if isinstance(existing, set):
+            return existing
+        new_set: set[str] = set()
+        coord._exhausted_models = new_set  # type: ignore[attr-defined]
+        return new_set
+    return set()
+
+
+def _next_fallback_model(cfg: Settings, exhausted: set[str]) -> str | None:
+    for candidate in getattr(cfg.llm, "fallback_models", ()) or ():
+        cleaned = str(candidate).strip()
+        if cleaned and cleaned not in exhausted:
+            return cleaned
+    return None
+
+
+def _make_key_lease(
+    pool: KeyPoolManager, last_leased_key: list[str | None]
+) -> Any:
+    def _lease(_model: str | None) -> str | None:
+        key = pool.lease_key()
+        last_leased_key[0] = key
+        return key
+
+    return _lease
+
+
+def _switch_to_fallback_model(
+    rt: _LoopRuntimeState,
+    *,
+    agent: SandboxAgent[Any],
+    run_ctx: AgentRunContext,
+    new_model: str,
+    reason: str,
+) -> None:
+    prev_model = rt.model_name
+    rt.exhausted_models.add(prev_model)
+    rt.model_name = new_model
+    run_ctx.model_name = new_model
+    if isinstance(getattr(agent, "model", None), str):
+        agent.model = new_model
+    if rt.key_registry is not None:
+        rt.pool = rt.key_registry.pool_for(new_model)
+    else:
+        new_keys = rt.cfg.llm.resolved_api_keys(new_model)
+        if new_keys:
+            rt.pool = KeyPoolManager(new_keys)
+    rt.model_settings = make_model_settings(
+        rt.cfg,
+        role=run_ctx.role,
+        model_name=new_model,
+        session_key=f"{run_ctx.run_id}:{run_ctx.agent_id}",
+    )
+    if not rt.using_custom_provider:
+        rt.model_provider = SynapseProvider(
+            rt.cfg, key_provider=_make_key_lease(rt.pool, rt.last_leased_key)
+        )
+    _emit_event(
+        run_ctx,
+        "model_failover",
+        {"from_model": prev_model, "to_model": new_model, "reason": reason[:300]},
+    )
+    _emit_event(
+        run_ctx,
+        "agent_lifecycle",
+        {"status": "running", "model": new_model, "failover_from": prev_model},
+    )
+
+
+def _handle_quota_exhausted(
+    rt: _LoopRuntimeState,
+    exc: Exception,
+    *,
+    err_msg: str,
+    agent: SandboxAgent[Any],
+    run_ctx: AgentRunContext,
+    sqlite_session: SQLiteSession | None,
+) -> tuple[bool, str | None, bool]:
+    """Rotate key pool, fail over to next fallback model, or pause cleanly on quota exhaustion.
+
+    Returns ``(should_continue, next_input, reset_attempt)``.
+    """
+    leased_key = getattr(rt.model_provider, "last_leased_key", None) or rt.last_leased_key[0]
+    if rt.pool.size > 1:
+        rt.pool.mark_rate_limited(leased_key, retry_after=3600.0)
+        if rt.pool.available_count() > 0:
+            next_in = "Resume from where your previous turn stopped." if sqlite_session else None
+            return True, next_in, False
+
+    rt.exhausted_models.add(rt.model_name)
+    fallback = _next_fallback_model(rt.cfg, rt.exhausted_models)
+    if fallback is not None:
+        _switch_to_fallback_model(
+            rt, agent=agent, run_ctx=run_ctx, new_model=fallback, reason=err_msg
+        )
+        next_in = (
+            "Continue from where your previous turn stopped after model failover."
+            if sqlite_session is not None
+            else None
+        )
+        return True, next_in, True
+
+    if getattr(rt.cfg.llm, "quota_exhausted_policy", "fail") == "pause":
+        ctrl = run_ctx.budget_controller
+        if ctrl is None:
+            ctrl = MissionBudgetController(max_budget_usd=None, budget_policy="pause")
+            run_ctx.budget_controller = ctrl
+            rt.hooks.controller = ctrl
+        pause_reason = f"LLM quota exhausted on {rt.model_name}: {err_msg[:200]}"
+        epoch, newly_paused = ctrl.pause_with_status(pause_reason)
+        if newly_paused:
+            _emit_event(
+                run_ctx,
+                "mission_status",
+                {"status": "paused", "reason": pause_reason, "model": rt.model_name},
+            )
+        raise BudgetPausedError(
+            f"LLM quota exhausted on {rt.model_name}; mission paused.",
+            resume_epoch=epoch,
+            operator_pause=False,
+        ) from exc
+    return False, None, False
+
+
+def _proactive_failover_if_exhausted(
+    rt: _LoopRuntimeState, *, agent: SandboxAgent[Any], run_ctx: AgentRunContext
+) -> None:
+    if rt.model_name not in rt.exhausted_models:
+        return
+    proactive_fb = _next_fallback_model(rt.cfg, rt.exhausted_models)
+    if proactive_fb is not None:
+        _switch_to_fallback_model(
+            rt,
+            agent=agent,
+            run_ctx=run_ctx,
+            new_model=proactive_fb,
+            reason="primary model previously exhausted quota",
+        )
+
+
+def _log_attempt_error(
+    run_ctx: AgentRunContext, rt: _LoopRuntimeState, exc: Exception, err_msg: str, started: float
+) -> None:
+    if run_ctx.request_logger is not None and not isinstance(
+        exc, (ModelBehaviorError, ToolTimeoutError, UserError)
+    ):
+        run_ctx.request_logger.log(
+            agent_id=run_ctx.agent_id,
+            role=run_ctx.role,
+            model=rt.model_name,
+            latency_ms=(time.monotonic() - started) * 1000.0,
+            status="error",
+            error=err_msg,
+        )
+
+
 async def _run_with_transient_retries(
     *,
     agent: SandboxAgent[Any],
     current_input: str,
     run_ctx: AgentRunContext,
-    model_provider: ModelProvider,
-    model_settings: Any,
+    rt: _LoopRuntimeState,
     sandbox_session: BaseSandboxSession | None,
     sqlite_session: SQLiteSession | None,
-    cfg: Settings,
     max_turns: int,
-    model_name: str,
     call_id_to_name: dict[str, str],
-    pool: KeyPoolManager,
-    last_leased_key: list[str | None],
-    hooks: UsageBudgetHooks | None = None,
 ) -> tuple[bool, Any, bool, str | None]:
-    """Execute streamed run with context compaction, safety rewrite, and 429/5xx retries."""
+    """Execute streamed run with compaction, failover, quota-pause, and 429/5xx retries."""
     policy_retried = False
     active_input = current_input
     last_error: str | None = None
 
     attempt = 1
     while attempt <= _MAX_TRANSIENT_ATTEMPTS:
+        _proactive_failover_if_exhausted(rt, agent=agent, run_ctx=run_ctx)
         turn_clock = [time.monotonic()]
         if sqlite_session is not None:
-            max_imgs = 0 if not run_ctx.supports_images else cfg.runtime.max_context_images
+            max_imgs = 0 if not run_ctx.supports_images else rt.cfg.runtime.max_context_images
             await scrub_context_images(sqlite_session, max_images=max_imgs)
             await _compact_with_context(
                 sqlite_session=sqlite_session,
-                cfg=cfg,
+                cfg=rt.cfg,
                 run_ctx=run_ctx,
                 force=False,
-                model_name=model_name,
-                model_provider=model_provider,
+                model_name=rt.model_name,
+                model_provider=rt.model_provider,
                 agent=agent,
                 sandbox_session=sandbox_session,
             )
 
         run_cfg = RunConfig(
-            model_provider=model_provider,
-            model_settings=model_settings,
+            model_provider=rt.model_provider,
+            model_settings=rt.model_settings,
             tracing_disabled=True,
             call_model_input_filter=_build_steering_input_filter(run_ctx),
             sandbox=(
@@ -1187,10 +1360,10 @@ async def _run_with_transient_retries(
                 run_cfg=run_cfg,
                 sqlite_session=sqlite_session,
                 max_turns=max_turns,
-                model_name=model_name,
+                model_name=rt.model_name,
                 call_id_to_name=call_id_to_name,
                 turn_clock=turn_clock,
-                hooks=hooks,
+                hooks=rt.hooks,
             )
         except MidRunCompactionInterruptError:
             active_input = "Continue from where your previous step paused after context compaction."
@@ -1208,35 +1381,42 @@ async def _run_with_transient_retries(
         except Exception as exc:
             err_msg = failure_text(exc)
             last_error = err_msg
-            is_local_runner_err = isinstance(exc, (ModelBehaviorError, ToolTimeoutError, UserError))
-            if run_ctx.request_logger is not None and not is_local_runner_err:
-                run_ctx.request_logger.log(
-                    agent_id=run_ctx.agent_id,
-                    role=run_ctx.role,
-                    model=model_name,
-                    latency_ms=(time.monotonic() - turn_clock[0]) * 1000.0,
-                    status="error",
-                    error=err_msg,
+            _log_attempt_error(run_ctx, rt, exc, err_msg, turn_clock[0])
+            if is_quota_or_auth_exhausted(exc):
+                should_cont, next_in, reset_attempt = _handle_quota_exhausted(
+                    rt,
+                    exc,
+                    err_msg=err_msg,
+                    agent=agent,
+                    run_ctx=run_ctx,
+                    sqlite_session=sqlite_session,
                 )
+                if should_cont:
+                    active_input = next_in if next_in is not None else active_input
+                    attempt = 1 if reset_attempt else attempt + 1
+                    continue
+                logger.exception("Agent %s failed: %s", run_ctx.agent_name, err_msg)
+                return False, None, False, last_error
+
+            leased_key = (
+                getattr(rt.model_provider, "last_leased_key", None) or rt.last_leased_key[0]
+            )
             retry, policy_retried, next_input = await _attempt_recovery(
                 exc,
                 attempt=attempt,
-                cfg=cfg,
+                cfg=rt.cfg,
                 run_ctx=run_ctx,
                 sqlite_session=sqlite_session,
                 policy_retried=policy_retried,
-                pool=pool,
-                last_leased_key=(
-                    getattr(model_provider, "last_leased_key", None) or last_leased_key[0]
-                ),
-                model_provider=model_provider,
-                model_name=model_name,
+                pool=rt.pool,
+                last_leased_key=leased_key,
+                model_provider=rt.model_provider,
+                model_name=rt.model_name,
                 agent=agent,
                 sandbox_session=sandbox_session,
             )
             if retry:
-                if next_input is not None:
-                    active_input = next_input
+                active_input = next_input if next_input is not None else active_input
                 attempt += 1
                 continue
             logger.exception("Agent %s failed: %s", run_ctx.agent_name, err_msg)
@@ -1363,15 +1543,7 @@ def _prepare_loop_runtime(
     max_turns: int,
     provider: ModelProvider | None,
     key_pool: KeyPoolManager | ProviderKeyPoolRegistry | None,
-) -> tuple[
-    Settings,
-    str,
-    KeyPoolManager,
-    list[str | None],
-    ModelProvider,
-    Any,
-    UsageBudgetHooks,
-]:
+) -> _LoopRuntimeState:
     cfg: Settings = run_ctx.settings or load_settings()
     model_name = (
         run_ctx.model_name
@@ -1379,19 +1551,21 @@ def _prepare_loop_runtime(
         or cfg.llm.model_for_role(run_ctx.role)
         or DEFAULT_MODEL
     )
-    pool = (
-        key_pool.pool_for(model_name)
-        if isinstance(key_pool, ProviderKeyPoolRegistry)
-        else (key_pool or KeyPoolManager(cfg.llm.resolved_api_keys(model_name)))
-    )
+    key_registry: ProviderKeyPoolRegistry | None
+    pool: KeyPoolManager
+    if isinstance(key_pool, ProviderKeyPoolRegistry):
+        key_registry = key_pool
+        pool = key_pool.pool_for(model_name)
+    elif isinstance(key_pool, KeyPoolManager):
+        key_registry = None
+        pool = key_pool
+    else:
+        key_registry = None
+        pool = KeyPoolManager(cfg.llm.resolved_api_keys(model_name))
     last_leased_key: list[str | None] = [None]
-
-    def _lease(_model: str | None) -> str | None:
-        key = pool.lease_key()
-        last_leased_key[0] = key
-        return key
-
-    model_provider = provider or SynapseProvider(cfg, key_provider=_lease)
+    model_provider = provider or SynapseProvider(
+        cfg, key_provider=_make_key_lease(pool, last_leased_key)
+    )
     model_settings = make_model_settings(
         cfg,
         role=run_ctx.role,
@@ -1399,10 +1573,20 @@ def _prepare_loop_runtime(
         session_key=f"{run_ctx.run_id}:{run_ctx.agent_id}",
     )
     run_ctx.extra["_max_turns"] = max_turns
-    if run_ctx.budget_controller is None and cfg.llm.max_budget_usd is not None:
+    if run_ctx.budget_controller is None and (
+        cfg.llm.max_budget_usd is not None
+        or getattr(cfg.llm, "quota_exhausted_policy", "fail") == "pause"
+    ):
         run_ctx.budget_controller = MissionBudgetController(
             max_budget_usd=cfg.llm.max_budget_usd,
-            budget_policy=cfg.llm.budget_policy,
+            budget_policy=(
+                "pause"
+                if (
+                    cfg.llm.max_budget_usd is None
+                    and getattr(cfg.llm, "quota_exhausted_policy", "fail") == "pause"
+                )
+                else cfg.llm.budget_policy
+            ),
         )
     hooks = UsageBudgetHooks(
         run_ctx.budget_controller,
@@ -1410,7 +1594,18 @@ def _prepare_loop_runtime(
         soft_turn_limit=run_ctx.soft_turn_limit,
     )
     _seed_run_context_from_agent(agent, run_ctx)
-    return cfg, model_name, pool, last_leased_key, model_provider, model_settings, hooks
+    return _LoopRuntimeState(
+        cfg=cfg,
+        model_name=model_name,
+        pool=pool,
+        key_registry=key_registry,
+        last_leased_key=last_leased_key,
+        model_provider=model_provider,
+        model_settings=model_settings,
+        hooks=hooks,
+        using_custom_provider=(provider is not None),
+        exhausted_models=_shared_exhausted_models(run_ctx),
+    )
 
 
 def _finalize_loop_result(
@@ -1541,17 +1736,11 @@ async def _execute_cycle_step(
     agent: SandboxAgent[Any],
     current_input: str,
     run_ctx: AgentRunContext,
-    model_provider: ModelProvider,
-    model_settings: Any,
+    rt: _LoopRuntimeState,
     sandbox_session: Any,
     sqlite_session: SQLiteSession | None,
-    cfg: Settings,
     remaining_turns: int,
-    model_name: str,
     call_id_to_name: dict[str, str],
-    pool: KeyPoolManager,
-    last_leased_key: list[str | None],
-    hooks: UsageBudgetHooks | None,
 ) -> tuple[
     Literal["continue", "pause_retry", "done"],
     Literal["completed", "failed", "stopped"] | None,
@@ -1566,17 +1755,11 @@ async def _execute_cycle_step(
             agent=agent,
             current_input=current_input,
             run_ctx=run_ctx,
-            model_provider=model_provider,
-            model_settings=model_settings,
+            rt=rt,
             sandbox_session=sandbox_session,
             sqlite_session=sqlite_session,
-            cfg=cfg,
             max_turns=remaining_turns,
-            model_name=model_name,
             call_id_to_name=call_id_to_name,
-            pool=pool,
-            last_leased_key=last_leased_key,
-            hooks=hooks,
         )
     except BudgetPausedError as paused:
         ok_pause, pause_err, resumed_input = await _resume_after_budget_pause(
@@ -1613,17 +1796,15 @@ async def run_agent_loop(
     require_finish_tool: bool = False,
 ) -> AgentLoopResult:
     """Execute *agent* cleanly with wait/mailbox resume, reasoning/tool events, and retries."""
-    cfg, model_name, pool, last_leased_key, model_provider, model_settings, hooks = (
-        _prepare_loop_runtime(
-            agent,
-            run_ctx,
-            max_turns=max_turns,
-            provider=provider,
-            key_pool=key_pool,
-        )
+    rt = _prepare_loop_runtime(
+        agent,
+        run_ctx,
+        max_turns=max_turns,
+        provider=provider,
+        key_pool=key_pool,
     )
     sandbox_session, spill_token = _bind_spill_scope(session_bundle)
-    _emit_start_lifecycle(run_ctx, model_name)
+    _emit_start_lifecycle(run_ctx, rt.model_name)
 
     call_id_to_name: dict[str, str] = {}
     current_input = initial_input
@@ -1649,17 +1830,11 @@ async def run_agent_loop(
                     agent=agent,
                     current_input=current_input,
                     run_ctx=run_ctx,
-                    model_provider=model_provider,
-                    model_settings=model_settings,
+                    rt=rt,
                     sandbox_session=sandbox_session,
                     sqlite_session=sqlite_session,
-                    cfg=cfg,
                     remaining_turns=remaining_turns,
-                    model_name=model_name,
                     call_id_to_name=call_id_to_name,
-                    pool=pool,
-                    last_leased_key=last_leased_key,
-                    hooks=hooks,
                 )
             )
             if term_reason is not None:

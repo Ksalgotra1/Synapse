@@ -15,6 +15,7 @@ ReasoningSummary = Literal["auto", "concise", "detailed"]
 ApiType = Literal["responses", "chat_completions"]
 NetworkPolicyMode = Literal["scoped", "offline", "open"]
 BudgetPolicy = Literal["stop", "pause"]
+QuotaExhaustedPolicy = Literal["fail", "pause"]
 
 DEFAULT_MAX_TURNS = 500
 
@@ -120,6 +121,10 @@ class LlmSettings(BaseSettings):
     breach_model: str | None = Field(default=None, alias="SYNAPSE_BREACH_MODEL")
     mend_model: str | None = Field(default=None, alias="SYNAPSE_MEND_MODEL")
     gate_model: str | None = Field(default=None, alias="SYNAPSE_GATE_MODEL")
+    fallback_models: Annotated[list[str], NoDecode] = Field(
+        default_factory=list,
+        validation_alias=AliasChoices("SYNAPSE_FALLBACK_MODELS", "LLM_FALLBACK_MODELS"),
+    )
 
     api_type: ApiType | None = Field(
         default=None,
@@ -214,15 +219,24 @@ class LlmSettings(BaseSettings):
         alias="SYNAPSE_MAX_BUDGET_USD",
     )
     budget_policy: BudgetPolicy = Field(default="stop", alias="SYNAPSE_BUDGET_POLICY")
+    quota_exhausted_policy: QuotaExhaustedPolicy = Field(
+        default="fail",
+        alias="SYNAPSE_QUOTA_EXHAUSTED_POLICY",
+    )
 
     @field_validator(
-        "api_type", "reasoning_effort", "reasoning_summary", "budget_policy", mode="before"
+        "api_type",
+        "reasoning_effort",
+        "reasoning_summary",
+        "budget_policy",
+        "quota_exhausted_policy",
+        mode="before",
     )
     @classmethod
     def _normalize_case(cls, value: object) -> object:
         return _lowercase(value)
 
-    @field_validator("api_keys", mode="before")
+    @field_validator("api_keys", "fallback_models", mode="before")
     @classmethod
     def _normalize_api_keys(cls, value: object) -> list[str]:
         return _parse_key_list(value)

@@ -43,6 +43,8 @@ _QUOTA_EXHAUSTED_PATTERNS = (
     "auth_unavailable",
     "billing_hard_limit_reached",
     "exceeded your current quota",
+    "model_cooldown",
+    "all credentials for model",
 )
 _POLICY_TEXT_PATTERNS = (
     "content_policy",
