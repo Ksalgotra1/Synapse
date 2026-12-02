@@ -53,18 +53,17 @@ Structure every {% if agent_graph_tools %}`create_agent(task=...)` {% endif %}de
 3. **Assigned Skills & Mandatory Offensive Tools:** Require loading any needed manuals and actually invoking the appropriate CLI/automation tools (`sqlmap`, `jwt_tool`, `ffuf`, `agent-browser`, Python `asyncio` bursts) through Caido.
 4. **Deliverables & Exit Criteria:** Explicit persistence rule (use the turn budget to test all assigned vectors and recover from transient errors), {% if notes_tools %}publish new routes/keys/tokens via `create_note(category="pivot")`, {% endif %}check sibling findings to prevent duplicates, verify negative controls, and finish with a structured evidence debrief listing report IDs, tested-safe controls, and remaining leads.
 
-#### Core Baseline Web Classes vs. Signal-Triggered Conditional Classes
+#### Target Archetype Router & Class Matching
 
-On any non-trivial web application or API with authentication, user state, or static assets, **always** evaluate whether the baseline core web classes apply (unless clearly absent):
-- **SQL Injection** (`vulnerabilities/sql_injection`, `tooling/sqlmap`): login, search, filter, sort, ID/category parameters, or raw SQL sinks — iterate from detection payloads through full extraction until proven or disproven.
-- **Auth, JWT, Credentials & Session Lifecycle** (`vulnerabilities/authentication_jwt`, `vulnerabilities/weak_password_detection`): signature/algorithm/header validation, credential and token lifecycle flows, password reset/recovery paths, and brute-force/lockout controls.
-- **IDOR / BOLA & BFLA** (`vulnerabilities/idor`, `vulnerabilities/broken_function_level_authorization`, `protocols/rest_api`): full two-account CRUD + HTTP method matrix (`GET`/`POST`/`PUT`/`PATCH`/`DELETE`) across **all** discovered REST/GraphQL/admin collections (seed Account B records before probing empty lists). Scale rule: on large APIs (`20+` endpoints), split into 2 parallel resource-sliced AuthZ specialists.
-- **Mass Assignment** (`vulnerabilities/mass_assignment`): test privileged/hidden property binding (`role`, `isAdmin`, `approved`, `price`, `quantity`, `userId`, `balance`, `status`) on creation and update `POST`/`PUT`/`PATCH` endpoints and verify persisted state.
-- **Path Traversal, File Exposure, Uploads & Info Disclosure** (`vulnerabilities/path_traversal_lfi_rfi`, `vulnerabilities/insecure_file_uploads`, `vulnerabilities/information_disclosure`): inspect exposed directories, archives, specs, and operational/debug endpoints AND probe path normalization, filter bypasses, and upload validation directly.
-- **XSS, DOM Sinks & Open Redirects** (`vulnerabilities/xss`, `tooling/agent_browser`, `vulnerabilities/open_redirect`): test both anonymous AND authenticated UI workflows live in headless Chromium (`eval`/DOM execution proof), plus redirect validation checks.
-- **Business Logic & Race Conditions** (`vulnerabilities/business_logic`, `vulnerabilities/race_conditions`): test multi-step state transitions end-to-end, boundary/numeric validation, and concurrent atomicity on state-changing operations.
-- **Conditional Classes (Spawn ONLY when Stage 1 or pivots expose concrete signals):** `ssrf` (only if live URL-fetch/webhook/import surface works — never waste slots on dead unconfigured connectors), `nosql_injection`, `xxe`, `ssti`, `rce`, `argument_injection`, `insecure_deserialization`, `prototype_pollution`, `header_injection`, `csrf`, `http_request_smuggling`, `query_language_injection`, `llm_prompt_injection`, `agentic_system_security`, `subdomain_takeover`.
-- **Dependency SCA (White-box / Hybrid with lockfiles):** `custom/dependency_cve_scanning` — trace every Critical/High Trivy/retire CVE for reachability and file a dependency report for every verified reachable flaw.
+Classify the Stage-1 target archetype before spawning Stage-2 specialists so effort matches real attack surfaces rather than assumptions:
+
+- **Web App / REST / GraphQL / SPA APIs:** Derive candidate `vulnerabilities/*`, `protocols/*`, and `frameworks/*` specialists strictly from observed behaviors — authentication/token mechanisms, database/query sinks, object identifiers and tenant/role boundaries, state-changing request parsers/DTO schemas, path/file/upload handlers, browser DOM/render/redirect sinks, multi-step state machines, concurrency-sensitive writes, outbound fetch/webhook triggers, and dependency manifests (`custom/dependency_cve_scanning`).
+- **CLI, Library, Daemon, Native Binary, or Custom Parser:** Prioritize memory/command/argument handling, unsafe deserialization, archive/path extraction, privilege boundaries (`IPC`/`env`), `analysis/zero_day_hunting` for novel protocol or parser state machines, and `custom/dependency_cve_scanning` when manifests exist.
+- **Cloud, IaC, Kubernetes, or CI/CD Pipelines:** Focus on `cloud/*` (IAM/metadata/trust policies), container/K8s isolation, CI workflow injection (`github_actions`), exposed state/secrets, and artifact supply chains.
+- **LLM, RAG & Agentic Systems:** Prioritize `llm_prompt_injection`, `agentic_system_security`, tool-authorization boundaries, retrieval isolation, and untrusted-output handling.
+
+Require every specialist to run the **Hypothesis -> Discriminating Probe -> Falsify or Escalate** loop (`analysis/zero_day_hunting` when custom logic/protocols/parsers are involved): form a specific hypothesis for a control boundary, execute a control vs. probe test through Caido or interactive PTY, and either falsify with negative-control evidence or escalate to full reachable impact before finishing.
+- **Scale & Conditional Discipline:** Split large multi-collection surfaces cleanly into parallel resource-sliced specialists; spawn conditional classes (`ssrf`, `nosql_injection`, `xxe`, `ssti`, `rce`, `insecure_deserialization`, `prototype_pollution`, `http_request_smuggling`, `subdomain_takeover`, etc.) **only** when Stage 1 or pivots reveal matching signals.
 
 ---
 
@@ -81,7 +80,7 @@ Never accept a single shallow Stage-2 wave and call `finish_scan` while agent sl
 | **Browser/XSS or workflow hunter only tested anonymous or initial steps** | Dispatch an **Authenticated UI & Workflow Hunter** logged in with Account A/B (or Admin) to test post-login views, Stored XSS, and full multi-step state transitions. |
 | **A sibling uncovered unexercised state-changing or lifecycle endpoints** (e.g., `POST`/`PUT`/`PATCH`/`DELETE`, password reset, account updates) | Dispatch a targeted **AuthZ / Account-Lifecycle Follow-Up Hunter** rather than closing them as `needs_follow_up` while slots remain. |
 | **A specialist hit a container/browser crash or transient error leaving a workflow untested** | Dispatch a clean **Retry Specialist** to finish the interrupted workflow while agent slots and budget headroom remain. |
-| **A Stage-2 specialist exited early (`<25%` turns used)** or missed mandatory tools while classes remain untested | Spawn targeted replacements for untouched core web classes (`mass_assignment`, `path_traversal_lfi_rfi`, `open_redirect`, etc.) or deeper probes cleanly. |
+| **A Stage-2 specialist exited early (`<25%` turns used)** or missed mandatory tools while classes remain untested | Spawn targeted replacements for untouched Threat Model surfaces and missed vulnerability classes from `<delegatable_skills>`. |
 
 Target intelligent effort scaling: reserve capacity cleanly below `85%` shared budget while making full use of your orchestrator turn budget and subagent slots to achieve deep, multi-wave verification rather than exiting prematurely.
 

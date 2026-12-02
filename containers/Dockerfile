@@ -42,11 +42,13 @@ RUN apt-get update && \
         libxml2-dev libcurl4-openssl-dev libssl-dev ca-certificates
 
 ARG HURL_VERSION=8.0.1
+ARG WEBSOCAT_VERSION=1.14.0
 RUN LIBCLANG_DIR="$(dirname "$(find /usr/lib -name 'libclang.so' -o -name 'libclang-*.so*' 2>/dev/null | head -n 1)")" && \
     export LIBCLANG_PATH="${LIBCLANG_DIR}" && \
     cargo install --locked --root /out hurl --version "${HURL_VERSION}" && \
     cargo install --locked --root /out hurlfmt --version "${HURL_VERSION}" && \
-    strip /out/bin/hurl /out/bin/hurlfmt
+    cargo install --locked --root /out websocat --version "${WEBSOCAT_VERSION}" && \
+    strip /out/bin/hurl /out/bin/hurlfmt /out/bin/websocat
 
 # ---------------------------------------------------------------------------
 # Runtime stage
@@ -87,7 +89,7 @@ RUN apt-get update && \
     libcap2-bin \
     gdb \
     libnss3-tools \
-    sqlite3 redis-tools postgresql-client protobuf-compiler dirb \
+    sqlite3 redis-tools redis-server postgresql-client protobuf-compiler dirb \
     libcurl4 \
     chromium fonts-liberation && \
     (apt-get install -y --no-install-recommends libxml2-16 || apt-get install -y --no-install-recommends libxml2)
@@ -128,6 +130,7 @@ WORKDIR /tmp
 COPY --from=gobuilder --chown=pentester:pentester /out/bin/ /home/pentester/go/bin/
 COPY --from=hurlbuilder /out/bin/hurl /usr/local/bin/hurl
 COPY --from=hurlbuilder /out/bin/hurlfmt /usr/local/bin/hurlfmt
+COPY --from=hurlbuilder /out/bin/websocat /usr/local/bin/websocat
 
 RUN nuclei -update-templates
 
@@ -361,7 +364,7 @@ RUN python3 -m venv /app/.venv && \
     /app/.venv/bin/pip install --no-cache-dir \
         caido-sdk-client \
         requests httpx beautifulsoup4 lxml pyjwt cryptography \
-        hypothesis "flask-unsign[wordlist]" websockets aiohttp && \
+        hypothesis "flask-unsign[wordlist]" websockets aiohttp zstandard && \
     /app/.venv/bin/pip install --no-cache-dir -r /home/pentester/tools/jwt_tool/requirements.txt && \
     printf '%s\n' \
         '#!/bin/bash' \
@@ -587,7 +590,7 @@ RUN set -eux; \
     mkdir -p /etc/chromium.d; \
     printf '%s\n' \
         '# Suppress Chromium background component-updater and Gaia profile calls in sandbox' \
-        'export CHROMIUM_FLAGS="$CHROMIUM_FLAGS --disable-dev-shm-usage --disable-component-update --disable-component-extensions-with-background-pages --disable-extensions --component-updater=url-source=http://127.0.0.1:1/update --gaia-url=http://127.0.0.1:1 --disable-features=AutofillServerCommunication,OptimizationHints,OptimizationGuideModelDownloading,MediaRouter,NetworkTimeServiceQuerying,CertificateTransparencyComponentUpdater,Translate,PasswordLeakDetection"' \
+        'export CHROMIUM_FLAGS="$CHROMIUM_FLAGS --proxy-bypass-list=<-loopback> --disable-dev-shm-usage --disable-component-update --disable-component-extensions-with-background-pages --disable-extensions --component-updater=url-source=http://127.0.0.1:1/update --gaia-url=http://127.0.0.1:1 --disable-features=AutofillServerCommunication,OptimizationHints,OptimizationGuideModelDownloading,MediaRouter,NetworkTimeServiceQuerying,CertificateTransparencyComponentUpdater,Translate,PasswordLeakDetection"' \
         > /etc/chromium.d/synapse-offline; \
     chmod 0644 /etc/chromium.d/synapse-offline; \
     sh -n /etc/chromium.d/synapse-offline

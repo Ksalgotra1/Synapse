@@ -3,24 +3,28 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import dataclasses
 import functools
 import json
 import logging
 import re
 import time
+from collections.abc import Mapping
 from dataclasses import is_dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlsplit
 from weakref import WeakKeyDictionary
 
+import httpx as httpx_mod
 from agents import RunContextWrapper, function_tool
 from caido_sdk_client import BaseError
 
 from synapse.runtime.caido_handle import CaidoBootstrapHandle
 from synapse.runtime.egress_policy import EgressPolicy, check_request_path
 from synapse.tools.nullish import clean_optional
+from synapse.tools.output_store import bound_and_store
 from synapse.tools.proxy import caido_api
 from synapse.tools.proxy.caido_api import (
     RequestPart,
@@ -78,7 +82,132 @@ async def _call[T](client: Client, fn: Callable[[Client], Awaitable[T]]) -> T:
 
 
 _REQUEST_EXISTS_QUERY = "query RequestExists($id: ID!) { request(id: $id) { id } }"
+_REQUEST_EVIDENCE_QUERY = (
+    "query InspectRequestEvidence($id: ID!) { "
+    "request(id: $id) { id host port method path query isTls raw response { statusCode raw } } }"
+)
 _REQUEST_EXISTS_ATTEMPTS = 2
+_MAX_ARCHIVE_RAW_CHARS = 16_384
+
+
+def _decode_raw_bytes(raw_val: Any) -> bytes:
+    if raw_val is None:
+        return b""
+    if isinstance(raw_val, bytes | bytearray):
+        return bytes(raw_val)
+    if isinstance(raw_val, str):
+        if (
+            raw_val.startswith(
+                ("HTTP/", "GET ", "POST ", "PUT ", "PATCH ", "DELETE ", "OPTIONS ", "HEAD ")
+            )
+            or "\r\n" in raw_val
+            or "\n" in raw_val
+        ):
+            return raw_val.encode("utf-8", errors="replace")
+        try:
+            return base64.b64decode(raw_val, validate=True)
+        except Exception:  # noqa: BLE001
+            return raw_val.encode("utf-8", errors="replace")
+    return str(raw_val).encode("utf-8", errors="replace")
+
+
+async def _fetch_request_evidence(client: Client, request_id: str) -> dict[str, Any] | None:
+    data = await client.graphql.query(_REQUEST_EVIDENCE_QUERY, {"id": request_id})
+    return dict(data) if isinstance(data, Mapping) else None
+
+
+def _extract_egress_header(parsed_resp: Mapping[str, Any] | None) -> str:
+    if not parsed_resp or not isinstance(parsed_resp.get("headers"), Mapping):
+        return ""
+    for hk, hv in parsed_resp["headers"].items():
+        if str(hk).lower() == "x-synapse-egress":
+            return str(hv).strip().lower()
+    return ""
+
+
+async def _query_request_with_retries(client: Client, request_id: str) -> dict[str, Any] | None:
+    for attempt in range(1, _REQUEST_EXISTS_ATTEMPTS + 1):
+        try:
+            return await _call(
+                client,
+                functools.partial(_fetch_request_evidence, request_id=request_id),
+            )
+        except Exception:
+            if attempt == _REQUEST_EXISTS_ATTEMPTS:
+                raise
+    return None
+
+
+def _evaluate_request_evidence_node(
+    request_id: str,
+    req_node: Mapping[str, Any],
+) -> tuple[bool, dict[str, Any] | None, str | None]:
+    if "response" not in req_node:
+        return True, None, None
+    resp_node = req_node.get("response")
+    if resp_node is None:
+        return False, None, (
+            "has no captured HTTP response in Caido (request failed or never completed)"
+        )
+
+    resp_map = resp_node if isinstance(resp_node, Mapping) else {}
+    status_code = resp_map.get("statusCode")
+    raw_resp_bytes = _decode_raw_bytes(resp_map.get("raw"))
+    parsed_resp = caido_api.parse_raw_response(raw_resp_bytes) if raw_resp_bytes else None
+    egress_hdr = _extract_egress_header(parsed_resp)
+    if egress_hdr == "blocked":
+        return False, None, "was blocked by SYNAPSE egress policy (X-Synapse-Egress: blocked)"
+    if status_code == 502 and egress_hdr == "upstream-error":
+        return False, None, (
+            "is a synthetic Caido/egress 502 upstream error, not a target response"
+        )
+
+    req_raw_text = _decode_raw_bytes(req_node.get("raw")).decode("utf-8", errors="replace")
+    resp_raw_text = raw_resp_bytes.decode("utf-8", errors="replace")
+    record = {
+        "request_id": str(req_node.get("id") or request_id),
+        "host": req_node.get("host"),
+        "port": req_node.get("port"),
+        "method": req_node.get("method"),
+        "path": req_node.get("path"),
+        "query": req_node.get("query"),
+        "is_tls": req_node.get("isTls"),
+        "status_code": status_code,
+        "request_raw": req_raw_text[:_MAX_ARCHIVE_RAW_CHARS],
+        "response_raw": resp_raw_text[:_MAX_ARCHIVE_RAW_CHARS],
+    }
+    return True, record, None
+
+
+async def inspect_request_evidence(
+    ctx: RunContextWrapper[Any],
+    request_ids: list[str],
+) -> tuple[set[str], list[dict[str, Any]], dict[str, str]]:
+    """Verify request IDs exist, reject blocked/empty/502 exchanges, and build archival payloads."""
+    if not request_ids:
+        return set(), [], {}
+
+    client = await _ctx_client(ctx)
+    if client is None:
+        raise RuntimeError("Caido client is not available")
+
+    found: set[str] = set()
+    archived: list[dict[str, Any]] = []
+    rejected: dict[str, str] = {}
+    for request_id in request_ids:
+        data = await _query_request_with_retries(client, request_id)
+        req_node = data.get("request") if isinstance(data, Mapping) else None
+        if not isinstance(req_node, Mapping):
+            continue
+        ok, record, reason = _evaluate_request_evidence_node(request_id, req_node)
+        if reason is not None:
+            rejected[request_id] = reason
+            continue
+        if ok:
+            found.add(request_id)
+            if record is not None:
+                archived.append(record)
+    return found, archived, rejected
 
 
 async def _request_exists(client: Client, request_id: str) -> bool:
@@ -154,11 +283,32 @@ def _err(name: str, exc: Exception) -> str:
     )
 
 
+_GRAPHQL_OP_RE = re.compile(
+    r"(?:operationName[\"']?\s*[:=]\s*[\"']?([A-Za-z_][A-Za-z0-9_]*)"
+    r"|(?:query|mutation|subscription)\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:\(|\{))"
+)
+
+
+def _extract_graphql_op_name(path: str | None, *sources: str | None) -> str | None:
+    if "graphql" not in str(path or "").lower():
+        return None
+    for src in sources:
+        raw = str(src or "")
+        if not raw:
+            continue
+        match = _GRAPHQL_OP_RE.search(raw)
+        if match is not None:
+            op = match.group(1) or match.group(2)
+            if op:
+                return op
+    return None
+
+
 @function_tool(timeout=120)
 async def list_requests(
     ctx: RunContextWrapper[Any],
     httpql_filter: str | None = None,
-    first: int = 50,
+    first: int = 25,
     after: str | None = None,
     sort_by: SortBy = "timestamp",
     sort_order: SortOrder = "desc",
@@ -201,24 +351,27 @@ async def list_requests(
                 }
                 if resp.roundtrip_time:
                     response_payload["roundtrip_ms"] = resp.roundtrip_time
+            req_entry: dict[str, Any] = {
+                "id": req.id,
+                "host": req.host,
+                "port": req.port,
+                "method": req.method,
+                "path": req.path,
+                "query": req.query,
+                "is_tls": req.is_tls,
+                "created_at": req.created_at.isoformat(),
+            }
+            gql_op = _extract_graphql_op_name(req.path, req.query)
+            if gql_op:
+                req_entry["graphql_operation"] = gql_op
             entries.append(
                 {
-                    "cursor": edge.cursor,
-                    "request": {
-                        "id": req.id,
-                        "host": req.host,
-                        "port": req.port,
-                        "method": req.method,
-                        "path": req.path,
-                        "query": req.query,
-                        "is_tls": req.is_tls,
-                        "created_at": req.created_at.isoformat(),
-                    },
+                    "request": req_entry,
                     "response": response_payload,
                 },
             )
 
-        return json.dumps(
+        serialized = json.dumps(
             {
                 "success": True,
                 "entries": entries,
@@ -232,6 +385,7 @@ async def list_requests(
             ensure_ascii=False,
             default=str,
         )
+        return await bound_and_store(serialized, max_lines=400, max_bytes=24_576)
     except Exception as exc:  # noqa: BLE001
         return _err("list_requests", exc)
 
@@ -278,20 +432,21 @@ async def view_request(
                 ensure_ascii=False,
                 default=str,
             )
-        content = raw_bytes.decode("utf-8", errors="replace")
+        if part == "response":
+            content, decoded_steps = caido_api.decode_raw_http_response_text(raw_bytes)
+        else:
+            content, decoded_steps = raw_bytes.decode("utf-8", errors="replace"), []
 
         if search_pattern:
-            return json.dumps(
-                _format_search_hits(content, search_pattern),
-                ensure_ascii=False,
-                default=str,
-            )
+            res = _format_search_hits(content, search_pattern)
+            if decoded_steps and isinstance(res, dict):
+                res["decoded_from"] = decoded_steps
+            return json.dumps(res, ensure_ascii=False, default=str)
 
-        return json.dumps(
-            _format_text_page(content, page=page, page_size=page_size),
-            ensure_ascii=False,
-            default=str,
-        )
+        page_res = _format_text_page(content, page=page, page_size=page_size)
+        if decoded_steps:
+            page_res["decoded_from"] = decoded_steps
+        return json.dumps(page_res, ensure_ascii=False, default=str)
     except Exception as exc:  # noqa: BLE001
         return _err("view_request", exc)
 
@@ -339,13 +494,21 @@ def _format_search_hits(content: str, pattern: str) -> dict[str, Any]:
         if len(hits) >= 20:
             break
 
-    return {
+    result: dict[str, Any] = {
         "success": True,
         "hits": hits,
         "total_hits": len(hits),
+        "scanned_chars": len(scanned),
+        "total_chars": len(content),
         "truncated": truncated,
         "timed_out": timed_out,
     }
+    if truncated:
+        result["warning"] = (
+            f"Search scanned first {len(scanned)} of {len(content)} characters; "
+            "paginate via page/page_size or save full payload via repeat_request."
+        )
+    return result
 
 
 def _format_text_page(content: str, *, page: int, page_size: int) -> dict[str, Any]:
@@ -393,13 +556,19 @@ async def repeat_request(
     raw_max_rps = getattr(getattr(settings_obj, "runtime", None), "max_rps", None)
     max_rps = float(raw_max_rps) if (raw_max_rps is not None and float(raw_max_rps) > 0) else None
 
-    async def _do(client: Client) -> dict[str, Any] | None:
-        result = await caido_api.get_request_with_client(client, request_id, part="request")
-        if result is None or result.request.raw is None:
-            return None
-        original = result.request
-        raw_str = result.request.raw.decode("utf-8", errors="replace")
-        components = caido_api.parse_raw_request(raw_str)
+    async def _fetch_orig(c: Client) -> Any:
+        return await caido_api.get_request_with_client(c, request_id, part="request")
+
+    try:
+        orig_res = await _call(client, _fetch_orig)
+        if orig_res is None or orig_res.request.raw is None:
+            return json.dumps(
+                {"success": False, "error": f"Request {request_id} not found"},
+                ensure_ascii=False,
+                default=str,
+            )
+        original = orig_res.request
+        components = caido_api.parse_raw_request_bytes(orig_res.request.raw)
         full_url = caido_api.full_url_from_components(original, components, mods)
         modified = caido_api.apply_modifications(components, mods, full_url)
         if excluded_paths:
@@ -409,41 +578,60 @@ async def repeat_request(
                 EgressPolicy(excluded_paths=excluded_paths),
             )
             if not allowed_path:
-                raise PermissionError(f"Blocked by mission excluded_paths guardrail: {path_reason}")
+                return _err(
+                    "repeat_request",
+                    PermissionError(f"Blocked by mission excluded_paths guardrail: {path_reason}"),
+                )
+
+        # Release _caido_call_lock during RPS sleep so concurrent BREACH agents aren't stalled.
         await caido_api.pace_request_async(str(modified["url"]), max_rps=max_rps)
         connection, raw = caido_api.build_raw_request(
             method=modified["method"],
             url=modified["url"],
             headers=modified["headers"],
+            body_bytes=modified.get("body_bytes"),
             body=modified["body"],
+            raw_framing=bool(modified.get("raw_framing", False)),
         )
-        replay = await caido_api.replay_send_raw(client, raw=raw, connection=connection)
+        replay = await _call(
+            client,
+            lambda c: caido_api.replay_send_raw(c, raw=raw, connection=connection),
+        )
         if isinstance(replay, dict):
             replay["effective_method"] = modified["method"]
             replay["effective_url"] = modified["url"]
-        return replay
-
-    try:
-        replay = await _call(client, _do)
-        if replay is None:
-            return json.dumps(
-                {"success": False, "error": f"Request {request_id} not found"},
-                ensure_ascii=False,
-                default=str,
-            )
-        return _format_replay_tool_result(replay)
+        return await _format_and_spill_replay_tool_result(replay)
     except Exception as exc:  # noqa: BLE001
         return _err("repeat_request", exc)
 
 
+async def _format_and_spill_replay_tool_result(replay: dict[str, Any]) -> str:
+    full_response = caido_api.parse_raw_response(replay.get("response_raw"), max_body_chars=None)
+    if full_response is not None:
+        raw_body = str(full_response.get("body") or "")
+        if len(raw_body) > 8192:
+            bounded_body = await bound_and_store(raw_body, max_lines=200, max_bytes=8192)
+            full_response["body"] = bounded_body
+            full_response["body_truncated"] = True
+    return _serialize_replay_payload(replay, full_response)
+
+
 def _format_replay_tool_result(replay: dict[str, Any]) -> str:
-    response = caido_api.parse_raw_response(replay.get("response_raw"))
+    return _serialize_replay_payload(
+        replay, caido_api.parse_raw_response(replay.get("response_raw"))
+    )
+
+
+def _serialize_replay_payload(
+    replay: dict[str, Any],
+    parsed_response: dict[str, Any] | None,
+) -> str:
     payload: dict[str, Any] = {
         "success": replay["status"] == "DONE",
         "status": replay["status"],
         "session_id": replay["session_id"],
         "elapsed_ms": replay["elapsed_ms"],
-        "response": response,
+        "response": parsed_response,
     }
     if replay.get("effective_method"):
         payload["effective_method"] = replay["effective_method"]
@@ -500,6 +688,13 @@ async def view_sitemap_entry(
             client,
             lambda client: caido_api.view_sitemap_entry_with_client(client, entry_id),
         )
+        entry_obj = payload.get("entry") if isinstance(payload, dict) else None
+        if isinstance(entry_obj, dict):
+            req_obj = entry_obj.get("request")
+            if isinstance(req_obj, dict):
+                gql_op = _extract_graphql_op_name(req_obj.get("path"), req_obj.get("query"))
+                if gql_op:
+                    req_obj["graphql_operation"] = gql_op
         return json.dumps(payload, ensure_ascii=False, default=str)
     except Exception as exc:  # noqa: BLE001
         return _err("view_sitemap_entry", exc)
@@ -602,10 +797,135 @@ async def scope_rules(
         return _err("scope_rules", exc)
 
 
+async def _lookup_recent_caido_request_id(
+    ctx: RunContextWrapper[Any],
+    *,
+    method: str,
+    target_path: str,
+) -> str | None:
+    client = await _ctx_client(ctx)
+    if client is None or not hasattr(client, "request"):
+        return None
+    try:
+        conn = await _call(
+            client,
+            lambda c: caido_api.list_requests_with_client(
+                c, first=5, sort_by="timestamp", sort_order="desc"
+            ),
+        )
+        for edge in getattr(conn, "edges", ()) or ():
+            node_req = getattr(getattr(edge, "node", None), "request", None)
+            if node_req is None:
+                continue
+            if (
+                str(getattr(node_req, "method", "")).upper() == method.upper()
+                and str(getattr(node_req, "path", "")) == target_path
+            ):
+                return str(node_req.id)
+    except Exception:  # noqa: BLE001
+        return None
+    return None
+
+
+@function_tool(timeout=60, strict_mode=False)
+async def send_request(
+    ctx: RunContextWrapper[Any],
+    url: str,
+    method: str = "GET",
+    headers: dict[str, str] | None = None,
+    body: str | None = None,
+    json_body: dict[str, Any] | list[Any] | None = None,
+    follow_redirects: bool = False,
+    timeout_seconds: float = 20.0,
+) -> str:
+    """Send an active HTTP probe through Caido (enforcing egress and excluded_paths guardrails)."""
+    norm_method = str(method or "GET").strip().upper() or "GET"
+    clean_url = str(url or "").strip()
+    parsed = urlsplit(clean_url)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        return json.dumps(
+            {"success": False, "error": f"Invalid HTTP(S) URL: {url!r}"},
+            ensure_ascii=False,
+        )
+
+    inner: dict[str, Any] = ctx.context if isinstance(ctx.context, dict) else {}
+    egress_policy: EgressPolicy | None = inner.get("egress_policy")
+    if egress_policy is not None:
+        allowed, reason = check_request_path(norm_method, clean_url, policy=egress_policy)
+        if not allowed:
+            return json.dumps(
+                {"success": False, "error": f"Blocked by mission policy: {reason}"},
+                ensure_ascii=False,
+            )
+    allowed_ex, ex_reason = caido_api.check_excluded_path(norm_method, clean_url)
+    if not allowed_ex:
+        return json.dumps(
+            {"success": False, "error": f"Blocked by excluded_paths: {ex_reason}"},
+            ensure_ascii=False,
+        )
+
+    req_kwargs: dict[str, Any] = {"headers": dict(headers or {})}
+    if json_body is not None:
+        req_kwargs["json"] = json_body
+    elif body is not None:
+        req_kwargs["content"] = body
+
+    transport = inner.get("http_transport")
+    try:
+        if transport is not None:
+            async_client = httpx_mod.AsyncClient(
+                transport=transport,
+                timeout=timeout_seconds,
+                follow_redirects=follow_redirects,
+            )
+        elif inner.get("caido_client") is not None:
+            async_client = caido_api.make_async_http_client(
+                timeout=timeout_seconds,
+                follow_redirects=follow_redirects,
+            )
+        else:
+            async_client = httpx_mod.AsyncClient(
+                trust_env=False,
+                timeout=timeout_seconds,
+                follow_redirects=follow_redirects,
+            )
+
+        async with async_client:
+            resp = await async_client.request(norm_method, clean_url, **req_kwargs)
+    except Exception as exc:  # noqa: BLE001
+        return _err("send_request", exc)
+
+    req_path = parsed.path or "/"
+    if parsed.query:
+        req_path = f"{req_path}?{parsed.query}"
+    matched_id = await _lookup_recent_caido_request_id(
+        ctx, method=norm_method, target_path=req_path
+    )
+    payload: dict[str, Any] = {
+        "success": True,
+        "status_code": resp.status_code,
+        "url": str(resp.url),
+        "headers": dict(resp.headers),
+        "body": resp.text,
+    }
+    if matched_id is not None:
+        payload["request_id"] = matched_id
+    serialized = json.dumps(payload, ensure_ascii=False, default=str)
+    return await bound_and_store(serialized, max_lines=300, max_bytes=24_576)
+
+
+READONLY_PROXY_TOOLS = [
+    list_requests,
+    view_request,
+    list_sitemap,
+    view_sitemap_entry,
+]
+
 PROXY_TOOLS = [
     list_requests,
     view_request,
     repeat_request,
+    send_request,
     list_sitemap,
     view_sitemap_entry,
     scope_rules,

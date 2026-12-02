@@ -14,6 +14,7 @@ from agents import ModelSettings
 from agents.models.interface import ModelTracing
 from litellm.exceptions import BadRequestError, ContextWindowExceededError
 from openai.types.responses import ResponseOutputMessage, ResponseOutputText
+from openai.types.shared import Reasoning
 
 from synapse.llm.context_budget import context_window, count_tokens, output_limit
 from synapse.llm.pricing import extract_provider_reported_cost, streamed_provider_costs
@@ -37,7 +38,9 @@ _CHECKPOINT_CLOSE = "</conversation-checkpoint>"
 _LIVE_STATE_RE = re.compile(r"<live-mission-state>.*?</live-mission-state>", re.DOTALL)
 _ANALYSIS_BLOCK_RE = re.compile(r"<analysis>.*?</analysis>", re.DOTALL | re.IGNORECASE)
 _SUMMARY_BLOCK_RE = re.compile(r"<summary>(.*?)</summary>", re.DOTALL | re.IGNORECASE)
-_SPILL_PATH_RE = re.compile(r"(/workspace/\.synapse-tool-output/[A-Za-z0-9._-]+\.txt)")
+_SPILL_PATH_RE = re.compile(
+    r"(/(?:tmp/synapse-tool-output|workspace/\.synapse-tool-output)/[A-Za-z0-9._-]+\.txt)"
+)
 
 _TOOL_SERIALIZE_MAX_CHARS = 2_400
 _HEAD_TRUNCATED_MARKER = "\n\n[... older conversation omitted to fit summary request ...]\n\n"
@@ -138,7 +141,7 @@ agent conversation so it fits the model context window with zero loss of critica
 Security engagements fail when findings, credentials, endpoints, Caido request IDs, or \
 verification traces are blurred. Be EXHAUSTIVE and FACTUAL: copy URLs, endpoints, parameters, \
 file paths, symbol names, Caido request IDs (`req-...` / numeric IDs), payloads, credentials, \
-cookies, tokens, hashes, software versions, exit codes, and `/workspace/.synapse-tool-output/...` \
+cookies, tokens, hashes, software versions, exit codes, and `/tmp/synapse-tool-output/...` \
 paths VERBATIM. Never invent results or repeat failed dead ends.
 
 First, think carefully inside a private `<analysis>...</analysis>` scratchpad (this tag will \
@@ -154,11 +157,14 @@ failed payloads, file edits/checks, spill files, and immediate next move.
 Goal, in-scope targets, mounted workspace paths, and active constraints.
 
 ## Vulnerabilities & Findings (with Caido Request IDs)
-One bullet per DISTINCT finding or candidate: severity/CWE, exact endpoint/file:line, payload, \
-Caido request IDs, and confirmation status. Write "(none)" only if truly none.
+One bullet per DISTINCT finding, candidate, or compositional primitive (e.g., SSRF, info \
+disclosure, arbitrary file read, weak token minting): severity/CWE, exact endpoint/file:line, \
+payload, Caido request IDs, candidate chains, and confirmation status. Write "(none)" only if \
+truly none.
 
 ## Credentials, Sessions & Tokens
-Exact usernames, passwords, API keys, cookies, JWTs, headers, and accounts provisioned.
+Exact usernames, passwords, API keys, cookies, JWTs, headers, provisioned accounts, and \
+step-by-step re-authentication recipes so expired sessions can be refreshed.
 
 ## System, Routes & Recon Map
 Architecture, frameworks, discovered endpoints/parameters, auth flows, and unprobed surfaces.
@@ -169,15 +175,16 @@ Architecture, frameworks, discovered endpoints/parameters, auth flows, and unpro
 - Blocked: external blockers, failing dependencies, or missing setup.
 
 ## Failed Attempts & Dead Ends
-Approaches already tried that failed (WAF rules, invalid payloads, non-vulnerable paths) \
-so they are never repeated.
+Falsified hypotheses, negative controls, WAF rules, invalid payloads, non-vulnerable paths, and \
+WHY each failed so they are never repeated.
 
 ## Modified Files, Patches & Verification Checks
 Files edited (especially scratch worktree paths), tests/linters/typecheckers run, exit codes, \
 and provenance hashes.
 
 ## Spill Files & Artifacts
-Important `/workspace/.synapse-tool-output/...` or `/tmp/...` files and what each holds.
+Important `/tmp/synapse-tool-output/...`, `<run_dir>/evidence/...`, or `/tmp/...` files and \
+what each holds.
 
 ## Next Concrete Step
 Exact immediate action to resume without re-exploring from scratch.
@@ -642,7 +649,7 @@ def _format_anchor_findings_and_todos(
             f"- {f.get('report_id')}: [{f.get('severity')}] {f.get('title')} "
             f"(cwe={f.get('cwe') or '-'}, reqs={len(f.get('http_exchange_ids') or [])}, "
             f"gate_approved={bool(f.get('gate_approved'))})"
-            for f in report_state.list_findings()[:25]
+            for f in report_state.list_findings()[:50]
         ]
         if lines:
             out.append("Filed Findings:\n" + "\n".join(lines))
@@ -660,6 +667,49 @@ def _format_anchor_findings_and_todos(
     return out
 
 
+def _format_anchor_notes(notes_store: Any) -> str | None:
+    notes = notes_store.list_notes() if notes_store is not None else []
+    if not notes:
+        return None
+    pinned_cats = {"environment", "credential"}
+    pinned = [n for n in notes if str(n.get("category") or "").lower() in pinned_cats]
+    pinned_ids = {str(n.get("note_id") or "") for n in pinned}
+    others = [n for n in notes if str(n.get("note_id") or "") not in pinned_ids][:15]
+    selected = [*pinned, *others]
+    return "Shared Notes:\n" + "\n".join(
+        f"- {n.get('note_id')} ({n.get('category')}): {n.get('title')}" for n in selected
+    )
+
+
+def _format_anchor_coverage(coverage_store: Any) -> str | None:
+    entries = coverage_store.list_entries() if coverage_store is not None else []
+    if not entries:
+        return None
+    follow_ups = [c for c in entries if c.get("outcome") == "needs_follow_up"]
+    follow_ids = {str(c.get("coverage_id") or "") for c in follow_ups}
+    others = [c for c in entries if str(c.get("coverage_id") or "") not in follow_ids][:20]
+    selected = [*follow_ups, *others]
+    return "Coverage Ledger:\n" + "\n".join(
+        f"- {c.get('coverage_id')} [{c.get('outcome')}]: {c.get('surface')}" for c in selected
+    )
+
+
+def _format_anchor_principals(auth_vault_store: Any) -> str | None:
+    list_fn = getattr(auth_vault_store, "list_masked", None)
+    if not callable(list_fn):
+        return None
+    principals = list_fn()
+    if not principals:
+        return None
+    lines: list[str] = []
+    for p in principals[:15]:
+        meta = p.get("metadata") or {}
+        meta_bits = ", ".join(f"{k}={v}" for k, v in sorted(meta.items())[:4])
+        suffix = f" ({meta_bits})" if meta_bits else ""
+        lines.append(f"- {p.get('name')} [role={p.get('role_label')}]{suffix}")
+    return "Registered Principals (secrets masked):\n" + "\n".join(lines)
+
+
 def build_blackboard_anchor(
     *,
     role: str = "BREACH",
@@ -669,26 +719,23 @@ def build_blackboard_anchor(
     todos_store: Any = None,
     notes_store: Any = None,
     threat_model_store: Any = None,
+    auth_vault_store: Any = None,
     coordinator: Any = None,
+    instruction: str | None = None,
+    diff_scope: str | None = None,
 ) -> str:
     """Render deterministic ground-truth blackboard state immune to summary omission."""
     sections = _format_anchor_findings_and_todos(report_state, todos_store, agent_id)
-    if coverage_store is not None and (entries := coverage_store.list_entries()):
-        sections.append(
-            "Coverage Ledger:\n"
-            + "\n".join(
-                f"- {c.get('coverage_id')} [{c.get('outcome')}]: {c.get('surface')}"
-                for c in entries[:20]
-            )
-        )
-    if notes_store is not None and (notes := notes_store.list_notes()):
-        sections.append(
-            "Shared Notes:\n"
-            + "\n".join(
-                f"- {n.get('note_id')} ({n.get('category')}): {n.get('title')}"
-                for n in notes[:15]
-            )
-        )
+    if instruction and str(instruction).strip():
+        sections.append(f"Mission Operator Instruction:\n{str(instruction).strip()}")
+    if diff_scope and str(diff_scope).strip():
+        sections.append(f"Diff Scope Constraint:\n{str(diff_scope).strip()}")
+    if (cov_block := _format_anchor_coverage(coverage_store)) is not None:
+        sections.append(cov_block)
+    if (notes_block := _format_anchor_notes(notes_store)) is not None:
+        sections.append(notes_block)
+    if (principals_block := _format_anchor_principals(auth_vault_store)) is not None:
+        sections.append(principals_block)
     if threat_model_store is not None and (models := threat_model_store.all_models()):
         sections.append("Threat Models: " + ", ".join(sorted(models.keys())[:10]))
     if role == "CORE" and coordinator is not None:
@@ -748,18 +795,35 @@ async def _run_llm_summary(
 
     try:
         model_obj = provider.get_model(summary_model)
-        response = await model_obj.get_response(
-            system_instructions=None,
-            input=prompt,
-            model_settings=ModelSettings(max_tokens=out_cap),
-            tools=[],
-            output_schema=None,
-            handoffs=[],
-            tracing=ModelTracing.DISABLED,
-            previous_response_id=None,
-            conversation_id=None,
-            prompt=None,
-        )
+        try:
+            response = await model_obj.get_response(
+                system_instructions=None,
+                input=prompt,
+                model_settings=ModelSettings(
+                    max_tokens=out_cap,
+                    reasoning=Reasoning(effort="low"),
+                ),
+                tools=[],
+                output_schema=None,
+                handoffs=[],
+                tracing=ModelTracing.DISABLED,
+                previous_response_id=None,
+                conversation_id=None,
+                prompt=None,
+            )
+        except (BadRequestError, TypeError):
+            response = await model_obj.get_response(
+                system_instructions=None,
+                input=prompt,
+                model_settings=ModelSettings(max_tokens=out_cap),
+                tools=[],
+                output_schema=None,
+                handoffs=[],
+                tracing=ModelTracing.DISABLED,
+                previous_response_id=None,
+                conversation_id=None,
+                prompt=None,
+            )
     except Exception:
         logger.warning("Tier-2 compaction LLM summary failed for %s", summary_model, exc_info=True)
         return None
@@ -768,21 +832,30 @@ async def _run_llm_summary(
     if usage is not None:
         in_tok = int(getattr(usage, "input_tokens", 0) or 0)
         out_tok = int(getattr(usage, "output_tokens", 0) or 0)
+        in_details = getattr(usage, "input_tokens_details", None)
+        cached_tok = int(getattr(in_details, "cached_tokens", 0) or 0) if in_details else 0
+        cache_write_tok = (
+            int(getattr(in_details, "cache_write_tokens", 0) or 0) if in_details else 0
+        )
+        out_details = getattr(usage, "output_tokens_details", None)
+        reason_tok = int(getattr(out_details, "reasoning_tokens", 0) or 0) if out_details else 0
         observed_cost = extract_provider_reported_cost(
             response
         ) or streamed_provider_costs.take(
             getattr(response, "response_id", None) or getattr(response, "id", None)
         )
-        cost = (
-            ledger.record(
+        if ledger is not None:
+            cost, pricing_src = ledger.record_with_source(
                 model=summary_model,
                 input_tokens=in_tok,
+                cached_input_tokens=cached_tok,
+                cache_write_tokens=cache_write_tok,
                 output_tokens=out_tok,
+                reasoning_tokens=reason_tok,
                 observed_cost_usd=observed_cost,
             )
-            if ledger is not None
-            else (observed_cost or 0.0)
-        )
+        else:
+            cost, pricing_src = (observed_cost or 0.0), ("provider" if observed_cost else "unknown")
         if request_logger is not None:
             request_logger.log(
                 agent_id=agent_id or "compaction",
@@ -791,8 +864,12 @@ async def _run_llm_summary(
                 latency_ms=0.0,
                 status="compaction",
                 input_tokens=in_tok,
+                cached_input_tokens=cached_tok,
+                cache_write_tokens=cache_write_tok,
                 output_tokens=out_tok,
+                reasoning_tokens=reason_tok,
                 cost_usd=cost,
+                pricing_source=pricing_src,
             )
 
     summary = _strip_analysis_and_unwrap(_extract_model_response_text(response))
@@ -896,7 +973,9 @@ def _compute_budget(
     instructions: str,
     tools_text: str,
 ) -> tuple[int, int]:
-    window = context_window(model, fallback=context_settings.fallback_context_tokens)
+    raw_window = context_window(model, fallback=context_settings.fallback_context_tokens)
+    eff_cap = int(getattr(context_settings, "effective_context_window", 0) or 0)
+    window = min(raw_window, eff_cap) if eff_cap > 0 else raw_window
     out_reserve = min(output_limit(model), 20_000, max(1, window // 4))
     reserve = max(context_settings.compact_buffer_tokens, out_reserve)
     usable = max(context_settings.keep_tokens, window - reserve)
@@ -934,28 +1013,44 @@ async def _commit_compaction(
     return rewritten
 
 
+def _attach_anchor_to_fallback(
+    items: list[dict[str, Any]], blackboard_anchor: str
+) -> list[dict[str, Any]]:
+    anchor = blackboard_anchor.strip()
+    if not anchor:
+        return items
+    if any("<live-mission-state>" in _serialize_item(it) for it in items):
+        return items
+    anchor_item = {"role": "user", "content": anchor}
+    if len(items) >= 2 and items[0].get("role") == "user":
+        return [items[0], anchor_item, *items[1:]]
+    return [anchor_item, *items]
+
+
 def _deterministic_fallback_items(
     working_items: Sequence[Any],
     *,
     keep_tokens: int,
     force: bool,
     masked: int,
+    blackboard_anchor: str = "",
 ) -> tuple[list[dict[str, Any]] | None, int]:
     det = compact_input_items(working_items, keep_tokens=keep_tokens, force=force)
     if len(det) < len(working_items):
-        return det, 1 if masked > 0 else 0
+        return _attach_anchor_to_fallback(det, blackboard_anchor), 1 if masked > 0 else 0
     if masked > 0:
         fallback = [
             dict(it) if isinstance(it, Mapping) else {"content": str(it)}
             for it in working_items
         ]
-        return fallback, 1
+        return _attach_anchor_to_fallback(fallback, blackboard_anchor), 1
     return None, 0
 
 
 async def _select_tier2_or_fallback(
-    working_items: Sequence[Any],
+    original_items: Sequence[Any],
     *,
+    tier1_items: Sequence[Any] | None = None,
     masked: int,
     force: bool,
     context_settings: ContextSettings,
@@ -975,7 +1070,7 @@ async def _select_tier2_or_fallback(
     )
     if provider is not None and summary_model and not tripped:
         compacted = await _try_tier2_llm_checkpoint(
-            working_items,
+            original_items,
             provider=provider,
             summary_model=summary_model,
             model=model,
@@ -992,13 +1087,15 @@ async def _select_tier2_or_fallback(
             return compacted, 2
 
     if provider is not None and not force:
-        return (working_items, 1) if masked > 0 else (None, 0)
+        fallback_t1 = tier1_items if tier1_items is not None else original_items
+        return (fallback_t1, 1) if masked > 0 else (None, 0)
 
     return _deterministic_fallback_items(
-        working_items,
+        tier1_items if (tier1_items is not None and masked > 0) else original_items,
         keep_tokens=context_settings.keep_tokens,
         force=force,
         masked=masked,
+        blackboard_anchor=blackboard_anchor,
     )
 
 
@@ -1022,6 +1119,7 @@ async def _run_compaction_tiers(
     on_compacted: Callable[[dict[str, Any]], None] | None,
     spill_writer: Callable[[str, str], Awaitable[str | None]] | None,
 ) -> bool:
+    original_items: list[Any] = list(items)
     working_items: list[Any] = list(items)
     masked = 0
     if context_settings.microcompact_enabled:
@@ -1052,8 +1150,10 @@ async def _run_compaction_tiers(
     if not force and used_tokens <= usable_budget and masked == 0:
         return False
 
+    # Pass un-stubbed original_items to Tier-2 so full evidence is summarized accurately.
     compacted, tier_used = await _select_tier2_or_fallback(
-        working_items,
+        original_items,
+        tier1_items=working_items,
         masked=masked,
         force=force,
         context_settings=context_settings,
@@ -1100,10 +1200,16 @@ async def maybe_compact_session(
     agent_id: str = "",
     failure_counter: list[int] | None = None,
     on_compacted: Callable[[dict[str, Any]], None] | None = None,
+    current_turn: int | None = None,
+    last_compacted_turn: int | None = None,
 ) -> bool:
     """Compact *session* via 3-tier hybrid strategy (microcompact -> LLM CoT -> fallback)."""
     if not force and not context_settings.auto_compact:
         return False
+    if not force and current_turn is not None and last_compacted_turn is not None:
+        min_gap = int(getattr(context_settings, "min_turns_between_compactions", 0) or 0)
+        if min_gap > 0 and (current_turn - last_compacted_turn) < min_gap:
+            return False
     items: list[TResponseInputItem] = list(await session.get_items())
     if len(items) < (2 if force else 4):
         return False

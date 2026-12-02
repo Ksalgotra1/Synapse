@@ -258,6 +258,31 @@ def offline_policy() -> EgressPolicy:
     return EgressPolicy(mode="offline")
 
 
+def _matches_domain_list(host: str, patterns: Sequence[str]) -> bool:
+    return any(
+        _domain_matches(host, normalize_domain_pattern(p))
+        for p in patterns
+        if str(p or "").strip()
+    )
+
+
+def is_authorized_target_destination(host: str, port: int, policy: EgressPolicy) -> bool:
+    """Return True when ``host:port`` is a scoped target rather than a registry or OOB host."""
+    allowed, _ = check_destination(host, port, policy)
+    if not allowed or policy.mode != "scoped":
+        return False
+    norm = normalize_host(host)
+    if not norm:
+        return False
+    host_port = f"{norm}:{port}"
+    if host_port in policy.allowed_host_ports:
+        return True
+    return not (
+        _matches_domain_list(norm, DEFAULT_REGISTRY_DOMAINS)
+        or _matches_domain_list(norm, DEFAULT_OOB_DOMAINS)
+    )
+
+
 def _check_scoped_destination(norm_host: str, port: int, policy: EgressPolicy) -> tuple[bool, str]:
     for deny_pat in policy.denied_domains:
         if _domain_matches(norm_host, deny_pat):
@@ -274,6 +299,17 @@ def _check_scoped_destination(norm_host: str, port: int, policy: EgressPolicy) -
     for allow_pat in policy.allowed_domains:
         if _domain_matches(norm_host, allow_pat):
             return True, f"allowed_domain:{allow_pat}"
+
+    if policy.allowed_cidrs:
+        cleaned_ip = norm_host.strip("[]")
+        try:
+            ip_obj = _unwrap_ip(ipaddress.ip_address(cleaned_ip))
+        except ValueError:
+            ip_obj = None
+        if ip_obj is not None and not is_blocked_ip(
+            cleaned_ip, allowed_cidrs=policy.allowed_cidrs
+        )[0] and _ip_matches_allowed_cidrs(ip_obj, policy.allowed_cidrs):
+            return True, f"allowed_cidr:{cleaned_ip}"
 
     return False, f"domain_not_in_allowlist:{norm_host}"
 
@@ -407,6 +443,7 @@ def _record_target_candidate(
     domains: list[str],
     host_ports: list[str],
     cidrs: list[str],
+    allow_subdomains: bool = False,
 ) -> None:
     norm = normalize_host(host)
     if not norm:
@@ -418,6 +455,12 @@ def _record_target_candidate(
         ip_obj = _unwrap_ip(ipaddress.ip_address(norm))
     except ValueError:
         if "." in norm:
+            _append_unique(domains, norm)
+            if allow_subdomains and not norm.startswith("*."):
+                _append_unique(domains, f"*.{norm}")
+        elif port is not None:
+            _append_unique(host_ports, f"{norm}:{port}")
+        else:
             _append_unique(domains, norm)
         return
     if ip_obj.is_loopback:
@@ -450,12 +493,46 @@ def _apply_extra_allow_domains(
         _append_unique(domains, normalize_domain_pattern(cleaned))
 
 
+def _apply_extra_allow_cidrs(
+    allow_cidrs: Iterable[str],
+    *,
+    cidrs: list[str],
+) -> None:
+    for raw_cidr in allow_cidrs:
+        cleaned = str(raw_cidr or "").strip()
+        if not cleaned:
+            continue
+        try:
+            net = ipaddress.ip_network(cleaned, strict=False)
+        except ValueError as exc:
+            raise ValueError(f"Invalid --allow-cidr value {cleaned!r}: {exc}") from exc
+        if any(
+            (
+                isinstance(net, ipaddress.IPv4Network)
+                and isinstance(blocked, ipaddress.IPv4Network)
+                and net.overlaps(blocked)
+            )
+            or (
+                isinstance(net, ipaddress.IPv6Network)
+                and isinstance(blocked, ipaddress.IPv6Network)
+                and net.overlaps(blocked)
+            )
+            for blocked in _ALWAYS_BLOCKED_NETWORKS
+        ):
+            raise ValueError(
+                f"CIDR {cleaned!r} overlaps mandatory blocked metadata/link-local range."
+            )
+        _append_unique(cidrs, str(net))
+
+
 def build_egress_policy_for_targets(
     targets: Sequence[Mapping[str, Any]],
     *,
     mode: NetworkPolicyMode = "scoped",
     allow_registries: bool = True,
     allow_domains: Iterable[str] = (),
+    allow_cidrs: Iterable[str] = (),
+    allow_subdomains: bool = False,
     allow_oob: bool = False,
     excluded_paths: Iterable[str] = (),
     max_rps: float | None = None,
@@ -481,6 +558,7 @@ def build_egress_policy_for_targets(
                     domains=domains,
                     host_ports=host_ports,
                     cidrs=cidrs,
+                    allow_subdomains=allow_subdomains,
                 )
 
     for pat in DEFAULT_REGISTRY_DOMAINS if allow_registries else ():
@@ -489,6 +567,7 @@ def build_egress_policy_for_targets(
         _append_unique(domains, normalize_domain_pattern(pat))
 
     _apply_extra_allow_domains(allow_domains, domains=domains, host_ports=host_ports)
+    _apply_extra_allow_cidrs(allow_cidrs, cidrs=cidrs)
 
     return EgressPolicy(
         mode="scoped",
@@ -508,6 +587,7 @@ __all__ = [
     "build_egress_policy_for_targets",
     "check_destination",
     "check_request_path",
+    "is_authorized_target_destination",
     "is_blocked_ip",
     "normalize_domain_pattern",
     "normalize_host",

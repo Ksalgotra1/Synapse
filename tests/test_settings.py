@@ -54,13 +54,16 @@ def test_context_and_runtime_defaults(monkeypatch) -> None:
     reset_settings_cache()
 
     settings = load_settings()
+    assert settings.llm.parallel_tool_calls is True
     assert settings.runtime.image == "synapse-sandbox:latest"
     assert settings.runtime.backend == "docker"
     assert settings.context.auto_compact is True
     assert settings.context.compact_buffer_tokens == 20_000
-    assert settings.context.keep_tokens == 8_000
+    assert settings.context.effective_context_window == 200_000
+    assert settings.context.keep_tokens == 20_000
     assert settings.context.fallback_context_tokens == 200_000
-    assert settings.context.summary_max_tokens == 4_096
+    assert settings.context.summary_max_tokens == 8_192
+    assert settings.context.min_turns_between_compactions == 6
     assert settings.context.tool_output_max_tokens == 8_000
     assert settings.context.tool_output_max_lines == 2_000
     assert settings.context.tool_output_max_bytes == 50 * 1024
@@ -99,3 +102,21 @@ def test_remediation_settings_defaults_gate_and_pr_copy_retries() -> None:
     rem = RemediationSettings()
     assert rem.max_gate_retries == 2
     assert rem.max_pr_copy_retries == 2
+
+
+def test_resolved_api_keys_and_pool_registry_isolate_provider_families(monkeypatch) -> None:
+    from synapse.llm.reasoning_stream import ProviderKeyPoolRegistry
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-openai-only")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-anthropic-only")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-openrouter-only")
+    monkeypatch.delenv("OPENAI_API_KEYS", raising=False)
+    monkeypatch.delenv("ANTHROPIC_API_KEYS", raising=False)
+
+    llm = LlmSettings(model="anthropic/claude-sonnet-4-5")
+    assert llm.resolved_api_keys() == ["sk-anthropic-only"]
+    assert llm.resolved_api_keys(model="openai/gpt-5") == ["sk-openai-only"]
+
+    cfg = load_settings()
+    reg = ProviderKeyPoolRegistry(cfg)
+    assert reg.pool_for("anthropic/claude-sonnet-4-5") is not reg.pool_for("openai/gpt-5")

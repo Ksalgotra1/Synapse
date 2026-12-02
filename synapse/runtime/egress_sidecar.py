@@ -288,6 +288,8 @@ async def provision_egress_sidecar(
         mode=cfg.runtime.network_policy,
         allow_registries=cfg.runtime.allow_registries,
         allow_domains=cfg.runtime.allow_domains,
+        allow_cidrs=cfg.runtime.allow_cidrs,
+        allow_subdomains=cfg.runtime.allow_subdomains,
         allow_oob=cfg.runtime.allow_oob,
         excluded_paths=cfg.runtime.exclude_paths,
         max_rps=cfg.runtime.max_rps,

@@ -66,7 +66,7 @@ Single-page applications embed virtually their entire backend API client surface
 Authenticated state unlocks the majority of API routes, state-changing mutations, and cross-account authorization boundaries:
 
 1. Inspect registration, login, password-reset, and OAuth/SSO flows identified in Phases 1–2.
-2. **API-first two-account provisioning:** Whenever open registration/signup is available, inspect the registration API endpoint and required schema from Phase 2 (or a single browser signup observation), then **register and log in two independent non-admin accounts (Account A and Account B) via direct HTTP requests through Caido** (`caido_api.make_http_client()` or `caido-curl`), reserving interactive UI clicks only when CAPTCHA, OAuth, or browser-coupled anti-CSRF tokens require browser execution. Populate benign personal/resource state for Account B where supported so sibling hunters have populated targets ready.
+2. **API-first two-account provisioning:** Whenever open registration/signup is available, inspect the registration API endpoint and required schema from Phase 2 (or a single browser signup observation), then **register and log in two independent non-admin accounts (Account A and Account B) via direct HTTP requests through Caido** (`caido_api.make_http_client()` or `caido-curl`), reserving interactive UI clicks only when human-verification challenges, OAuth, or browser-coupled anti-CSRF tokens require browser execution. Populate benign personal/resource state for Account B where supported so sibling hunters have populated targets ready.
 3. Inspect issued tokens and cookies thoroughly:
    - Decode JWT headers (`alg`, `kid`, `jku`, `x5u`, `typ`) and claims (`sub`, `role`, `scope`, `exp`, embedded password hashes, secrets, or internal identifiers).
    - Inspect cookie flags (`HttpOnly`, `Secure`, `SameSite`) and check whether auth is bearer-header-based, cookie-based, or hybrid.
@@ -78,8 +78,8 @@ Authenticated state unlocks the majority of API routes, state-changing mutations
 
 Use headless Chromium (`agent-browser --session <agent-name>`) through Caido in **two distinct passes** (`http://target.local:<port>` for self-booted container listeners, or target URL directly):
 
-1. **Unauthenticated Pass:** Visit storefront/landing views, navigation drawers, search inputs, public detail pages, registration/login/reset forms, feedback/contact pages, and informational/about views to capture public XHR traffic and interactive DOM behavior.
-2. **Authenticated Pass:** Sign into the browser session as Account A, navigate authenticated menus, profile/security/settings views, orders/checkout/wallet/history workflows, comments/reviews/uploads, and file download/export features. Trigger benign submissions so real `POST`/`PUT`/`PATCH`/`DELETE` payloads and JSON schemas are recorded cleanly in Caido.
+1. **Unauthenticated Pass:** Visit public landing/catalog views, navigation menus, search inputs, public detail pages, registration/login/reset forms, and feedback/contact views to capture public XHR traffic and interactive DOM behavior.
+2. **Authenticated Pass:** Sign into the browser session as Account A, navigate authenticated menus, profile/security/settings views, resource creation/management workflows, user-generated content/upload views, and file download/export features. Trigger benign submissions so real `POST`/`PUT`/`PATCH`/`DELETE` payloads and JSON schemas are recorded cleanly in Caido.
 3. Close the browser session cleanly (`agent-browser --session <agent-name> close`) when exploration completes.
 
 ---
@@ -99,7 +99,7 @@ Compile every verified observation into a comprehensive Attack-Surface Map {% if
 
 1. **Tech Stack, Framework & Auth Model:** Runtime clues, headers/versions, auth transport, JWT header/claims structure (explicitly noting missing fields or sensitive claims).
 2. **Seeded Non-Admin Principals:** Exact email/username, password, user ID, resource IDs, and reusable bearer tokens/session setup for Account A and Account B (or exact reason registration was unavailable).
-3. **Discovered Endpoints by Resource & Method:** Complete grouped table of unauthenticated, customer-authenticated, and potentially admin/unlinked backend endpoints with key request parameters and JSON fields (with sample Caido `request_id`s).
+3. **Discovered Endpoints by Resource & Method:** Complete grouped table of unauthenticated, standard-authenticated, and potentially privileged/unlinked backend endpoints with key request parameters and JSON fields (with sample Caido `request_id`s).
 4. **Exposed Directories, Files, Keys & Specs:** Non-404 `ffuf`/`katana` paths, directory listings, backup/config/key artifacts, API docs/metrics/debug endpoints.
 5. **Client-Side Routes & DOM Sinks:** SPA routes (public + auth/role-gated), URL/hash parameter flows, HTML/DOM injection candidates, `postMessage` handlers, and third-party libraries.
 6. **High-Signal Leads by Vulnerability Class:** Concrete route/parameter pairs mapped to applicable attack classes (`sql_injection`, `authentication_jwt`, `idor`, `broken_function_level_authorization`, `mass_assignment`, `path_traversal_lfi_rfi`, `information_disclosure`, `xss`, `open_redirect`, `business_logic`, `race_conditions`, plus any conditional signals like `ssrf`, `nosql_injection`, `xxe`, `ssti`, `rce`, `insecure_file_uploads`).

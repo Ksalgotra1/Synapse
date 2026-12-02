@@ -691,7 +691,7 @@ def infer_target_type(
         return "api_spec", details
 
     if parsed.scheme in ("http", "https"):
-        if parsed.username or parsed.password or parsed.path.rstrip("/").endswith(".git"):
+        if parsed.path.rstrip("/").endswith(".git"):
             return "repository", {"target_repo": target}
         if parsed.query or parsed.fragment:
             return "web_application", {"target_url": target}

@@ -325,10 +325,18 @@ async def test_egress_gateway_http_connect_host_mismatch_rebinding_and_control(
     assert b"403 Forbidden" in rebound
     assert b"dns_rebinding_blocked" in rebound
 
-    # 5. Host header mismatch -> 403
-    mismatch = await _proxy_exchange(
+    # 5a. Custom Host header on authorized target -> allowed (enables Host injection/vhost probing)
+    target_vhost = await _proxy_exchange(
         f"GET http://target.local:{origin_port}/ HTTP/1.1\r\n"
         "Host: evil.example\r\nConnection: close\r\n\r\n".encode("ascii")
+    )
+    assert b"200 OK" in target_vhost
+    assert b"SYNAPSE-ORIGIN-OK" in target_vhost
+
+    # 5b. Host header mismatch on non-target / registry destination -> 403
+    mismatch = await _proxy_exchange(
+        b"GET http://pypi.org/simple/ HTTP/1.1\r\n"
+        b"Host: evil.example\r\nConnection: close\r\n\r\n"
     )
     assert b"403 Forbidden" in mismatch
     assert b"Host mismatch" in mismatch
@@ -361,7 +369,7 @@ async def test_egress_gateway_http_connect_host_mismatch_rebinding_and_control(
     await ctrl_client.wait_ready(timeout_s=2.0)
     blocked = await ctrl_client.drain_blocked()
     hosts_blocked = {b["host"] for b in blocked}
-    assert {"evil.example", "rebind.example", "target.local"} <= hosts_blocked
+    assert {"evil.example", "rebind.example", "pypi.org"} <= hosts_blocked
 
     async with ctrl_client.phase_policy(offline_policy()):
         assert (await ctrl_client.get_policy()).mode == "offline"
@@ -959,3 +967,45 @@ async def test_egress_gateway_dial_retry_and_timeout_diagnostic(
     assert b"502 Bad Gateway" in resp
     assert b"X-Synapse-Egress: upstream-error" in resp
     assert b"upstream dial failed: TimeoutError" in resp
+
+
+def test_build_egress_policy_allow_cidrs_and_allow_subdomains() -> None:
+    policy = build_egress_policy_for_targets(
+        [{"type": "web_url", "details": {"target_url": "https://app.example.com:8443/login"}}],
+        allow_cidrs=["10.20.0.0/16"],
+        allow_subdomains=True,
+    )
+    assert check_destination("api.app.example.com", 443, policy)[0] is True
+    assert check_destination("10.20.1.5", 8080, policy)[0] is True
+    assert check_destination("169.254.169.254", 80, policy)[0] is False
+
+    with pytest.raises(ValueError, match="mandatory blocked metadata/link-local"):
+        build_egress_policy_for_targets([], allow_cidrs=["169.254.0.0/16"])
+
+
+async def test_egress_gateway_large_header_limit_exceeds_64kb() -> None:
+    policy = EgressPolicy(mode="scoped", allowed_domains=["target.local"])
+    gw = EgressGatewayServer(policy=policy, internal_host="127.0.0.1", bridge_host="127.0.0.1")
+    s_client, s_srv = socket.socketpair()
+    s_client.settimeout(0.0)
+    s_srv.settimeout(0.0)
+    cr, cw = await asyncio.open_connection(sock=s_client)
+    sr, sw = await asyncio.open_connection(
+        sock=s_srv, limit=egress_gateway._MAX_HEADER_BYTES
+    )
+    srv_task = asyncio.create_task(gw._handle_proxy_client(sr, sw))
+    try:
+        big_cookie = "c=" + ("a" * 80_000)
+        cw.write(
+            (
+                f"GET http://evil.example/ HTTP/1.1\r\n"
+                f"Host: evil.example\r\nCookie: {big_cookie}\r\nConnection: close\r\n\r\n"
+            ).encode("ascii")
+        )
+        await cw.drain()
+        resp = await asyncio.wait_for(cr.read(), timeout=5.0)
+        assert egress_gateway._MAX_HEADER_BYTES >= 262_144
+        assert b"403 Forbidden" in resp
+    finally:
+        cw.close()
+        await asyncio.wait_for(srv_task, timeout=5.0)

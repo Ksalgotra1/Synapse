@@ -222,11 +222,11 @@ When source contains model-provider SDKs, prompt templates, retrieval/vector sto
 
 1. Rank candidates by impact and exploitability.
 2. Trace source-to-sink flow for top candidates.
-3. Build dynamic PoCs that reproduce the suspected issue.
-4. Report only after dynamic validation succeeds.
+3. Build dynamic PoCs that reproduce the suspected issue when runtime bring-up succeeds.
+4. Report live exploits at `confidence: high`; only file static `confidence: medium` (`source -> broken_control -> sink -> impact`) when runtime execution is genuinely blocked by an observed environment gate.
 
 ## Anti-Patterns
 
 - Do not treat scanner output as final truth.
 - Do not spend full cycles on low-signal pattern matches.
-- Do not report source-only findings without validation evidence.
+- Do not file source-only claims as `confidence: high` without runtime validation, or file untested heuristic alerts.

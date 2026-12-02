@@ -27,6 +27,28 @@ _PROVIDER_KEY_ENV_MAP: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
     (("openai/", "gpt-", "o1", "o3", "o4"), ("OPENAI_API_KEY",)),
 )
 
+_PROVIDER_FAMILY_BY_PREFIX: tuple[tuple[tuple[str, ...], str], ...] = (
+    (("openrouter/",), "openrouter"),
+    (("anthropic/", "claude-"), "anthropic"),
+    (("gemini/", "gemini-"), "gemini"),
+    (("deepseek/", "deepseek-"), "deepseek"),
+    (("azure/",), "azure"),
+    (("openai/", "gpt-", "o1", "o3", "o4"), "openai"),
+)
+
+
+def provider_family_for_model(model: str | None) -> str:
+    """Return canonical provider family identifier for *model* (used for key-pool isolation)."""
+    lowered = str(model or "").strip().lower()
+    if not lowered:
+        return "default"
+    for prefixes, family in _PROVIDER_FAMILY_BY_PREFIX:
+        if any(lowered.startswith(prefix) for prefix in prefixes):
+            return family
+    if "/" in lowered:
+        return lowered.split("/", 1)[0] or "default"
+    return "default"
+
 _FALLBACK_PROVIDER_KEY_ENVS: tuple[str, ...] = (
     "OPENAI_API_KEY",
     "ANTHROPIC_API_KEY",
@@ -157,7 +179,7 @@ class LlmSettings(BaseSettings):
         alias="SYNAPSE_FORCE_REQUIRED_TOOL_CHOICE",
     )
     parallel_tool_calls: bool = Field(
-        default=False,
+        default=True,
         alias="SYNAPSE_PARALLEL_TOOL_CALLS",
     )
     prompt_cache: bool = Field(
@@ -224,7 +246,7 @@ class LlmSettings(BaseSettings):
         return keys[0] if keys else None
 
     def resolved_api_keys(self, model: str | None = None) -> list[str]:
-        """Return candidate API keys in priority order (rotation pool included)."""
+        """Return candidate API keys in priority order scoped strictly to *model*'s provider."""
         ordered: list[str] = []
 
         def _push(candidate: str | None) -> None:
@@ -238,16 +260,39 @@ class LlmSettings(BaseSettings):
             _push(os.environ.get(explicit_env))
 
         target_model = (model or self.model or "").strip().lower()
+        matched_family = provider_family_for_model(target_model) if target_model else "default"
+        matched_provider = False
         if target_model:
             for prefixes, env_names in _PROVIDER_KEY_ENV_MAP:
                 if any(target_model.startswith(prefix) for prefix in prefixes):
+                    matched_provider = True
                     for env_name in env_names:
                         _push(os.environ.get(env_name))
 
-        _push(self.api_key)
+        # Avoid leaking ambient OPENAI_API_KEY (inherited via Field AliasChoices) into
+        # non-OpenAI provider key pools when another provider matched *target_model*.
+        openai_env_key = (os.environ.get("OPENAI_API_KEY") or "").strip()
+        api_key_clean = (self.api_key or "").strip()
+        explicit_generic = bool(
+            (os.environ.get("SYNAPSE_LLM_API_KEY") or "").strip()
+            or (os.environ.get("LLM_API_KEY") or "").strip()
+        )
+        is_ambient_openai_only = (
+            bool(api_key_clean)
+            and bool(openai_env_key)
+            and api_key_clean == openai_env_key
+            and not explicit_generic
+        )
+        if (
+            not matched_provider
+            or matched_family == "openai"
+            or not is_ambient_openai_only
+        ):
+            _push(self.api_key)
 
-        for fallback_env in _FALLBACK_PROVIDER_KEY_ENVS:
-            _push(os.environ.get(fallback_env))
+        if not matched_provider and not ordered:
+            for fallback_env in _FALLBACK_PROVIDER_KEY_ENVS:
+                _push(os.environ.get(fallback_env))
 
         return ordered
 
@@ -295,11 +340,17 @@ class ContextSettings(BaseSettings):
     compact_buffer_tokens: int = Field(
         default=20_000, gt=0, alias="SYNAPSE_CONTEXT_BUFFER_TOKENS"
     )
-    keep_tokens: int = Field(default=8_000, gt=0, alias="SYNAPSE_CONTEXT_KEEP_TOKENS")
+    effective_context_window: int = Field(
+        default=200_000, ge=0, alias="SYNAPSE_CONTEXT_EFFECTIVE_MAX_TOKENS"
+    )
+    keep_tokens: int = Field(default=20_000, gt=0, alias="SYNAPSE_CONTEXT_KEEP_TOKENS")
     fallback_context_tokens: int = Field(
         default=200_000, gt=0, alias="SYNAPSE_CONTEXT_FALLBACK_TOKENS"
     )
-    summary_max_tokens: int = Field(default=4_096, gt=0, alias="SYNAPSE_CONTEXT_SUMMARY_TOKENS")
+    summary_max_tokens: int = Field(default=8_192, gt=0, alias="SYNAPSE_CONTEXT_SUMMARY_TOKENS")
+    min_turns_between_compactions: int = Field(
+        default=6, ge=0, alias="SYNAPSE_CONTEXT_MIN_TURNS_BETWEEN_COMPACTIONS"
+    )
     microcompact_enabled: bool = Field(default=True, alias="SYNAPSE_CONTEXT_MICROCOMPACT")
     microcompact_trigger_ratio: float = Field(
         default=0.72,
@@ -339,6 +390,11 @@ class RuntimeSettings(BaseSettings):
         default_factory=list,
         alias="SYNAPSE_ALLOW_DOMAINS",
     )
+    allow_cidrs: Annotated[list[str], NoDecode] = Field(
+        default_factory=list,
+        alias="SYNAPSE_ALLOW_CIDRS",
+    )
+    allow_subdomains: bool = Field(default=False, alias="SYNAPSE_ALLOW_SUBDOMAINS")
     exclude_paths: Annotated[list[str], NoDecode] = Field(
         default_factory=list,
         alias="SYNAPSE_EXCLUDE_PATHS",
@@ -368,7 +424,7 @@ class RuntimeSettings(BaseSettings):
     def _normalize_network_policy(cls, value: object) -> object:
         return _lowercase(value)
 
-    @field_validator("allow_domains", "exclude_paths", mode="before")
+    @field_validator("allow_domains", "allow_cidrs", "exclude_paths", mode="before")
     @classmethod
     def _normalize_allow_domains(cls, value: object) -> list[str]:
         return _parse_key_list(value)

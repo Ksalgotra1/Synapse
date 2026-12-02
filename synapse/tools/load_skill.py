@@ -124,6 +124,68 @@ def _load_resource_payload(
     }
 
 
+def _validate_skill_batch(
+    cleaned_inputs: list[str],
+    role: RoleType,
+) -> tuple[list[str], list[dict[str, str]], str | None]:
+    if not cleaned_inputs:
+        return [], [], "Specify 1 to 5 skill names to load."
+    if len(cleaned_inputs) > _MAX_DYNAMIC_SKILLS:
+        return [], [], f"Specify at most {_MAX_DYNAMIC_SKILLS} skills per load_skill call."
+    validated: list[str] = []
+    skill_errors: list[dict[str, str]] = []
+    for raw_name in cleaned_inputs:
+        try:
+            one = validate_requested_skills([raw_name], role, max_skills=1)
+        except ValueError as exc:
+            skill_errors.append({"skill": raw_name, "error": str(exc)})
+            continue
+        for item in one:
+            if item not in validated:
+                validated.append(item)
+    if not validated:
+        msg = "; ".join(e["error"] for e in skill_errors) or "No valid skills specified."
+        return [], skill_errors, msg
+    return validated, skill_errors, None
+
+
+def _load_batch_entries(
+    validated: list[str],
+    loaded: set[str],
+    role: RoleType,
+    *,
+    supports_images: bool,
+    coverage_tools: bool,
+    skill_tool_flags: dict[str, bool],
+) -> list[dict[str, Any]]:
+    catalog = discover_skills()
+    results: list[dict[str, Any]] = []
+    for canonical in validated:
+        if canonical in loaded:
+            results.append(
+                {
+                    "skill": canonical,
+                    "status": "already_loaded",
+                    "message": "Already loaded in context; reuse existing guidance above.",
+                }
+            )
+            continue
+        _, body = load_skill_content(
+            canonical,
+            role,
+            supports_images=supports_images,
+            coverage_tools=coverage_tools,
+            tool_flags=skill_tool_flags,
+        )
+        loaded.add(canonical)
+        entry: dict[str, Any] = {"skill": canonical, "status": "loaded", "content": body}
+        meta = catalog.get(canonical)
+        if meta is not None and meta.resources:
+            entry["resources"] = list(meta.resources)
+        results.append(entry)
+    return results
+
+
 @function_tool(strict_mode=False)
 def load_skill(
     ctx: RunContextWrapper[Any],
@@ -139,82 +201,45 @@ def load_skill(
         key: bool(inner.get(key, default)) for key, default in DEFAULT_SKILL_TOOL_FLAGS.items()
     }
     clean_resource = clean_optional(resource)
-
     cleaned_inputs = [s.strip() for s in skills if isinstance(s, str) and s.strip()]
-    if not cleaned_inputs:
-        return json.dumps(
-            {"success": False, "error": "Specify 1 to 5 skill names to load."},
-            ensure_ascii=False,
-        )
-
-    try:
-        validated = validate_requested_skills(cleaned_inputs, role, max_skills=5)
-    except ValueError as exc:
-        return json.dumps({"success": False, "error": str(exc)}, ensure_ascii=False)
+    validated, skill_errors, val_err = _validate_skill_batch(cleaned_inputs, role)
+    if val_err is not None:
+        err_payload: dict[str, Any] = {"success": False, "error": val_err}
+        if skill_errors:
+            err_payload["errors"] = skill_errors
+        return json.dumps(err_payload, ensure_ascii=False)
 
     loaded = _seed_loaded_set(inner)
-
     if clean_resource is not None:
-        if len(validated) != 1:
-            return json.dumps(
-                {
-                    "success": False,
-                    "error": "Specify exactly one skill when loading a Level-3 resource.",
-                },
-                ensure_ascii=False,
-            )
-        return json.dumps(
-            _load_resource_payload(validated[0], clean_resource, role, loaded),
-            ensure_ascii=False,
-        )
+        if len(cleaned_inputs) != 1 or len(validated) != 1:
+            msg = "Specify exactly one skill when loading a Level-3 resource."
+            return json.dumps({"success": False, "error": msg}, ensure_ascii=False)
+        res_payload = _load_resource_payload(validated[0], clean_resource, role, loaded)
+        return json.dumps(res_payload, ensure_ascii=False)
 
     cap_err = _check_dynamic_skill_cap(inner, loaded, validated)
     if cap_err is not None:
         return cap_err
 
-    catalog = discover_skills()
-    results: list[dict[str, Any]] = []
-    for canonical in validated:
-        if canonical in loaded:
-            results.append(
-                {
-                    "skill": canonical,
-                    "status": "already_loaded",
-                    "message": "Already loaded in context; reuse existing guidance above.",
-                }
-            )
-            continue
-
-        _, body = load_skill_content(
-            canonical,
-            role,
-            supports_images=supports_images,
-            coverage_tools=coverage_tools,
-            tool_flags=skill_tool_flags,
-        )
-        loaded.add(canonical)
-        entry: dict[str, Any] = {
-            "skill": canonical,
-            "status": "loaded",
-            "content": body,
-        }
-        meta = catalog.get(canonical)
-        if meta is not None and meta.resources:
-            entry["resources"] = list(meta.resources)
-        results.append(entry)
-
+    results = _load_batch_entries(
+        validated,
+        loaded,
+        role,
+        supports_images=supports_images,
+        coverage_tools=coverage_tools,
+        skill_tool_flags=skill_tool_flags,
+    )
     payload: dict[str, Any] = {"success": True, "role": role, "results": results}
+    if skill_errors:
+        payload["errors"] = skill_errors
     _record_loaded_skills_to_coordinator(inner, loaded)
-    if len(results) == 1:
+    if len(results) == 1 and not skill_errors:
         single = results[0]
         payload["skill"] = single["skill"]
         payload["status"] = single["status"]
-        if "content" in single:
-            payload["content"] = single["content"]
-        if "message" in single:
-            payload["message"] = single["message"]
-        if "resources" in single:
-            payload["resources"] = single["resources"]
+        for opt_key in ("message", "resources"):
+            if opt_key in single:
+                payload[opt_key] = single[opt_key]
     return json.dumps(payload, ensure_ascii=False)
 
 

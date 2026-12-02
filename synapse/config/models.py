@@ -9,6 +9,7 @@ import os
 import time
 import uuid
 from collections.abc import Mapping
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, cast
 
 import httpx
@@ -33,7 +34,7 @@ from synapse.config.loader import load_settings
 from synapse.config.tool_call_arguments import repair_input
 from synapse.config.tool_call_ids import TurnCallIdRewriter, dedupe_input
 from synapse.config.tool_call_limits import TurnToolCallLimiter
-from synapse.llm.pricing import install_openrouter_stream_cost_capture
+from synapse.llm.pricing import install_openrouter_stream_cost_capture, streamed_provider_costs
 from synapse.llm.reasoning_stream import (
     FAIL_FAST_RETRY_AFTER_SECONDS,
     MAX_RETRY_AFTER_SECONDS,
@@ -57,6 +58,7 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
+_LEASED_KEY_VAR: ContextVar[str | None] = ContextVar("_synapse_leased_api_key", default=None)
 
 litellm.drop_params = True
 
@@ -104,7 +106,7 @@ async def _synapse_retry_policy(context: RetryPolicyContext) -> RetryDecision:
 
 
 DEFAULT_MODEL_RETRY = ModelRetrySettings(
-    max_retries=4,
+    max_retries=0,
     backoff=ModelRetryBackoffSettings(
         initial_delay=2.0,
         max_delay=MAX_RETRY_AFTER_SECONDS,
@@ -301,6 +303,17 @@ async def _timed_stream(
             await aclose()
 
 
+def _attach_streamed_cost(target: Any, captured_cost: float | None) -> None:
+    if target is None or captured_cost is None or captured_cost <= 0:
+        return
+    with contextlib.suppress(Exception):
+        object.__setattr__(target, "_synapse_provider_cost_usd", float(captured_cost))
+    usage = getattr(target, "usage", None)
+    if usage is not None:
+        with contextlib.suppress(Exception):
+            object.__setattr__(usage, "_synapse_provider_cost_usd", float(captured_cost))
+
+
 class _TurnGuardModel(Model):
     """Wraps any ``Model`` with call-ID rewriting, JSON repair, tool caps, and timeouts."""
 
@@ -346,21 +359,26 @@ class _TurnGuardModel(Model):
         clean_sys, clean_input = _prepare_system_and_input(
             system_instructions, sanitized_input, model_settings
         )
-        coro = self.inner.get_response(
-            clean_sys,
-            clean_input,
-            model_settings,
-            tools,
-            output_schema,
-            handoffs,
-            tracing,
-            previous_response_id=previous_response_id,
-            conversation_id=conversation_id,
-            prompt=prompt,
-        )
-        timeout_s = float(self.llm_settings.timeout) if self.llm_settings.timeout > 0 else None
-        resp = await (asyncio.wait_for(coro, timeout=timeout_s) if timeout_s else coro)
-        return self._limiter.limit_response(resp)
+        slot_tok, slot = streamed_provider_costs.bind_call_slot()
+        try:
+            coro = self.inner.get_response(
+                clean_sys,
+                clean_input,
+                model_settings,
+                tools,
+                output_schema,
+                handoffs,
+                tracing,
+                previous_response_id=previous_response_id,
+                conversation_id=conversation_id,
+                prompt=prompt,
+            )
+            timeout_s = float(self.llm_settings.timeout) if self.llm_settings.timeout > 0 else None
+            resp = await (asyncio.wait_for(coro, timeout=timeout_s) if timeout_s else coro)
+            _attach_streamed_cost(resp, slot[0])
+            return self._limiter.limit_response(resp)
+        finally:
+            streamed_provider_costs.reset_call_slot(slot_tok)
 
     async def stream_response(
         self,
@@ -380,26 +398,36 @@ class _TurnGuardModel(Model):
         clean_sys, clean_input = _prepare_system_and_input(
             system_instructions, sanitized_input, model_settings
         )
-        raw_stream = self.inner.stream_response(
-            clean_sys,
-            clean_input,
-            model_settings,
-            tools,
-            output_schema,
-            handoffs,
-            tracing,
-            previous_response_id=previous_response_id,
-            conversation_id=conversation_id,
-            prompt=prompt,
-        )
-        timed = _timed_stream(
-            raw_stream,
-            first_event_timeout=self.llm_settings.stream_first_event_timeout,
-            idle_timeout=self.llm_settings.stream_idle_timeout,
-            total_timeout=self.llm_settings.stream_total_timeout,
-        )
-        async for event in self._limiter.filter_stream(timed):
-            yield event
+        slot_tok, slot = streamed_provider_costs.bind_call_slot()
+        try:
+            raw_stream = self.inner.stream_response(
+                clean_sys,
+                clean_input,
+                model_settings,
+                tools,
+                output_schema,
+                handoffs,
+                tracing,
+                previous_response_id=previous_response_id,
+                conversation_id=conversation_id,
+                prompt=prompt,
+            )
+            timed = _timed_stream(
+                raw_stream,
+                first_event_timeout=self.llm_settings.stream_first_event_timeout,
+                idle_timeout=self.llm_settings.stream_idle_timeout,
+                total_timeout=self.llm_settings.stream_total_timeout,
+            )
+            async for event in self._limiter.filter_stream(timed):
+                if getattr(event, "type", None) == "response.completed":
+                    resp_obj = getattr(event, "response", None)
+                    captured = slot[0]
+                    if captured is None and resp_obj is not None:
+                        captured = streamed_provider_costs.take(getattr(resp_obj, "id", None))
+                    _attach_streamed_cost(resp_obj, captured)
+                yield event
+        finally:
+            streamed_provider_costs.reset_call_slot(slot_tok)
 
     def get_retry_advice(self, request: ModelRetryAdviceRequest) -> ModelRetryAdvice | None:
         return _clamp_retry_advice(self.inner, request)
@@ -579,17 +607,20 @@ class SynapseProvider(MultiProvider):
 
     @property
     def last_leased_key(self) -> str | None:
-        """Return the most recently leased API key resolved for outbound requests."""
-        return self._last_leased_key
+        """Return the leased API key for the active async task (or most recent request)."""
+        scoped = _LEASED_KEY_VAR.get()
+        return scoped if scoped is not None else self._last_leased_key
 
     def _resolve_key(self, model_name: str | None) -> str | None:
         if self._key_provider is not None:
             leased = self._key_provider(model_name)
             if leased:
+                _LEASED_KEY_VAR.set(leased)
                 self._last_leased_key = leased
                 return leased
         resolved = self.settings.llm.resolve_api_key(model_name)
         if resolved:
+            _LEASED_KEY_VAR.set(resolved)
             self._last_leased_key = resolved
         return resolved
 

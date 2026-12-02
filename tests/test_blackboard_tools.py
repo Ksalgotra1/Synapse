@@ -843,6 +843,85 @@ def test_build_mission_tools_role_and_flag_composition() -> None:
     gate_names = {t.name for t in build_mission_tools(role="GATE")}
     assert gate_names == {"get_report", "list_reports", "submit_gate_verdict"}
 
+    leaf_breach_names = {
+        t.name
+        for t in build_mission_tools(role="BREACH", single_agent=False, can_spawn_children=False)
+    }
+    assert {"send_message_to_agent", "view_agent_graph", "create_vulnerability_report"} <= (
+        leaf_breach_names
+    )
+    assert "create_agent" not in leaf_breach_names
+    assert "wait_for_agents" not in leaf_breach_names
+    assert "save_threat_model" not in leaf_breach_names
+    assert "record_coverage" not in leaf_breach_names
+
+
+@pytest.mark.asyncio
+async def test_operator_stop_agent_and_send_message_terminal_self_guards(tmp_path: Path) -> None:
+    from synapse.core.agents import AgentCoordinator, AgentNode
+    from synapse.core.sessions import create_agent_session
+    from synapse.report.state import ReportState
+    from synapse.server.events import MissionEventBus
+    from synapse.tools.agents_graph import send_message_to_agent
+
+    bus = MissionEventBus(tmp_path, run_id="op-stop")
+    coord = AgentCoordinator(
+        run_id="op-stop",
+        run_dir=tmp_path,
+        settings=Settings(),
+        event_bus=bus,
+        report_state=ReportState(tmp_path, run_id="op-stop"),
+    )
+    root_sess = create_agent_session(tmp_path, "core-root")
+    try:
+        coord.register_root(
+            agent_id="core-root", name="CORE", role="CORE", task="Root", session=root_sess
+        )
+        coord._nodes["breach-a"] = AgentNode(
+            agent_id="breach-a",
+            name="BREACH-A",
+            role="BREACH",
+            parent_id="core-root",
+            depth=1,
+            task="Subtask",
+            skills=[],
+            status="running",
+        )
+        ctx_root = _tool_ctx(
+            {
+                "run_dir": str(tmp_path),
+                "agent_id": "core-root",
+                "agent_name": "CORE",
+                "role": "CORE",
+                "coordinator": coord,
+            }
+        )
+        self_msg = json.loads(
+            await send_message_to_agent.on_invoke_tool(
+                ctx_root,
+                json.dumps({"target_agent_id": "core-root", "message": "hello self"}),
+            )
+        )
+        assert self_msg["success"] is False
+        assert "self" in self_msg["error"].lower()
+
+        stopped = await coord.stop_agent(
+            requester_id="operator", target_agent_id="breach-a", reason="operator abort"
+        )
+        assert stopped == ["breach-a"]
+
+        term_msg = json.loads(
+            await send_message_to_agent.on_invoke_tool(
+                ctx_root,
+                json.dumps({"target_agent_id": "breach-a", "message": "late msg"}),
+            )
+        )
+        assert term_msg["success"] is False
+        assert "stopped" in term_msg["error"]
+    finally:
+        root_sess.close()
+        bus.close()
+
 
 def test_create_vulnerability_report_schema_excludes_fix_fields() -> None:
     create_defs = create_vulnerability_report.params_json_schema.get("$defs") or {}
@@ -1122,3 +1201,120 @@ def test_build_child_task_input_enriches_context_and_preserves_defaults() -> Non
     assert "Turn Budget: 100 turns" in enriched
     assert "Assigned Specialist Skills: vulnerabilities/idor, protocols/rest_api" in enriched
     assert "note-abc123 [environment] Attack-Surface Map" in enriched
+
+
+@pytest.mark.asyncio
+async def test_phase2_compact_blackboard_upsert_get_coverage_and_pinning(tmp_path: Path) -> None:
+    from synapse.core.inputs import build_child_task_input
+    from synapse.tools.blackboard import get_coverage
+
+    notes_store = NotesStore(tmp_path)
+    cov_store = CoverageStore(tmp_path)
+    ctx = _tool_ctx(
+        {
+            "run_dir": str(tmp_path),
+            "agent_id": "core-root",
+            "agent_name": "CORE",
+            "role": "CORE",
+            "notes_store": notes_store,
+            "coverage_store": cov_store,
+        }
+    )
+
+    n1 = json.loads(
+        await create_note.on_invoke_tool(
+            ctx,
+            json.dumps({"title": "App Env", "content": "PORT=8080", "category": "environment"}),
+        )
+    )
+    compact_list = json.loads(await list_notes.on_invoke_tool(ctx, "{}"))
+    assert "content" not in compact_list["notes"][0]
+    assert compact_list["notes"][0]["content_preview"] == "PORT=8080"
+    assert (
+        json.loads(
+            await list_notes.on_invoke_tool(ctx, json.dumps({"unread_only": True}))
+        )["count"]
+        == 0
+    )
+
+    n2 = json.loads(
+        await create_note.on_invoke_tool(
+            ctx,
+            json.dumps({"title": "Creds", "content": "user=alice", "category": "credential"}),
+        )
+    )
+    unread_only = json.loads(
+        await list_notes.on_invoke_tool(ctx, json.dumps({"unread_only": True}))
+    )
+    assert unread_only["count"] == 1
+    ctx.context["_last_notes_seen_ids"] = []
+    _ = json.loads(
+        await get_note.on_invoke_tool(ctx, json.dumps({"note_id": n2["note_id"]}))
+    )
+    assert n2["note_id"] in ctx.context["_last_notes_seen_ids"]
+    appended = json.loads(
+        await update_note.on_invoke_tool(
+            ctx,
+            json.dumps({"note_id": n1["note_id"], "content": "PID=1234", "append": True}),
+        )
+    )
+    assert appended["content"] == "PORT=8080\n\nPID=1234"
+
+    c1 = json.loads(
+        await record_coverage.on_invoke_tool(
+            ctx,
+            json.dumps(
+                {
+                    "target": "https://app.test",
+                    "surface": "/api/items",
+                    "category": "idor",
+                    "outcome": "needs_follow_up",
+                    "evidence": "Initial probe",
+                }
+            ),
+        )
+    )
+    c2 = json.loads(
+        await record_coverage.on_invoke_tool(
+            ctx,
+            json.dumps(
+                {
+                    "target": "https://app.test",
+                    "surface": "/api/items",
+                    "category": "idor",
+                    "outcome": "ruled_out",
+                    "evidence": "Verified owner check enforces tenant match",
+                }
+            ),
+        )
+    )
+    assert c2["coverage_id"] == c1["coverage_id"]
+    assert len(c2["history"]) == 2
+
+    compact_cov = json.loads(await list_coverage.on_invoke_tool(ctx, "{}"))
+    assert compact_cov["count"] == 1
+    assert "history" not in compact_cov["entries"][0]
+    assert compact_cov["entries"][0]["history_count"] == 2
+    full_cov = json.loads(
+        await get_coverage.on_invoke_tool(ctx, json.dumps({"coverage_id": c1["coverage_id"]}))
+    )
+    assert len(full_cov["history"]) == 2
+
+    notes_many = [
+        {"note_id": "env-1", "category": "environment", "title": "Runtime Env"},
+        *[
+            {"note_id": f"gen-{i}", "category": "recon", "title": f"Recon {i}"}
+            for i in range(18)
+        ],
+    ]
+    child_inp = build_child_task_input(
+        task="Audit",
+        parent_name="CORE",
+        role="BREACH",
+        instruction="Focus only on tenant isolation",
+        diff_scope="src/auth.py",
+        available_notes=notes_many,
+    )
+    assert "env-1 [environment] Runtime Env" in child_inp
+    assert "Focus only on tenant isolation" in child_inp
+    assert "src/auth.py" in child_inp

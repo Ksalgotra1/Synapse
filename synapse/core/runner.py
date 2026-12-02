@@ -18,13 +18,19 @@ from synapse.core.agents import AgentCoordinator
 from synapse.core.execution import AgentLoopResult, AgentRunContext, run_agent_loop
 from synapse.core.hooks import MissionBudgetController
 from synapse.core.inputs import build_initial_task_input
-from synapse.core.sessions import create_agent_session, sanitize_session_for_resume
-from synapse.llm.reasoning_stream import KeyPoolManager
+from synapse.core.sessions import (
+    close_agent_session,
+    create_agent_session,
+    sanitize_session_for_resume,
+)
+from synapse.llm.reasoning_stream import KeyPoolManager, ProviderKeyPoolRegistry
 from synapse.llm.request_log import RequestLogger, TokenCostLedger, summarize_request_log
 from synapse.report.state import ReportState
 from synapse.runtime.mcp_loader import ManagedMCPPool
 from synapse.server.events import MissionEventBus
+from synapse.tools.auth_vault import AuthVaultStore
 from synapse.tools.blackboard import CoverageStore, NotesStore, TodosStore
+from synapse.tools.callback_tools import CallbackStore
 from synapse.tools.registry import build_mission_tools, has_web_search_credentials
 from synapse.tools.threat_model import ThreatModelStore
 
@@ -57,6 +63,7 @@ class ScanRunResult:
     agents_count: int
     root_result: AgentLoopResult
     total_cost_usd: float
+    has_estimated_cost: bool = False
 
 
 def _extract_executive_summary(
@@ -148,7 +155,8 @@ def _finalize_mission_reports(
     )
     severity_counts = report_state.severity_counts()
     total_findings = len(report_state.list_findings())
-    total_cost = active_ledger.snapshot().total_cost_usd
+    ledger_snap = active_ledger.snapshot()
+    total_cost = ledger_snap.total_cost_usd
     if mission_handle is not None:
         mission_handle.status = root_result.status
         mission_handle.error = root_result.error
@@ -164,6 +172,8 @@ def _finalize_mission_reports(
             "severity_counts": severity_counts,
             "agents_count": agents_count,
             "total_cost_usd": total_cost,
+            "has_estimated_cost": ledger_snap.has_estimated_cost,
+            "pricing_sources": ledger_snap.pricing_sources,
             "report_md_path": str(report_md_path),
             "sarif_path": str(sarif_path),
         },
@@ -183,6 +193,7 @@ def _finalize_mission_reports(
         agents_count=agents_count,
         root_result=root_result,
         total_cost_usd=total_cost,
+        has_estimated_cost=ledger_snap.has_estimated_cost,
     )
 
 
@@ -254,13 +265,13 @@ def _init_mission_provider(
     role: RoleType,
     model_name: str | None,
     provider: ModelProvider | None,
-) -> tuple[str, KeyPoolManager, SynapseProvider | None, ModelProvider]:
+) -> tuple[str, KeyPoolManager | ProviderKeyPoolRegistry, SynapseProvider | None, ModelProvider]:
     effective_model = (model_name or cfg.llm.model_for_role(role) or DEFAULT_MODEL).strip()
-    key_pool = KeyPoolManager(cfg.llm.resolved_api_keys(effective_model))
+    key_registry = ProviderKeyPoolRegistry(cfg)
     if provider is not None:
-        return effective_model, key_pool, None, provider
-    owned_provider = SynapseProvider(cfg, key_provider=lambda _m: key_pool.lease_key())
-    return effective_model, key_pool, owned_provider, owned_provider
+        return effective_model, key_registry, None, provider
+    owned_provider = SynapseProvider(cfg, key_provider=key_registry.lease_key)
+    return effective_model, key_registry, owned_provider, owned_provider
 
 
 def _emit_mission_started(
@@ -320,6 +331,8 @@ def _build_resume_config_snapshot(
             "network_policy": cfg.runtime.network_policy,
             "allow_registries": cfg.runtime.allow_registries,
             "allow_domains": list(cfg.runtime.allow_domains),
+            "allow_cidrs": list(cfg.runtime.allow_cidrs),
+            "allow_subdomains": cfg.runtime.allow_subdomains,
             "exclude_paths": list(cfg.runtime.exclude_paths),
             "max_rps": cfg.runtime.max_rps,
             "allow_oob": cfg.runtime.allow_oob,
@@ -394,8 +407,11 @@ async def _cleanup_mission_runtime(
     mission_handle: LiveMissionHandle | None,
     coordinator: AgentCoordinator | None,
     owned_provider: SynapseProvider | None,
+    callback_store: CallbackStore | None = None,
 ) -> int:
     await _stop_egress_poller(egress_poll_task, egress_client, bus)
+    if callback_store is not None:
+        await callback_store.aclose()
     budget_controller.close()
     if mission_handle is not None:
         mission_handle.cancel_pending_prompt()
@@ -419,10 +435,12 @@ async def _setup_scan_graph(
     notes_store: NotesStore,
     todos_store: TodosStore,
     coverage_store: CoverageStore,
+    auth_vault_store: AuthVaultStore | None = None,
+    callback_store: CallbackStore | None = None,
     req_logger: RequestLogger,
     active_ledger: TokenCostLedger,
     active_provider: ModelProvider,
-    key_pool: KeyPoolManager,
+    key_pool: KeyPoolManager | ProviderKeyPoolRegistry,
     budget_controller: MissionBudgetController,
     effective_user_input_callback: Any,
     session_bundle: dict[str, Any] | None,
@@ -435,6 +453,7 @@ async def _setup_scan_graph(
     is_whitebox: bool,
     is_diff_scoped: bool,
     diff_scope: str | None,
+    instruction: str | None = None,
     model_name: str | None,
     max_turns: int,
     max_agents: int | None,
@@ -461,6 +480,8 @@ async def _setup_scan_graph(
             notes_store=notes_store,
             todos_store=todos_store,
             coverage_store=coverage_store,
+            auth_vault_store=auth_vault_store,
+            callback_store=callback_store,
             session_bundle=session_bundle,
             caido_client=caido_client,
             ledger=active_ledger,
@@ -470,6 +491,8 @@ async def _setup_scan_graph(
             scan_mode=scan_mode,
             is_whitebox=is_whitebox,
             is_diff_scoped=bool(is_diff_scoped or diff_scope),
+            instruction=instruction,
+            diff_scope=diff_scope,
             has_web_target=has_web,
             is_hybrid_mode=is_hybrid,
             interactive=interactive,
@@ -614,6 +637,8 @@ async def run_synapse_scan(
         workspace_mounts=workspace_mounts,
         scan_mode=scan_mode,
     )
+    auth_vault_store = AuthVaultStore(resolved_run_dir)
+    callback_store = CallbackStore(resolved_run_dir)
     if not resume:
         report_state.update_resume_config(
             _build_resume_config_snapshot(
@@ -667,6 +692,8 @@ async def run_synapse_scan(
             notes_store=notes_store,
             todos_store=todos_store,
             coverage_store=coverage_store,
+            auth_vault_store=auth_vault_store,
+            callback_store=callback_store,
             req_logger=req_logger,
             active_ledger=active_ledger,
             active_provider=active_provider,
@@ -683,6 +710,7 @@ async def run_synapse_scan(
             is_whitebox=is_whitebox,
             is_diff_scoped=is_diff_scoped,
             diff_scope=diff_scope,
+            instruction=instruction,
             model_name=model_name,
             max_turns=max_turns,
             max_agents=max_agents,
@@ -759,12 +787,17 @@ async def run_synapse_scan(
             notes_store=notes_store,
             todos_store=todos_store,
             coverage_store=coverage_store,
+            auth_vault_store=auth_vault_store,
+            callback_store=callback_store,
+            workspace_mounts=workspace_mounts,
             interactive=interactive,
             user_input_callback=effective_user_input_callback,
             operator_inbox=mission_handle.operator_inbox if mission_handle is not None else None,
             budget_controller=budget_controller,
             is_root=True,
             disable_dedupe=disable_dedupe,
+            instruction=instruction,
+            diff_scope=diff_scope,
         )
 
         egress_client = session_bundle.get("egress_client") if session_bundle else None
@@ -814,7 +847,9 @@ async def run_synapse_scan(
                 mission_handle=mission_handle,
                 coordinator=coordinator,
                 owned_provider=owned_provider,
+                callback_store=callback_store,
             )
+            close_agent_session(root_session)
 
     return _finalize_mission_reports(
         resolved_run_id=resolved_run_id,

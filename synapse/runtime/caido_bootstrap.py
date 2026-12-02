@@ -118,12 +118,35 @@ async def configure_caido_upstream_proxy(
     return proxy_id
 
 
+async def _ensure_default_scope(client: Client, default_scope_hosts: Sequence[str]) -> None:
+    clean_hosts = [str(h).strip() for h in default_scope_hosts if str(h).strip()]
+    if not clean_hosts:
+        return
+    try:
+        from synapse.tools.proxy import caido_api
+
+        existing = await caido_api.scope_list(client)
+        if existing:
+            return
+        await caido_api.scope_create(
+            client,
+            name="mission-scope",
+            allowlist=list(dict.fromkeys(clean_hosts)),
+            denylist=[],
+        )
+        logger.info("Created default Caido mission scope for %s", clean_hosts)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Skipping default Caido scope creation: %s", exc)
+
+
 async def bootstrap_caido(
     session: BaseSandboxSession,
     *,
     host_url: str,
     container_url: str,
     upstream_proxy: tuple[str, int] | None = None,
+    upstream_denylist: Sequence[str] = (),
+    default_scope_hosts: Sequence[str] = (),
 ) -> Client:
     """Connect to Caido and create + select the ephemeral ``sandbox`` project."""
     from caido_sdk_client import Client, TokenAuthOptions
@@ -141,11 +164,17 @@ async def bootstrap_caido(
         )
         await client.project.select(project.id)
         if upstream_proxy is not None:
+            merged_denylist = list(
+                dict.fromkeys(["localhost", "127.0.0.1", "target.local", *upstream_denylist])
+            )
             await configure_caido_upstream_proxy(
                 client,
                 proxy_host=upstream_proxy[0],
                 proxy_port=upstream_proxy[1],
+                denylist=merged_denylist,
             )
+        if default_scope_hosts:
+            await _ensure_default_scope(client, default_scope_hosts)
     except BaseException:
         with contextlib.suppress(Exception):
             await client.aclose()

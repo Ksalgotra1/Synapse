@@ -14,7 +14,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from agents import RunConfig, Runner, SQLiteSession
-from agents.exceptions import ModelBehaviorError, ModelRefusalError, ToolTimeoutError, UserError
+from agents.exceptions import (
+    MaxTurnsExceeded,
+    ModelBehaviorError,
+    ModelRefusalError,
+    ToolTimeoutError,
+    UserError,
+)
 from agents.items import MessageOutputItem, ToolCallItem, ToolCallOutputItem
 from agents.run_config import CallModelData, ModelInputData
 from agents.sandbox import SandboxRunConfig
@@ -28,6 +34,7 @@ from synapse.core.hooks import (
     LLM_TURN_KEY,
     BudgetExceededError,
     BudgetPausedError,
+    MidRunCompactionInterruptError,
     MissionBudgetController,
     SubagentBudgetReservedError,
     UsageBudgetHooks,
@@ -39,9 +46,11 @@ from synapse.llm.compaction import (
     is_context_overflow,
     maybe_compact_session,
 )
+from synapse.llm.context_budget import context_window
 from synapse.llm.pricing import extract_provider_reported_cost, streamed_provider_costs
 from synapse.llm.reasoning_stream import (
     KeyPoolManager,
+    ProviderKeyPoolRegistry,
     ProviderRefusalError,
     extract_retry_after,
     extract_stream_deltas,
@@ -62,7 +71,7 @@ from synapse.tools.output_store import (
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
 
     from agents.models.interface import ModelProvider
     from agents.sandbox import SandboxAgent
@@ -75,14 +84,18 @@ if TYPE_CHECKING:
     from synapse.report.state import ReportState
     from synapse.server.events import MissionEventBus
     from synapse.skills import RoleType
+    from synapse.tools.auth_vault import AuthVaultStore
     from synapse.tools.blackboard import CoverageStore, NotesStore, TodosStore
+    from synapse.tools.callback_tools import CallbackStore
     from synapse.tools.threat_model import ThreatModelStore
 
 
 logger = logging.getLogger(__name__)
 
 _MAX_TRANSIENT_ATTEMPTS = 4
-_MAX_RESUME_CYCLES = 40
+_MAX_ERROR_RESUME_CYCLES = 40
+_MAX_WAIT_WAKEUPS = 250
+_MAX_RESUME_CYCLES = _MAX_WAIT_WAKEUPS
 _MAX_CLOSURE_NUDGES = 2
 
 
@@ -111,6 +124,9 @@ class AgentRunContext:
     notes_store: NotesStore | None = None
     todos_store: TodosStore | None = None
     coverage_store: CoverageStore | None = None
+    auth_vault_store: AuthVaultStore | None = None
+    callback_store: CallbackStore | None = None
+    workspace_mounts: Sequence[Mapping[str, Any]] = ()
     interactive: bool = False
     user_input_callback: Any = None
     operator_inbox: OperatorInbox | None = None
@@ -120,6 +136,8 @@ class AgentRunContext:
     supports_images: bool = True
     report_id: str | None = None
     disable_dedupe: bool = False
+    instruction: str | None = None
+    diff_scope: str | None = None
     loaded_skills: set[str] = field(default_factory=set)
     tool_flags: dict[str, bool] = field(default_factory=dict)
     extra: dict[str, Any] = field(default_factory=dict)
@@ -130,6 +148,8 @@ class AgentRunContext:
     _agent_reasoning_tokens: int = field(default=0, init=False, repr=False)
     _agent_cost_usd: float = field(default=0.0, init=False, repr=False)
     _last_input_tokens: int = field(default=0, init=False, repr=False)
+    _last_compact_check_turn: int | None = field(default=None, init=False, repr=False)
+    _last_compacted_turn: int | None = field(default=None, init=False, repr=False)
     _compaction_failures: list[int] = field(default_factory=lambda: [0], init=False, repr=False)
 
     def to_tool_context(self) -> dict[str, Any]:
@@ -143,6 +163,7 @@ class AgentRunContext:
             "caido_client": self.caido_client,
             "event_bus": self.event_bus,
             "ledger": self.ledger,
+            "request_logger": self.request_logger,
             "budget_controller": self.budget_controller,
             "is_root": self.is_root,
             "soft_turn_limit": self.soft_turn_limit,
@@ -154,6 +175,9 @@ class AgentRunContext:
             "notes_store": self.notes_store,
             "todos_store": self.todos_store,
             "coverage_store": self.coverage_store,
+            "auth_vault_store": self.auth_vault_store,
+            "callback_store": self.callback_store,
+            "workspace_mounts": list(self.workspace_mounts),
             "interactive": self.interactive,
             "user_input_callback": self.user_input_callback,
             "report_id": self.report_id,
@@ -180,6 +204,7 @@ class AgentLoopResult:
     output_tokens: int = 0
     reasoning_tokens: int = 0
     cost_usd: float = 0.0
+    termination_reason: str | None = None
 
 
 def _emit_event(
@@ -265,20 +290,32 @@ def _make_spill_writer(sandbox_session: BaseSandboxSession | None) -> Any:
     return _write_spill
 
 
-def _record_completed_usage(
+def _usage_turn_key(ctx: AgentRunContext, resp: Any) -> str:
+    hook_state = ctx.extra.get("_hook_state")
+    if isinstance(hook_state, dict) and LLM_TURN_KEY in hook_state:
+        return f"turn:{int(hook_state[LLM_TURN_KEY])}"
+    resp_id = getattr(resp, "response_id", None) or getattr(resp, "id", None)
+    if isinstance(resp_id, str) and resp_id and resp_id != "__fake_id__":
+        return f"resp:{resp_id}"
+    return f"seq:{ctx._agent_requests + 1}"
+
+
+def _record_usage_once(
     ctx: AgentRunContext,
-    raw_event: RawResponsesStreamEvent,
+    resp: Any,
     *,
     model_name: str,
     started_at: float,
+    recorded_keys: set[str] | None = None,
 ) -> None:
-    data = raw_event.data
-    if getattr(data, "type", None) != "response.completed":
-        return
-    resp = getattr(data, "response", None)
     usage = getattr(resp, "usage", None) if resp is not None else None
     if usage is None:
         return
+    turn_key = _usage_turn_key(ctx, resp)
+    if recorded_keys is not None:
+        if turn_key in recorded_keys:
+            return
+        recorded_keys.add(turn_key)
 
     in_tokens = int(getattr(usage, "input_tokens", 0) or 0)
     out_tokens = int(getattr(usage, "output_tokens", 0) or 0)
@@ -290,14 +327,15 @@ def _record_completed_usage(
     out_details = getattr(usage, "output_tokens_details", None)
     reason_tokens = int(getattr(out_details, "reasoning_tokens", 0) or 0) if out_details else 0
 
-    observed_cost = extract_provider_reported_cost(resp) or streamed_provider_costs.take(
-        getattr(resp, "id", None)
-    )
+    resp_id = getattr(resp, "response_id", None) or getattr(resp, "id", None)
+    observed_cost = extract_provider_reported_cost(resp) or streamed_provider_costs.take(resp_id)
     ctx._last_input_tokens = in_tokens
+    ctx._last_compact_check_turn = None
 
     cost = 0.0
+    pricing_src = "unknown"
     if ctx.ledger is not None:
-        cost = ctx.ledger.record(
+        cost, pricing_src = ctx.ledger.record_with_source(
             model=model_name,
             input_tokens=in_tokens,
             cached_input_tokens=cached_tokens,
@@ -306,6 +344,8 @@ def _record_completed_usage(
             reasoning_tokens=reason_tokens,
             observed_cost_usd=observed_cost,
         )
+    elif observed_cost is not None and observed_cost > 0:
+        cost, pricing_src = float(observed_cost), "provider"
     ctx._agent_requests += 1
     ctx._agent_input_tokens += in_tokens
     ctx._agent_cached_input_tokens += cached_tokens
@@ -327,7 +367,29 @@ def _record_completed_usage(
             output_tokens=out_tokens,
             reasoning_tokens=reason_tokens,
             cost_usd=cost,
+            pricing_source=pricing_src,
         )
+
+
+def _record_completed_usage(
+    ctx: AgentRunContext,
+    raw_event: RawResponsesStreamEvent,
+    *,
+    model_name: str,
+    started_at: float,
+    recorded_keys: set[str] | None = None,
+) -> None:
+    data = raw_event.data
+    if getattr(data, "type", None) != "response.completed":
+        return
+    resp = getattr(data, "response", None)
+    _record_usage_once(
+        ctx,
+        resp,
+        model_name=model_name,
+        started_at=started_at,
+        recorded_keys=recorded_keys,
+    )
 
 
 def _strip_dangling_calls(items: list[Any]) -> list[Any]:
@@ -377,7 +439,24 @@ async def _salvage_stream_to_session(
         and len(replay) >= len(pre_run_items)
         and replay[: len(pre_run_items)] == pre_run_items
     )
-    desired = replay if has_prefix else [*pre_run_items, *replay]
+    if has_prefix:
+        desired = replay
+    else:
+        seen_sigs = [json.dumps(it, sort_keys=True, default=str) for it in pre_run_items]
+        replay_sigs = [json.dumps(it, sort_keys=True, default=str) for it in replay]
+        overlap = 0
+        for k in range(min(len(seen_sigs), len(replay_sigs)), 0, -1):
+            if seen_sigs[:k] == replay_sigs[:k]:
+                overlap = k
+                break
+        if overlap > 0:
+            desired = [*pre_run_items, *replay[overlap:]]
+        else:
+            seen_set = set(seen_sigs)
+            extra = [
+                it for it, sig in zip(replay, replay_sigs, strict=True) if sig not in seen_set
+            ]
+            desired = [*pre_run_items, *extra]
     if len(desired) <= len(pre_run_items):
         return
     cleaned = _strip_dangling_calls(desired)
@@ -536,10 +615,28 @@ async def _compact_with_context(
         todos_store=run_ctx.todos_store,
         notes_store=run_ctx.notes_store,
         threat_model_store=run_ctx.threat_model_store,
+        auth_vault_store=run_ctx.auth_vault_store,
         coordinator=run_ctx.coordinator,
+        instruction=run_ctx.instruction,
+        diff_scope=run_ctx.diff_scope,
     )
     spill_writer = _make_spill_writer(sandbox_session)
     resolved_model = model_name or run_ctx.model_name
+    current_turn = int(run_ctx.extra.get(LLM_TURN_KEY, 0) or 0)
+
+    def _handle_compacted(payload: dict[str, Any]) -> None:
+        run_ctx._last_compacted_turn = current_turn
+        if payload.get("tier") in (0, 2, 3):
+            preloaded = (
+                set(get_agent_preloaded_skills(agent)) if agent is not None else set()
+            )
+            run_ctx.loaded_skills.clear()
+            run_ctx.loaded_skills.update(preloaded)
+            run_ctx.extra["loaded_skills"] = run_ctx.loaded_skills
+            if run_ctx.coordinator is not None:
+                run_ctx.coordinator.reset_dynamic_loaded_skills(run_ctx.agent_id)
+        _emit_event(run_ctx, "context_compacted", payload)
+
     compacted = await maybe_compact_session(
         sqlite_session,
         context_settings=cfg.context,
@@ -556,11 +653,42 @@ async def _compact_with_context(
         request_logger=run_ctx.request_logger,
         agent_id=run_ctx.agent_id,
         failure_counter=run_ctx._compaction_failures,
-        on_compacted=lambda payload: _emit_event(run_ctx, "context_compacted", payload),
+        on_compacted=_handle_compacted,
+        current_turn=current_turn,
+        last_compacted_turn=None if force else run_ctx._last_compacted_turn,
     )
+    run_ctx._last_compact_check_turn = current_turn
     if compacted:
         run_ctx._last_input_tokens = 0
     return compacted
+
+
+def _should_trigger_midrun_compaction(
+    run_ctx: AgentRunContext,
+    *,
+    cfg: Settings,
+    model_name: str,
+) -> bool:
+    if not cfg.context.auto_compact or run_ctx._last_input_tokens <= 0:
+        return False
+    current_turn = int(run_ctx.extra.get(LLM_TURN_KEY, 0) or 0)
+    if run_ctx._last_compact_check_turn == current_turn:
+        return False
+    if run_ctx._last_compacted_turn is not None:
+        min_gap = int(getattr(cfg.context, "min_turns_between_compactions", 0) or 0)
+        if min_gap > 0 and (current_turn - run_ctx._last_compacted_turn) < min_gap:
+            return False
+    raw_win = context_window(model_name, fallback=cfg.context.fallback_context_tokens)
+    eff_cap = int(getattr(cfg.context, "effective_context_window", 0) or 0)
+    window = min(raw_win, eff_cap) if eff_cap > 0 else raw_win
+    reserve = max(cfg.context.compact_buffer_tokens, min(20_000, max(1, window // 4)))
+    usable = max(cfg.context.keep_tokens, window - reserve)
+    trigger = (
+        int(usable * cfg.context.microcompact_trigger_ratio)
+        if cfg.context.microcompact_enabled
+        else usable
+    )
+    return run_ctx._last_input_tokens > trigger
 
 
 async def _attempt_recovery(
@@ -657,6 +785,7 @@ async def _drain_stream_events(
     call_id_to_name: dict[str, str],
     turn_started: float | None = None,
     turn_clock: list[float] | None = None,
+    recorded_keys: set[str] | None = None,
 ) -> bool:
     clock = turn_clock if turn_clock is not None else [
         time.monotonic() if turn_started is None else turn_started
@@ -682,6 +811,7 @@ async def _drain_stream_events(
                     stream_event,
                     model_name=model_name,
                     started_at=clock[0],
+                    recorded_keys=recorded_keys,
                 )
                 clock[0] = time.monotonic()
         elif isinstance(stream_event, RunItemStreamEvent):
@@ -760,8 +890,8 @@ _PERSISTENT_TOOL_CTX_KEYS: tuple[str, ...] = (
     "_last_reports_seen_ids",
     "_finish_stale_rejected_once",
     "_last_notes_seen_ids",
-    "_finish_unread_notes_rejected_once",
-    "_finish_open_coverage_advised_once",
+    "_finish_unread_notes_watermark",
+    "_finish_gap_watermark",
     "_mend_pr_missing_bounced_once",
     "_executive_summary",
 )
@@ -824,7 +954,23 @@ async def _stream_single_attempt(
     finish_confirmed = False
     pre_run_items = list(await sqlite_session.get_items()) if sqlite_session is not None else []
     interrupt_evt, has_unread_op, clear_interrupt = _resolve_operator_interrupt(run_ctx)
+    recorded_keys: set[str] = set()
+    clock_ref = turn_clock if turn_clock is not None else [
+        time.monotonic() if turn_started is None else turn_started
+    ]
     tool_ctx = run_ctx.to_tool_context()
+    tool_ctx["_on_llm_end_usage"] = lambda resp: _record_usage_once(
+        run_ctx,
+        resp,
+        model_name=model_name,
+        started_at=clock_ref[0],
+        recorded_keys=recorded_keys,
+    )
+    if sqlite_session is not None and run_ctx.settings is not None:
+        cfg_ref = run_ctx.settings
+        tool_ctx["_on_midrun_compact_check"] = lambda: _should_trigger_midrun_compaction(
+            run_ctx, cfg=cfg_ref, model_name=model_name
+        )
     stream_res = Runner.run_streamed(
         agent,
         input=current_input,
@@ -850,7 +996,8 @@ async def _stream_single_attempt(
                 model_name=model_name,
                 call_id_to_name=call_id_to_name,
                 turn_started=turn_started,
-                turn_clock=turn_clock,
+                turn_clock=clock_ref,
+                recorded_keys=recorded_keys,
             )
         except asyncio.CancelledError:
             if not is_preempted():
@@ -961,7 +1108,6 @@ def _build_steering_input_filter(
             )
 
         lines = [
-            "",
             "[LIVE OPERATOR / COORDINATION MESSAGES]",
             "Account for these newly received messages immediately on your next step:",
         ]
@@ -969,11 +1115,19 @@ def _build_steering_input_filter(
             sender_name = str(msg.get("sender_name") or msg.get("sender_id") or "Operator")
             sender_role = str(msg.get("sender_role") or "OPERATOR")
             lines.append(f"- [{sender_role}] {sender_name}: {msg.get('message', '')}")
-        base_inst = call_data.model_data.instructions or ""
-        updated_inst = f"{base_inst}\n" + "\n".join(lines) if base_inst else "\n".join(lines[1:])
+        steer_text = "\n".join(lines)
+        tail_items = (
+            list(filtered_input)
+            if isinstance(filtered_input, list)
+            else ([{"role": "user", "content": str(filtered_input)}] if filtered_input else [])
+        )
+        last_item = tail_items[-1] if tail_items else None
+        if not (isinstance(last_item, Mapping) and last_item.get("content") == steer_text):
+            tail_items.append({"role": "user", "content": steer_text})
+        # Append steering at tail to preserve prefix KV cache on instructions and earlier turns.
         return ModelInputData(
-            input=filtered_input,
-            instructions=updated_inst,
+            input=tail_items,
+            instructions=call_data.model_data.instructions,
         )
 
     return _filter
@@ -1001,7 +1155,8 @@ async def _run_with_transient_retries(
     active_input = current_input
     last_error: str | None = None
 
-    for attempt in range(1, _MAX_TRANSIENT_ATTEMPTS + 1):
+    attempt = 1
+    while attempt <= _MAX_TRANSIENT_ATTEMPTS:
         turn_clock = [time.monotonic()]
         if sqlite_session is not None:
             max_imgs = 0 if not run_ctx.supports_images else cfg.runtime.max_context_images
@@ -1039,6 +1194,9 @@ async def _run_with_transient_retries(
                 turn_clock=turn_clock,
                 hooks=hooks,
             )
+        except MidRunCompactionInterruptError:
+            active_input = "Continue from where your previous step paused after context compaction."
+            continue
         except (
             asyncio.CancelledError,
             BudgetPausedError,
@@ -1047,6 +1205,8 @@ async def _run_with_transient_retries(
             OperatorSteerInterruptError,
         ):
             raise
+        except MaxTurnsExceeded:
+            return False, None, False, f"Max turns ({max_turns}) reached."
         except Exception as exc:
             err_msg = failure_text(exc)
             last_error = err_msg
@@ -1069,7 +1229,7 @@ async def _run_with_transient_retries(
                 policy_retried=policy_retried,
                 pool=pool,
                 last_leased_key=(
-                    last_leased_key[0] or getattr(model_provider, "last_leased_key", None)
+                    getattr(model_provider, "last_leased_key", None) or last_leased_key[0]
                 ),
                 model_provider=model_provider,
                 model_name=model_name,
@@ -1079,6 +1239,7 @@ async def _run_with_transient_retries(
             if retry:
                 if next_input is not None:
                     active_input = next_input
+                attempt += 1
                 continue
             logger.exception("Agent %s failed: %s", run_ctx.agent_name, err_msg)
             return False, None, False, last_error
@@ -1203,7 +1364,7 @@ def _prepare_loop_runtime(
     *,
     max_turns: int,
     provider: ModelProvider | None,
-    key_pool: KeyPoolManager | None,
+    key_pool: KeyPoolManager | ProviderKeyPoolRegistry | None,
 ) -> tuple[
     Settings,
     str,
@@ -1220,7 +1381,11 @@ def _prepare_loop_runtime(
         or cfg.llm.model_for_role(run_ctx.role)
         or DEFAULT_MODEL
     )
-    pool = key_pool or KeyPoolManager(cfg.llm.resolved_api_keys(model_name))
+    pool = (
+        key_pool.pool_for(model_name)
+        if isinstance(key_pool, ProviderKeyPoolRegistry)
+        else (key_pool or KeyPoolManager(cfg.llm.resolved_api_keys(model_name)))
+    )
     last_leased_key: list[str | None] = [None]
 
     def _lease(_model: str | None) -> str | None:
@@ -1256,31 +1421,37 @@ def _finalize_loop_result(
     status: Literal["completed", "failed", "stopped"],
     final_output: Any,
     last_error: str | None,
+    termination_reason: str | None = None,
 ) -> AgentLoopResult:
     reqs, in_t, cached_t, out_t, reason_t, cost = _snapshot_metrics(run_ctx)
-    _emit_event(
-        run_ctx,
-        "agent_lifecycle",
-        {
-            "status": status,
-            "error": last_error if status != "completed" else None,
-            "cost_usd": cost,
-            "requests": reqs,
-        },
+    effective_error = (
+        None
+        if status == "completed"
+        else (last_error or "Agent execution ended without completion confirmation.")
     )
+    lifecycle_payload: dict[str, Any] = {
+        "status": status,
+        "error": effective_error,
+        "cost_usd": cost,
+        "requests": reqs,
+    }
+    if termination_reason:
+        lifecycle_payload["termination_reason"] = termination_reason
+    _emit_event(run_ctx, "agent_lifecycle", lifecycle_payload)
     return AgentLoopResult(
         agent_id=run_ctx.agent_id,
         agent_name=run_ctx.agent_name,
         role=run_ctx.role,
         status=status,
         final_output=final_output,
-        error=last_error if status != "completed" else None,
+        error=effective_error,
         requests=reqs,
         input_tokens=in_t,
         cached_input_tokens=cached_t,
         output_tokens=out_t,
         reasoning_tokens=reason_t,
         cost_usd=cost,
+        termination_reason=termination_reason,
     )
 
 
@@ -1335,6 +1506,102 @@ def _remaining_cumulative_turns(run_ctx: AgentRunContext, max_turns: int) -> int
     return max_turns - int(raw_turns or 0)
 
 
+async def _advance_after_cycle(
+    *,
+    run_ctx: AgentRunContext,
+    closure_nudges: int,
+    require_finish_tool: bool,
+    wait_cycles: int,
+) -> tuple[str | None, int, int]:
+    next_input, closure_nudges = await _next_coordination_input(
+        run_ctx=run_ctx,
+        coord=run_ctx.coordinator,
+        closure_nudges=closure_nudges,
+        require_finish_tool=require_finish_tool,
+    )
+    if next_input is None:
+        running_kids = (
+            run_ctx.coordinator.running_children(run_ctx.agent_id)
+            if run_ctx.coordinator is not None
+            else []
+        )
+        if running_kids and wait_cycles < _MAX_WAIT_WAKEUPS - 1:
+            return (
+                (
+                    f"Child agent(s) {running_kids} are still active. Call "
+                    "`wait_for_agents(...)` or `stop_agent(...)` before concluding."
+                ),
+                closure_nudges,
+                wait_cycles + 1,
+            )
+        return None, closure_nudges, wait_cycles
+    return next_input, closure_nudges, wait_cycles + 1
+
+
+async def _execute_cycle_step(
+    *,
+    agent: SandboxAgent[Any],
+    current_input: str,
+    run_ctx: AgentRunContext,
+    model_provider: ModelProvider,
+    model_settings: Any,
+    sandbox_session: Any,
+    sqlite_session: SQLiteSession | None,
+    cfg: Settings,
+    remaining_turns: int,
+    model_name: str,
+    call_id_to_name: dict[str, str],
+    pool: KeyPoolManager,
+    last_leased_key: list[str | None],
+    hooks: UsageBudgetHooks | None,
+) -> tuple[
+    Literal["continue", "pause_retry", "done"],
+    Literal["completed", "failed", "stopped"] | None,
+    Any,
+    str | None,
+    str | None,
+    str,
+]:
+    """Run one transient-retried turn cycle and classify pause, budget, or completion exit."""
+    try:
+        ok, final_output, finish_ok, last_error = await _run_with_transient_retries(
+            agent=agent,
+            current_input=current_input,
+            run_ctx=run_ctx,
+            model_provider=model_provider,
+            model_settings=model_settings,
+            sandbox_session=sandbox_session,
+            sqlite_session=sqlite_session,
+            cfg=cfg,
+            max_turns=remaining_turns,
+            model_name=model_name,
+            call_id_to_name=call_id_to_name,
+            pool=pool,
+            last_leased_key=last_leased_key,
+            hooks=hooks,
+        )
+    except BudgetPausedError as paused:
+        ok_pause, pause_err, resumed_input = await _resume_after_budget_pause(
+            run_ctx, paused, sqlite_session, current_input
+        )
+        return (
+            ("pause_retry", None, None, None, None, resumed_input)
+            if ok_pause
+            else ("done", "stopped", None, pause_err, None, current_input)
+        )
+    except OperatorSteerInterruptError:
+        return "continue", None, None, None, None, current_input
+    except (SubagentBudgetReservedError, BudgetExceededError) as budget_exc:
+        return "done", "stopped", None, str(budget_exc), None, current_input
+
+    if not ok:
+        term = "max_turns_reached" if (last_error and "Max turns (" in last_error) else None
+        return "done", "failed", final_output, last_error, term, current_input
+    if finish_ok:
+        return "done", "completed", final_output, last_error, None, current_input
+    return "continue", None, final_output, last_error, None, current_input
+
+
 async def run_agent_loop(
     *,
     agent: SandboxAgent[Any],
@@ -1344,7 +1611,7 @@ async def run_agent_loop(
     sqlite_session: SQLiteSession | None = None,
     max_turns: int = 500,
     provider: ModelProvider | None = None,
-    key_pool: KeyPoolManager | None = None,
+    key_pool: KeyPoolManager | ProviderKeyPoolRegistry | None = None,
     require_finish_tool: bool = False,
 ) -> AgentLoopResult:
     """Execute *agent* cleanly with wait/mailbox resume, reasoning/tool events, and retries."""
@@ -1364,18 +1631,23 @@ async def run_agent_loop(
     current_input = initial_input
     final_output: Any = None
     last_error: str | None = None
+    termination_reason: str | None = None
     status: Literal["completed", "failed", "stopped"] = "failed"
-    closure_nudges = resume_cycles = 0
+    closure_nudges = wait_cycles = error_cycles = 0
 
     try:
-        while resume_cycles < _MAX_RESUME_CYCLES:
+        while wait_cycles < _MAX_WAIT_WAKEUPS and error_cycles < _MAX_ERROR_RESUME_CYCLES:
             remaining_turns = _remaining_cumulative_turns(run_ctx, max_turns)
             if remaining_turns <= 0:
-                status, last_error = "completed", f"Cumulative max_turns ({max_turns}) reached."
+                status, last_error, termination_reason = (
+                    "completed",
+                    f"Cumulative max_turns ({max_turns}) reached.",
+                    "max_turns_reached",
+                )
                 break
             run_ctx.extra.pop("_active_cycle_messages", None)
-            try:
-                ok, final_output, finish_ok, last_error = await _run_with_transient_retries(
+            outcome, exit_status, final_output, last_error, term_reason, current_input = (
+                await _execute_cycle_step(
                     agent=agent,
                     current_input=current_input,
                     run_ctx=run_ctx,
@@ -1384,42 +1656,40 @@ async def run_agent_loop(
                     sandbox_session=sandbox_session,
                     sqlite_session=sqlite_session,
                     cfg=cfg,
-                    max_turns=remaining_turns,
+                    remaining_turns=remaining_turns,
                     model_name=model_name,
                     call_id_to_name=call_id_to_name,
                     pool=pool,
                     last_leased_key=last_leased_key,
                     hooks=hooks,
                 )
-            except BudgetPausedError as paused:
-                ok_pause, pause_err, current_input = await _resume_after_budget_pause(
-                    run_ctx, paused, sqlite_session, current_input
-                )
-                if ok_pause:
-                    continue
-                status, last_error = "stopped", pause_err
+            )
+            if term_reason is not None:
+                termination_reason = term_reason
+            if outcome == "pause_retry":
+                continue
+            if outcome == "done" and exit_status is not None:
+                if exit_status == "failed":
+                    error_cycles += 1
+                status = exit_status
                 break
-            except OperatorSteerInterruptError:
-                pass
-            except (SubagentBudgetReservedError, BudgetExceededError) as budget_exc:
-                status, last_error = "stopped", str(budget_exc)
-                break
-            else:
-                resume_cycles += 1
-                if not ok or finish_ok:
-                    status = "completed" if ok else "failed"
-                    break
 
-            next_input, closure_nudges = await _next_coordination_input(
+            next_input, closure_nudges, wait_cycles = await _advance_after_cycle(
                 run_ctx=run_ctx,
-                coord=run_ctx.coordinator,
                 closure_nudges=closure_nudges,
                 require_finish_tool=require_finish_tool,
+                wait_cycles=wait_cycles,
             )
             if next_input is None:
                 status = "completed"
                 break
             current_input = next_input
+        else:
+            if status == "failed" and not last_error:
+                last_error = (
+                    f"Agent wait/resume cycle limit reached "
+                    f"(waits={wait_cycles}, errors={error_cycles})."
+                )
     except asyncio.CancelledError:
         _emit_stopped_on_cancel(run_ctx)
         raise
@@ -1432,4 +1702,5 @@ async def run_agent_loop(
         status=status,
         final_output=final_output,
         last_error=last_error,
+        termination_reason=termination_reason,
     )

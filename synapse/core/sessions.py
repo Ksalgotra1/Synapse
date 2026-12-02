@@ -134,6 +134,16 @@ _ORCHESTRATION_TOOL_NAMES: frozenset[str] = frozenset(
 )
 
 
+def close_agent_session(session: Any) -> None:
+    """Deterministically close open SQLiteSession database handles without raising."""
+    if session is None:
+        return
+    close_fn = getattr(session, "close", None)
+    if callable(close_fn):
+        with contextlib.suppress(Exception):
+            close_fn()
+
+
 def configure_sqlite_pragmas(
     db_path: Path | str,
     *,

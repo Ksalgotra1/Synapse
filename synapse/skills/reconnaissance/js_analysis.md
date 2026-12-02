@@ -55,7 +55,7 @@ async def collect_js_bundles() -> None:
         txt = f.read_text(encoding="utf-8", errors="replace")
         for m in chunk_ref_re.findall(txt):
             clean = m.lstrip("./")
-            for origin_root in {u.split("/", 3)[:3] for u in seen if "://" in u}:
+            for origin_root in {tuple(u.split("/", 3)[:3]) for u in seen if "://" in u}:
                 root_url = "/".join(origin_root)
                 candidate_chunks.add(f"{root_url}/{clean}")
     from caido_api import make_http_client

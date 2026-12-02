@@ -39,11 +39,19 @@ _PROXY_TOOL_NAMES: frozenset[str] = frozenset(
         "list_requests",
         "view_request",
         "repeat_request",
+        "send_request",
         "list_sitemap",
         "view_sitemap_entry",
         "scope_rules",
     }
 )
+_CODE_TOOL_NAMES: frozenset[str] = frozenset(
+    {"read_file", "search_code", "list_files", "ast_search"}
+)
+_AUTH_VAULT_TOOL_NAMES: frozenset[str] = frozenset(
+    {"register_principal", "list_principals", "diff_replay"}
+)
+_CALLBACK_TOOL_NAMES: frozenset[str] = frozenset({"create_callback_url", "poll_callbacks"})
 _AGENT_GRAPH_TOOL_NAMES: frozenset[str] = frozenset(
     {"create_agent", "view_agent_graph", "send_message_to_agent", "wait_for_agents", "stop_agent"}
 )
@@ -83,6 +91,11 @@ class ToolCapabilityFlags:
     has_todos: bool = False
     has_web_search: bool = False
     has_wait_for_user: bool = False
+    has_code_tools: bool = False
+    has_auth_vault: bool = False
+    has_auth_vault_write: bool = False
+    has_callbacks: bool = False
+    has_proxy_active: bool = False
 
     def to_skill_context(self) -> dict[str, bool]:
         """Return template context flags consumed by ``template: jinja`` skills."""
@@ -116,10 +129,11 @@ def resolve_tool_flags(
     """Derive ``ToolCapabilityFlags`` from registered tool names or default core capabilities."""
     if available_tools is None:
         return ToolCapabilityFlags(
-            has_shell=True,
+            has_shell=(role != "CORE"),
             has_filesystem=False,
             has_view_image=role in ("CORE", "BREACH"),
             has_proxy=True,
+            has_proxy_active=(role != "CORE"),
             has_threat_model_write=(role == "CORE"),
             has_coverage=bool(coverage_tools) if coverage_tools is not None else False,
         )
@@ -130,6 +144,7 @@ def resolve_tool_flags(
         has_filesystem="apply_patch" in tool_set,
         has_view_image="view_image" in tool_set,
         has_proxy=bool(tool_set & _PROXY_TOOL_NAMES),
+        has_proxy_active=bool(tool_set & {"repeat_request", "send_request", "scope_rules"}),
         has_agent_graph=bool(tool_set & _AGENT_GRAPH_TOOL_NAMES),
         has_threat_model=bool(tool_set & _THREAT_MODEL_TOOL_NAMES),
         has_threat_model_write=bool(tool_set & {"save_threat_model", "amend_threat_model"}),
@@ -147,6 +162,10 @@ def resolve_tool_flags(
         has_todos=bool(tool_set & _TODO_TOOL_NAMES),
         has_web_search="web_search" in tool_set,
         has_wait_for_user="wait_for_user" in tool_set,
+        has_code_tools=bool(tool_set & _CODE_TOOL_NAMES),
+        has_auth_vault=bool(tool_set & _AUTH_VAULT_TOOL_NAMES),
+        has_auth_vault_write=bool(tool_set & {"register_principal", "diff_replay"}),
+        has_callbacks=bool(tool_set & _CALLBACK_TOOL_NAMES),
     )
 
 
@@ -176,22 +195,49 @@ def _safe_load_from_catalog(
     )
 
 
+_LIVE_TARGET_TYPES = frozenset({"web_application", "ip_address", "domain", "url"})
+_CODE_TARGET_TYPES = frozenset({"local_code", "repository", "git_repo"})
+_CLOUD_TARGET_TYPES = frozenset({"cloud", "aws", "gcp", "azure", "kubernetes", "infrastructure"})
+
+
+def classify_target_archetypes(
+    targets: Sequence[Mapping[str, Any]] | None,
+    *,
+    is_whitebox: bool | None = None,
+) -> dict[str, bool]:
+    """Classify target descriptors into structural archetypes without stack heuristics."""
+    items = list(targets or ())
+    has_live = any(
+        str(t.get("type") or "").strip().lower() in _LIVE_TARGET_TYPES
+        or str(t.get("original") or "").strip().lower().startswith(("http://", "https://"))
+        for t in items
+    )
+    has_code = (
+        any(str(t.get("type") or "").strip().lower() in _CODE_TARGET_TYPES for t in items)
+        if is_whitebox is None
+        else bool(is_whitebox)
+    )
+    has_cloud = any(
+        str(t.get("type") or "").strip().lower() in _CLOUD_TARGET_TYPES
+        for t in items
+    )
+    return {
+        "web_api": has_live,
+        "cli_library": has_code and not has_live and not has_cloud,
+        "cloud_iac": has_cloud,
+        "whitebox": has_code,
+        "hybrid": has_live and has_code,
+    }
+
+
 def classify_target_modes(
     targets: Sequence[Mapping[str, Any]] | None,
     *,
     is_whitebox: bool | None = None,
 ) -> tuple[bool, bool]:
     """Return ``(has_web_target, is_hybrid_mode)`` inferred from target descriptors."""
-    items = list(targets or ())
-    has_live = any(
-        str(t.get("type") or "").strip() in ("web_application", "ip_address") for t in items
-    )
-    has_code = (
-        any(str(t.get("type") or "").strip() in ("local_code", "repository") for t in items)
-        if is_whitebox is None
-        else bool(is_whitebox)
-    )
-    return (has_live or not has_code), (has_live and has_code)
+    modes = classify_target_archetypes(targets, is_whitebox=is_whitebox)
+    return (modes["web_api"] or not modes["whitebox"]), modes["hybrid"]
 
 
 def _default_shared_skill_names(
@@ -208,7 +254,6 @@ def _default_shared_skill_names(
     if role == "CORE":
         names.extend(
             [
-                "scan_modes/default",
                 "coordination/root_agent",
                 "analysis/severity_calibration",
             ]
@@ -218,24 +263,22 @@ def _default_shared_skill_names(
         if is_whitebox:
             names.append("coordination/source_aware_whitebox")
     elif role == "BREACH":
-        names.append("scan_modes/default")
+        names.extend(["scan_modes/default", "analysis/severity_calibration"])
         if is_diff_scoped:
             names.append("scan_modes/diff")
-        if is_whitebox:
-            names.append("coordination/source_aware_whitebox")
     elif role == "MEND":
         names.extend(
             [
-                "analysis/fix_verification",
-                "analysis/mend_remediation",
+                "remediation/fix_verification",
+                "remediation/mend_remediation",
                 "tooling/python",
             ]
         )
     elif role == "GATE":
         names.extend(
             [
-                "analysis/fix_verification",
-                "analysis/gate_review",
+                "remediation/fix_verification",
+                "remediation/gate_review",
             ]
         )
     return names
@@ -342,6 +385,7 @@ def render_system_prompt(
     available_tools: Collection[str] | None = None,
     supports_images: bool = True,
     extra_context: str | None = None,
+    runtime_policy_lines: Sequence[str] | None = None,
     skills_dir: Path | None = None,
 ) -> str:
     """Render ``system_prompt.jinja`` for *role* with shared prefix + ``<cache_point>``."""
@@ -418,6 +462,7 @@ def render_system_prompt(
         interactive=interactive,
         report_tool=report_tool,
         extra_context=extra_context,
+        runtime_policy_lines=list(runtime_policy_lines or ()),
         shared_skills=shared_pairs,
         requested_skills=requested_pairs,
         skills_catalog_xml=catalog_xml,
@@ -457,6 +502,7 @@ def render_scope_prompt(
 __all__ = [
     "PROMPTS_DIR",
     "ToolCapabilityFlags",
+    "classify_target_archetypes",
     "classify_target_modes",
     "render_scope_prompt",
     "render_system_prompt",

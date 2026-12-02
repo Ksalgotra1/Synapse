@@ -15,6 +15,7 @@ from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
+from urllib.parse import urlsplit
 
 import docker
 from agents.sandbox.entries import BaseEntry, LocalDir
@@ -266,11 +267,13 @@ def _build_deferred_bundle(
     caido_fn: Any,
     gw_holder: dict[str, Any],
     on_ready: Any = None,
+    expected_supports_pty: bool = False,
 ) -> dict[str, Any]:
     deferred = DeferredSandboxSession(
         bring_up,
         manifest=manifest,
         exposed_ports=(_CONTAINER_CAIDO_PORT,),
+        expected_supports_pty=expected_supports_pty,
     )
     bundle: dict[str, Any] = {
         "client": DeferredSandboxClient(deferred),
@@ -580,6 +583,50 @@ def _warn_open_and_tls_limits(
         report("Warning: TLS CLI tools bypass CONNECT path inspection")
 
 
+def _extract_target_hosts(targets: Sequence[Mapping[str, Any]] | None) -> list[str]:
+    hosts: list[str] = []
+    for entry in targets or ():
+        raw = str(
+            (entry.get("details") or {}).get("target_url")
+            or entry.get("original")
+            or entry.get("value")
+            or ""
+        ).strip()
+        if not raw:
+            continue
+        hn = (
+            urlsplit(raw).hostname
+            if "://" in raw
+            else raw.split("/", 1)[0].split(":", 1)[0]
+        )
+        clean_hn = (hn or "").strip().lower()
+        if clean_hn and clean_hn not in hosts and not clean_hn.startswith((".", "/")):
+            hosts.append(clean_hn)
+    return hosts
+
+
+def _extract_dotless_target_hosts(
+    cfg: Any,
+    targets: Sequence[Mapping[str, Any]] | None,
+) -> list[str]:
+    if not cfg.runtime.docker_network:
+        return []
+    hosts: list[str] = []
+    for entry in targets or ():
+        raw = str(
+            (entry.get("details") or {}).get("target_url")
+            or entry.get("original")
+            or entry.get("value")
+            or ""
+        ).strip()
+        if "://" not in raw:
+            continue
+        hn = (urlsplit(raw).hostname or "").strip().lower()
+        if hn and "." not in hn and hn not in ("localhost", "target.local") and hn not in hosts:
+            hosts.append(hn)
+    return hosts
+
+
 async def create_or_reuse(
     scan_id: str,
     *,
@@ -660,6 +707,9 @@ async def create_or_reuse(
         logger.debug("Caido host endpoint resolved: %s", host_caido_url)
         return host_caido_url
 
+    def _dotless_target_hosts() -> list[str]:
+        return _extract_dotless_target_hosts(cfg, targets)
+
     def _caido(session: Any, host_caido_url: str) -> Any:
         upstream = ("synapse-egress", EGRESS_PROXY_PORT) if gw_holder.get("state") else None
         return bootstrap_caido(
@@ -667,6 +717,8 @@ async def create_or_reuse(
             host_url=host_caido_url,
             container_url=container_caido_url,
             upstream_proxy=upstream,
+            upstream_denylist=_dotless_target_hosts(),
+            default_scope_hosts=_extract_target_hosts(targets),
         )
 
     def _on_deferred_ready(
@@ -697,6 +749,7 @@ async def create_or_reuse(
             caido_fn=_caido,
             gw_holder=gw_holder,
             on_ready=_on_deferred_ready,
+            expected_supports_pty=(backend_name == "docker"),
         )
         _record_runtime_state(
             scan_id,

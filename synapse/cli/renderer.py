@@ -12,6 +12,7 @@ from rich.panel import Panel
 from rich.text import Text
 
 from synapse.cli.tui_state import append_reasoning_delta
+from synapse.llm.request_log import format_cost_usd
 from synapse.server.events import MissionEvent
 
 
@@ -137,12 +138,14 @@ class RichMissionRenderer:
         )
         in_tok = cached_tok = out_tok = 0
         cost = 0.0
+        has_est = False
         if self.ledger is not None:
             snap = self.ledger.snapshot()
             in_tok = snap.input_tokens
             cached_tok = snap.cached_input_tokens
             out_tok = snap.output_tokens
             cost = snap.total_cost_usd
+            has_est = snap.has_estimated_cost
 
         footer_text = Text()
         total_seen = len(self.agents_by_id) or len(self.active_agents)
@@ -164,7 +167,10 @@ class RichMissionRenderer:
             f"  |  Tokens In:{in_tok} (Cache:{cached_tok}) Out:{out_tok}",
             style="dim",
         )
-        footer_text.append(f"  |  ${cost:.4f}", style="green")
+        footer_text.append(
+            f"  |  {format_cost_usd(cost, has_estimated_cost=has_est)}",
+            style="green",
+        )
         footer_text.append(f"  |  {elapsed:.1f}s", style="dim")
         return Panel(footer_text, border_style="bright_black", padding=(0, 1))
 

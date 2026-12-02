@@ -647,3 +647,166 @@ async def test_replay_send_raw_retries_transport_already_connected() -> None:
     assert recovered["status"] == "DONE"
     assert recovered["request_id"] == "777"
     assert recovered["response_raw"] == b"HTTP/1.1 200 OK\r\n\r\nretried"
+
+
+async def test_phase1_spill_hygiene_wire_decode_and_bytes_safe_replay() -> None:
+    import base64
+    import gzip
+
+    from synapse.tools import output_store
+
+    assert output_store.SPILL_DIR == "/tmp/synapse-tool-output"
+
+    # ANSI/CR stripping + newline-snapped head/tail preview + /tmp spill path
+    spilled_paths: list[str] = []
+
+    async def _fake_spill(spill_id: str, content: str) -> str:
+        del content
+        path = f"{output_store.SPILL_DIR}/{spill_id}.txt"
+        spilled_paths.append(path)
+        return path
+
+    tok = output_store.configure_spill_writer(_fake_spill)
+    try:
+        noisy = "\x1b[31merr-line-1\x1b[0m\rprogress 50%\rprogress 100%\n" + ("ok-row\n" * 60)
+        bounded = await output_store.bound_and_store(noisy, max_lines=100, max_bytes=260)
+    finally:
+        output_store.reset_spill_writer(tok)
+    assert "\x1b[" not in bounded
+    assert "progress 50%" not in bounded
+    assert len(spilled_paths) == 1
+    assert "/tmp/synapse-tool-output/" in bounded
+
+    # Chunked + gzip + repeated Set-Cookie response decoding
+    inner = gzip.compress(b'{"status":"decoded-ok"}')
+    chunk = f"{len(inner):x}\r\n".encode("ascii") + inner + b"\r\n0\r\n\r\n"
+    raw_resp = (
+        b"HTTP/1.1 200 OK\r\n"
+        b"Transfer-Encoding: chunked\r\n"
+        b"Content-Encoding: gzip\r\n"
+        b"Set-Cookie: a=1; Path=/\r\n"
+        b"Set-Cookie: b=2; HttpOnly\r\n\r\n"
+    ) + chunk
+    parsed = caido_api.parse_raw_response(raw_resp)
+    assert parsed is not None
+    assert parsed["body"] == '{"status":"decoded-ok"}'
+    assert parsed["set_cookies"] == ["a=1; Path=/", "b=2; HttpOnly"]
+    assert parsed["decoded_from"] == ["chunked", "gzip"]
+
+    # Bytes-safe multipart/binary body + Host sync + Content-Length: 0 + repeated query params
+    raw_req = (
+        b"POST /upload?tag=a&tag=b HTTP/1.1\r\n"
+        b"Host: old.example\r\n"
+        b"Content-Length: 3\r\n\r\n"
+        b"\x00\xff\xfe"
+    )
+    comps = caido_api.parse_raw_request_bytes(raw_req)
+    assert comps["body_bytes"] == b"\x00\xff\xfe"
+    mods = {
+        "url": "https://new.example:8443/upload?tag=a&tag=b",
+        "params": {"extra": ["1", "2"]},
+        "body_base64": base64.b64encode(b"\x89PNG\r\n\x1a\n").decode("ascii"),
+    }
+    full_url = caido_api.full_url_from_components(
+        SimpleNamespace(host="old.example", port=443, is_tls=True), comps, mods
+    )
+    mod = caido_api.apply_modifications(comps, mods, full_url)
+    assert mod["headers"]["Host"] == "new.example:8443"
+    assert "tag=a&tag=b" in mod["url"]
+    assert "extra=1&extra=2" in mod["url"]
+    _, rebuilt = caido_api.build_raw_request(
+        method="POST",
+        url="https://new.example/empty",
+        headers={"Host": "new.example"},
+        body="",
+    )
+    assert b"Content-Length: 0\r\n" in rebuilt
+
+    # search_pattern reports scanned_chars/total_chars warning when truncated
+    big = "A" * (proxy_tools._MAX_SEARCH_CONTENT_CHARS + 50)
+    hits = proxy_tools._format_search_hits(big, "B")
+    assert hits["scanned_chars"] == proxy_tools._MAX_SEARCH_CONTENT_CHARS
+    assert hits["total_chars"] == len(big)
+    assert hits["truncated"] is True
+    assert "warning" in hits
+
+
+async def test_phase2_compact_list_requests_and_sitemap_request_ids() -> None:
+    from datetime import UTC, datetime
+
+    req_dt = datetime(2026, 1, 1, tzinfo=UTC)
+    edge = SimpleNamespace(
+        cursor="c" * 75,
+        node=SimpleNamespace(
+            request=SimpleNamespace(
+                id="r-1",
+                host="example.com",
+                port=443,
+                method="GET",
+                path="/api",
+                query="",
+                is_tls=True,
+                created_at=req_dt,
+            ),
+            response=SimpleNamespace(
+                id="resp-1",
+                status_code=200,
+                length=12,
+                created_at=req_dt,
+                roundtrip_time=5,
+            ),
+        ),
+    )
+
+    async def _fake_list(*_a: Any, **_kw: Any) -> Any:
+        return SimpleNamespace(
+            edges=[edge],
+            page_info=SimpleNamespace(
+                has_next_page=False,
+                has_previous_page=False,
+                start_cursor="sc",
+                end_cursor="ec",
+            ),
+        )
+
+    orig_lr = caido_api.list_requests_with_client
+    caido_api.list_requests_with_client = _fake_list  # type: ignore[assignment]
+    try:
+        ctx = ToolContext(
+            context={"caido_client": SimpleNamespace()},
+            tool_name="list_requests",
+            tool_call_id="c-lr",
+            tool_arguments="{}",
+        )
+        res = json.loads(await proxy_tools.list_requests.on_invoke_tool(ctx, "{}"))
+    finally:
+        caido_api.list_requests_with_client = orig_lr  # type: ignore[assignment]
+    assert "cursor" not in res["entries"][0]
+    assert res["page_info"]["end_cursor"] == "ec"
+
+    class _FakeGql:
+        async def query(self, doc: str, variables: dict[str, Any] | None = None) -> dict[str, Any]:
+            assert "requests(" in doc and "id method path" in doc
+            del variables
+            return {
+                "sitemapEntry": {
+                    "id": "sm-1",
+                    "kind": "REQUEST",
+                    "label": "/api",
+                    "hasDescendants": False,
+                    "request": {"id": "req-primary", "method": "GET", "path": "/api"},
+                    "requests": {
+                        "edges": [
+                            {"node": {"id": "req-rel", "method": "POST", "path": "/api"}}
+                        ],
+                        "count": {"value": 1},
+                    },
+                }
+            }
+
+    sm = await caido_api.view_sitemap_entry_with_client(
+        SimpleNamespace(graphql=_FakeGql()),  # type: ignore[arg-type]
+        "sm-1",
+    )
+    assert sm["entry"]["request"]["id"] == "req-primary"
+    assert sm["entry"]["related_requests"]["requests"][0]["id"] == "req-rel"

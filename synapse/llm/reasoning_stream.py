@@ -203,6 +203,48 @@ class KeyPoolManager:
             )
 
 
+class ProviderKeyPoolRegistry:
+    """Thread-safe registry isolating ``KeyPoolManager`` by ``(provider_family, api_base)``."""
+
+    def __init__(self, settings: Any) -> None:
+        self._settings = settings
+        self._pools: dict[tuple[str, str], KeyPoolManager] = {}
+        self._lock = threading.Lock()
+
+    def _bucket_key(self, model: str | None) -> tuple[str, str]:
+        from synapse.config.settings import provider_family_for_model  # noqa: PLC0415
+
+        family = provider_family_for_model(model or getattr(self._settings.llm, "model", None))
+        api_base = str(getattr(self._settings.llm, "api_base", "") or "").strip().lower()
+        return family, api_base
+
+    def pool_for(self, model: str | None = None) -> KeyPoolManager:
+        """Return the dedicated ``KeyPoolManager`` scoped to *model*'s provider family & base."""
+        bkey = self._bucket_key(model)
+        with self._lock:
+            existing = self._pools.get(bkey)
+            if existing is not None:
+                return existing
+            keys = self._settings.llm.resolved_api_keys(model=model)
+            created = KeyPoolManager(keys)
+            self._pools[bkey] = created
+            return created
+
+    def lease_key(self, model: str | None = None) -> str | None:
+        """Lease a key from the pool matching *model*'s provider family & base."""
+        return self.pool_for(model).lease_key()
+
+    def mark_rate_limited(
+        self,
+        key: str | None,
+        *,
+        model: str | None = None,
+        retry_after: float = 15.0,
+    ) -> None:
+        """Mark *key* limited within the pool matching *model*."""
+        self.pool_for(model).mark_rate_limited(key, retry_after=retry_after)
+
+
 def _iter_exc_chain(exc: BaseException) -> list[BaseException]:
     chain: list[BaseException] = []
     seen: set[int] = set()

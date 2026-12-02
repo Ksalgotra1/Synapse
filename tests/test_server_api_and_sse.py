@@ -706,10 +706,12 @@ async def test_live_midturn_steering_single_agent_and_wait_for_user(tmp_path: Pa
     tool_started = asyncio.Event()
     prompt_asked = asyncio.Event()
     seen_inst: list[str] = []
+    seen_inp: list[str] = []
     seen_prompt_answer: list[str] = []
 
     async def _steering_turns(turn: int, inst: str, inp: Any) -> AsyncIterator[Any]:
         seen_inst.append(inst)
+        seen_inp.append(json.dumps(inp))
         if turn == 1:
             # First call a shell tool, pause inside session.exec so operator can steer mid-streak!
             for item in _tool_turn(
@@ -729,8 +731,8 @@ async def test_live_midturn_steering_single_agent_and_wait_for_user(tmp_path: Pa
             seen_prompt_answer.append(json.dumps(inp))
             for item in _tool_turn(
                 "s_fin",
-                "finish_scan",
-                {"executive_summary": "Done after operator steering"},
+                "agent_finish",
+                {"summary": "Done after operator steering", "findings_count": 0},
                 resp_id="rs_3",
             ):
                 yield item
@@ -776,7 +778,7 @@ async def test_live_midturn_steering_single_agent_and_wait_for_user(tmp_path: Pa
             json={
                 "targets": [str(repo)],
                 "single_agent": True,
-                "role": "CORE",
+                "role": "BREACH",
                 "interactive": True,
             },
         )
@@ -784,7 +786,7 @@ async def test_live_midturn_steering_single_agent_and_wait_for_user(tmp_path: Pa
 
         await asyncio.wait_for(tool_started.wait(), timeout=5.0)
         steer_resp = await client.post(
-            f"/api/missions/{mid}/agents/core-root/steer",
+            f"/api/missions/{mid}/agents/breach-root/steer",
             json={"message": "Prioritize multi-tenant header checks", "priority": "urgent"},
         )
         assert steer_resp.status_code == 200
@@ -801,7 +803,7 @@ async def test_live_midturn_steering_single_agent_and_wait_for_user(tmp_path: Pa
         assert prompt_asked.is_set()
 
         reply_resp = await client.post(
-            f"/api/missions/{mid}/agents/core-root/steer",
+            f"/api/missions/{mid}/agents/breach-root/steer",
             json={"message": "tenant=acme-staging"},
         )
         assert reply_resp.status_code == 200
@@ -813,13 +815,14 @@ async def test_live_midturn_steering_single_agent_and_wait_for_user(tmp_path: Pa
                 break
             await asyncio.sleep(0.02)
         assert final["status"] == "completed"
-        assert any("[LIVE OPERATOR / COORDINATION MESSAGES]" in i for i in seen_inst)
-        assert any("Prioritize multi-tenant header checks" in i for i in seen_inst)
+        assert len(set(seen_inst)) == 1
+        assert any("[LIVE OPERATOR / COORDINATION MESSAGES]" in p for p in seen_inp)
+        assert any("Prioritize multi-tenant header checks" in p for p in seen_inp)
         assert any("acme-staging" in s for s in seen_prompt_answer)
 
         # Steering an inactive mission returns 409 Conflict cleanly.
         stale = await client.post(
-            f"/api/missions/{mid}/agents/core-root/steer",
+            f"/api/missions/{mid}/agents/breach-root/steer",
             json={"message": "too late"},
         )
         assert stale.status_code == 409

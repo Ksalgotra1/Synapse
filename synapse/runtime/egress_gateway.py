@@ -27,6 +27,7 @@ if __package__:
         EgressPolicy,
         check_destination,
         check_request_path,
+        is_authorized_target_destination,
         is_blocked_ip,
         normalize_host,
     )
@@ -35,12 +36,13 @@ else:
         EgressPolicy,
         check_destination,
         check_request_path,
+        is_authorized_target_destination,
         is_blocked_ip,
         normalize_host,
     )
 
 
-_MAX_HEADER_BYTES = 65_536
+_MAX_HEADER_BYTES = 262_144
 _MAX_BODY_BYTES = 1_048_576
 _PIPE_CHUNK = 65_536
 logger = logging.getLogger(__name__)
@@ -480,7 +482,11 @@ class EgressGatewayServer:
         host = sp.hostname
         port = sp.port or 80
         host_hdr = _host_header_hostname(header_lines)
-        if host_hdr is not None and normalize_host(host_hdr) != normalize_host(host):
+        if (
+            host_hdr is not None
+            and normalize_host(host_hdr) != normalize_host(host)
+            and not is_authorized_target_destination(host, port, policy)
+        ):
             blocked_exc = EgressBlockedError(host, port, "host_header_mismatch")
             self._record_blocked(method, blocked_exc)
             await self._send_http_error(writer, 403, "SYNAPSE egress blocked: Host mismatch")
@@ -714,20 +720,24 @@ class EgressGatewayServer:
 
     async def start(self) -> None:
         """Bind proxy (:3128 internal), Caido tunnel (:48080 bridge), and control (:3129 bridge)."""
+        stream_limit = 262_144
         proxy_srv = await asyncio.start_server(
             self._handle_proxy_client,
             self.internal_host,
             self.proxy_port,
+            limit=stream_limit,
         )
         ctrl_srv = await asyncio.start_server(
             self._handle_control_client,
             self.bridge_host,
             self.control_port,
+            limit=stream_limit,
         )
         caido_srv = await asyncio.start_server(
             self._handle_caido_tunnel,
             self.bridge_host,
             self.caido_port,
+            limit=stream_limit,
         )
         self._servers = [proxy_srv, ctrl_srv, caido_srv]
         self.proxy_port = int(proxy_srv.sockets[0].getsockname()[1])

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import threading
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -46,6 +46,13 @@ def _pricing_for_model(
     )
 
 
+def format_cost_usd(cost_usd: float, *, has_estimated_cost: bool = False) -> str:
+    """Format spend transparently, marking estimated/non-provider costs with ``~$... est``."""
+    if has_estimated_cost and cost_usd > 0:
+        return f"~${cost_usd:.4f} est"
+    return f"${cost_usd:.4f}"
+
+
 @dataclass
 class TokenCostSnapshot:
     requests: int
@@ -55,6 +62,8 @@ class TokenCostSnapshot:
     reasoning_tokens: int
     total_cost_usd: float
     cache_write_tokens: int = 0
+    pricing_sources: dict[str, int] = field(default_factory=dict)
+    has_estimated_cost: bool = False
 
 
 class TokenCostLedger:
@@ -70,6 +79,7 @@ class TokenCostLedger:
         self.output_tokens = 0
         self.reasoning_tokens = 0
         self.total_cost_usd = 0.0
+        self.pricing_sources: dict[str, int] = {}
 
     def hydrate(self, snapshot: TokenCostSnapshot) -> None:
         """Seed cumulative counters from a previously persisted run snapshot."""
@@ -81,8 +91,11 @@ class TokenCostLedger:
             self.output_tokens = max(0, int(snapshot.output_tokens))
             self.reasoning_tokens = max(0, int(snapshot.reasoning_tokens))
             self.total_cost_usd = max(0.0, float(snapshot.total_cost_usd))
+            self.pricing_sources = {
+                str(k): max(0, int(v)) for k, v in (snapshot.pricing_sources or {}).items()
+            }
 
-    def record(
+    def record_with_source(
         self,
         *,
         model: str | None,
@@ -92,9 +105,9 @@ class TokenCostLedger:
         output_tokens: int = 0,
         reasoning_tokens: int = 0,
         observed_cost_usd: float | None = None,
-    ) -> float:
-        """Record one completed response's token counts and return its USD cost."""
-        cost, _source = estimate_model_cost_usd(
+    ) -> tuple[float, str]:
+        """Record one completed response's tokens and return ``(usd_cost, pricing_source)``."""
+        cost, source = estimate_model_cost_usd(
             model=model,
             input_tokens=input_tokens,
             cached_input_tokens=cached_input_tokens,
@@ -112,11 +125,37 @@ class TokenCostLedger:
             self.output_tokens += max(0, output_tokens)
             self.reasoning_tokens += max(0, reasoning_tokens)
             self.total_cost_usd += cost
+            self.pricing_sources[source] = self.pricing_sources.get(source, 0) + 1
+        return cost, source
+
+    def record(
+        self,
+        *,
+        model: str | None,
+        input_tokens: int = 0,
+        cached_input_tokens: int = 0,
+        cache_write_tokens: int = 0,
+        output_tokens: int = 0,
+        reasoning_tokens: int = 0,
+        observed_cost_usd: float | None = None,
+    ) -> float:
+        """Record one completed response's token counts and return its USD cost."""
+        cost, _source = self.record_with_source(
+            model=model,
+            input_tokens=input_tokens,
+            cached_input_tokens=cached_input_tokens,
+            cache_write_tokens=cache_write_tokens,
+            output_tokens=output_tokens,
+            reasoning_tokens=reasoning_tokens,
+            observed_cost_usd=observed_cost_usd,
+        )
         return cost
 
     def snapshot(self) -> TokenCostSnapshot:
         """Return a consistent point-in-time usage/cost snapshot."""
         with self._lock:
+            sources_copy = dict(self.pricing_sources)
+            has_est = any(src != "provider" and cnt > 0 for src, cnt in sources_copy.items())
             return TokenCostSnapshot(
                 requests=self.requests,
                 input_tokens=self.input_tokens,
@@ -125,6 +164,8 @@ class TokenCostLedger:
                 reasoning_tokens=self.reasoning_tokens,
                 total_cost_usd=round(self.total_cost_usd, 6),
                 cache_write_tokens=self.cache_write_tokens,
+                pricing_sources=sources_copy,
+                has_estimated_cost=has_est,
             )
 
 
@@ -150,6 +191,7 @@ class RequestLogger:
         output_tokens: int = 0,
         reasoning_tokens: int = 0,
         cost_usd: float = 0.0,
+        pricing_source: str | None = None,
         error: str | None = None,
     ) -> dict[str, Any]:
         """Write one JSONL request record synchronously under a thread lock."""
@@ -167,6 +209,8 @@ class RequestLogger:
             "reasoning_tokens": reasoning_tokens,
             "cost_usd": round(cost_usd, 6),
         }
+        if pricing_source:
+            entry["pricing_source"] = pricing_source
         if error:
             entry["error"] = redact_text(error)
         line = json.dumps(entry, ensure_ascii=False)
@@ -180,7 +224,7 @@ class RequestLogger:
 
 
 def summarize_request_log(run_dir: Path | str) -> TokenCostSnapshot:
-    """Aggregate accumulated request/token/cost metrics from ``llm_requests.jsonl``."""
+    """Aggregate completed request/token/cost metrics from ``llm_requests.jsonl``."""
     log_path = Path(run_dir) / "llm_requests.jsonl"
     if not log_path.is_file():
         return TokenCostSnapshot(0, 0, 0, 0, 0, 0.0, 0)
@@ -192,6 +236,7 @@ def summarize_request_log(run_dir: Path | str) -> TokenCostSnapshot:
     out_tok = 0
     reason_tok = 0
     total_cost = 0.0
+    pricing_sources: dict[str, int] = {}
     for raw_line in log_path.read_text(encoding="utf-8", errors="replace").splitlines():
         line = raw_line.strip()
         if not line:
@@ -202,6 +247,8 @@ def summarize_request_log(run_dir: Path | str) -> TokenCostSnapshot:
             continue
         if not isinstance(parsed, dict):
             continue
+        if str(parsed.get("status") or "").lower() == "error":
+            continue
         requests += 1
         in_tok += max(0, int(parsed.get("input_tokens") or 0))
         cached_tok += max(0, int(parsed.get("cached_input_tokens") or 0))
@@ -209,6 +256,10 @@ def summarize_request_log(run_dir: Path | str) -> TokenCostSnapshot:
         out_tok += max(0, int(parsed.get("output_tokens") or 0))
         reason_tok += max(0, int(parsed.get("reasoning_tokens") or 0))
         total_cost += max(0.0, float(parsed.get("cost_usd") or 0.0))
+        src = str(parsed.get("pricing_source") or "").strip()
+        if src:
+            pricing_sources[src] = pricing_sources.get(src, 0) + 1
+    has_est = any(src != "provider" and cnt > 0 for src, cnt in pricing_sources.items())
     return TokenCostSnapshot(
         requests=requests,
         input_tokens=in_tok,
@@ -217,4 +268,6 @@ def summarize_request_log(run_dir: Path | str) -> TokenCostSnapshot:
         reasoning_tokens=reason_tok,
         total_cost_usd=round(total_cost, 6),
         cache_write_tokens=cache_write_tok,
+        pricing_sources=pricing_sources,
+        has_estimated_cost=has_est,
     )

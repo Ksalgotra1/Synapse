@@ -92,6 +92,20 @@ class TurnToolCallLimiter:
                 return event.model_copy(update={"response": new_resp})
         return event
 
+    def _is_suppressed_arg_event(
+        self,
+        etype: Any,
+        event: TResponseStreamEvent,
+        suppressed_keys: set[str],
+        suppressed_item_ids: set[str],
+    ) -> bool:
+        if etype not in _ARGUMENT_EVENT_TYPES:
+            return False
+        item_id = _attr_or_key(event, "item_id")
+        return bool(
+            item_id and (str(item_id) in suppressed_item_ids or f"id:{item_id}" in suppressed_keys)
+        )
+
     async def filter_stream(
         self,
         stream: AsyncIterator[TResponseStreamEvent],
@@ -104,6 +118,7 @@ class TurnToolCallLimiter:
 
         accepted_keys: set[str] = set()
         suppressed_keys: set[str] = set()
+        suppressed_item_ids: set[str] = set()
         tool_calls_seen = 0
 
         async for event in stream:
@@ -112,20 +127,22 @@ class TurnToolCallLimiter:
                 item = _attr_or_key(event, "item")
                 if item is not None and is_tool_call_output_item(item):
                     key = _item_key(item) or f"idx:{_attr_or_key(event, 'output_index')}"
-                    if key in suppressed_keys:
+                    raw_item_id = _attr_or_key(item, "id")
+                    if key in suppressed_keys or (
+                        raw_item_id and str(raw_item_id) in suppressed_item_ids
+                    ):
                         continue
                     if key not in accepted_keys:
                         tool_calls_seen += 1
                         if tool_calls_seen > self.max_calls:
                             suppressed_keys.add(key)
+                            if raw_item_id:
+                                suppressed_item_ids.add(str(raw_item_id))
                             continue
                         accepted_keys.add(key)
                 yield event
-            elif etype in _ARGUMENT_EVENT_TYPES:
-                item_id = _attr_or_key(event, "item_id")
-                if item_id and f"id:{item_id}" in suppressed_keys:
-                    continue
-                yield event
+            elif self._is_suppressed_arg_event(etype, event, suppressed_keys, suppressed_item_ids):
+                continue
             elif etype == "response.completed":
                 yield self._rewrite_completed_event(event)
             else:

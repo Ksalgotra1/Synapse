@@ -79,7 +79,7 @@ def test_skill_catalog_triggers_length_and_internal_hiding() -> None:
 
     breach_xml = render_skills_catalog_xml("BREACH")
     assert len(breach_xml) < 16500, f"BREACH Level-1 XML unexpectedly large: {len(breach_xml)}"
-    assert 'count="94"' in breach_xml
+    assert 'count="91"' in breach_xml
     assert "scan_modes/" not in breach_xml
     assert "coordination/" not in breach_xml
 
@@ -344,9 +344,9 @@ def test_owasp_and_synapse_exclusive_skills_present() -> None:
         "vulnerabilities/agentic_system_security",
         "vulnerabilities/llm_prompt_injection",
         "technologies/llm_applications",
-        "analysis/fix_verification",
-        "analysis/mend_remediation",
-        "analysis/gate_review",
+        "remediation/fix_verification",
+        "remediation/mend_remediation",
+        "remediation/gate_review",
         "analysis/zero_day_hunting",
         "tooling/caido_proxy",
         "tooling/interactive_pty",
@@ -465,13 +465,13 @@ def test_role_skill_category_restrictions() -> None:
 
     mend_skills = get_available_skills("MEND")
     assert {m.category for m in mend_skills.values()} <= ALLOWED_SKILL_CATEGORIES_BY_ROLE["MEND"]
-    assert "analysis/fix_verification" in mend_skills
+    assert "remediation/fix_verification" in mend_skills
     with pytest.raises(ValueError, match="not permitted for role MEND"):
         load_skill_content("vulnerabilities/rce", "MEND")
 
     gate_skills = get_available_skills("GATE")
-    assert {m.category for m in gate_skills.values()} == {"analysis"}
-    assert "analysis/gate_review" in gate_skills
+    assert {m.category for m in gate_skills.values()} == {"analysis", "remediation"}
+    assert "remediation/gate_review" in gate_skills
     with pytest.raises(ValueError, match="not permitted for role GATE"):
         load_skill_content("tooling/python", "GATE")
 
@@ -491,7 +491,8 @@ async def test_load_skill_batch_deduplication_resources_and_role_enforcement() -
     assert "scan_modes/default" in preloaded
     assert "tooling/python" not in preloaded
     assert "analysis/counterevidence" not in preloaded
-    assert "analysis/severity_calibration" not in preloaded
+    assert "analysis/severity_calibration" in preloaded
+    assert "coordination/source_aware_whitebox" not in preloaded
 
     shared_ctx: dict[str, object] = {"role": "BREACH", "preloaded_skills": preloaded}
 
@@ -1008,7 +1009,7 @@ def test_prompt_listed_tools_match_real_registered_tools() -> None:
 
         real_tools = (
             {t.name for t in agent.tools}
-            | {"exec_command", "write_stdin"}
+            | ({"exec_command", "write_stdin"} if role != "CORE" else set())
             | ({"view_image"} if role in ("CORE", "BREACH") else set())
         )
         section = re.search(r"\nTOOLS:\n(.*?)\n</execution_guidelines>", agent.instructions, re.S)
@@ -1019,11 +1020,15 @@ def test_prompt_listed_tools_match_real_registered_tools() -> None:
             assert listed <= real_tools, f"{role} lists unregistered tools: {listed - real_tools}"
             assert "apply_patch" not in listed
             assert "view_image" in listed
+            if role == "CORE":
+                assert "exec_command" not in listed
+                assert "write_stdin" not in listed
             if role == "BREACH":
                 expected_proxy = {
                     "list_requests",
                     "view_request",
                     "repeat_request",
+                    "send_request",
                     "list_sitemap",
                     "view_sitemap_entry",
                     "scope_rules",
@@ -1104,7 +1109,7 @@ def test_full_mission_tools_match_prompt_listed_tools_across_all_roles() -> None
         )
         real_tools = (
             {t.name for t in agent.tools}
-            | {"exec_command", "write_stdin"}
+            | ({"exec_command", "write_stdin"} if role != "CORE" else set())
             | ({"view_image"} if role in ("CORE", "BREACH") else set())
         )
         section = re.search(
@@ -1477,7 +1482,8 @@ def test_core_delegatable_catalog_aliases_and_browser_hybrid_preloads() -> None:
     assert "scan_modes/default" in breach_preloaded
     assert "tooling/agent_browser" not in breach_preloaded
     assert "analysis/counterevidence" not in breach_preloaded
-    assert "analysis/severity_calibration" not in breach_preloaded
+    assert "analysis/severity_calibration" in breach_preloaded
+    assert "coordination/source_aware_whitebox" not in breach_preloaded
     assert "Combined Mode" in breach_web.instructions
     assert "target.local" in breach_web.instructions
 
@@ -1641,3 +1647,76 @@ def test_web_surface_discovery_skill_aliases_and_no_speed_priming() -> None:
 
     ffuf_text = (SKILLS_ROOT / "tooling" / "ffuf.md").read_text(encoding="utf-8")
     assert "-O simple|json" in ffuf_text
+
+
+@pytest.mark.asyncio
+async def test_phase2_load_skill_compact_partial_batch_and_preloaded_header() -> None:
+    prompt_txt = render_system_prompt(agent_name="B-Pre", role="BREACH", skills=["xss"])
+    assert "Preloaded Skills (already injected above; do not re-load):" in prompt_txt
+
+    ctx = ToolContext(
+        context={"role": "BREACH", "preloaded_skills": set()},
+        tool_name="load_skill",
+        tool_call_id="c-p2",
+        tool_arguments='{"skills":["idor"]}',
+    )
+    single_res = json.loads(
+        await load_skill.on_invoke_tool(ctx, json.dumps({"skills": ["idor"]}))
+    )
+    assert single_res["success"] is True
+    assert "content" not in single_res
+    assert "content" in single_res["results"][0]
+
+    partial_res = json.loads(
+        await load_skill.on_invoke_tool(ctx, json.dumps({"skills": ["xxe", "nonexistent_x"]}))
+    )
+    assert partial_res["success"] is True
+    assert [r["skill"] for r in partial_res["results"]] == ["vulnerabilities/xxe"]
+    assert len(partial_res["errors"]) == 1
+
+
+def test_phase3_core_readonly_proxy_catalog_triggers_and_js_snippet() -> None:
+    from synapse.skills import render_delegatable_skills_catalog_xml
+
+    core_mission_tools = build_mission_tools(role="CORE", has_web_search=True)
+    core_tool_names = {t.name for t in core_mission_tools}
+    expected_readonly = {"list_requests", "view_request", "list_sitemap", "view_sitemap_entry"}
+    assert expected_readonly <= core_tool_names
+    assert "repeat_request" not in core_tool_names
+    assert "scope_rules" not in core_tool_names
+
+    core_agent = build_synapse_agent(
+        name="CORE-proxy",
+        role="CORE",
+        extra_tools=core_mission_tools,
+        run_as=None,
+    )
+    core_agent_tools = {t.name for t in core_agent.tools}
+    assert expected_readonly <= core_agent_tools
+    assert "repeat_request" not in core_agent_tools
+    assert "scope_rules" not in core_agent_tools
+    assert resolve_skill_name("analysis/fix_verification") == "remediation/fix_verification"
+    assert resolve_skill_name("analysis/gate_review") == "remediation/gate_review"
+    assert resolve_skill_name("analysis/mend_remediation") == "remediation/mend_remediation"
+
+    # Full routing triggers ("Use when/for ...") preserved in delegatable catalog XML.
+    delegatable = render_delegatable_skills_catalog_xml("BREACH")
+    assert "Use when" in delegatable or "Use for" in delegatable
+
+    # Verify the js_analysis.md origin_root snippet executes without unhashable list TypeError.
+    seen = {"https://app.example.com:8443/static/main.js", "http://127.0.0.1:3000/app.js"}
+    origin_roots = {tuple(u.split("/", 3)[:3]) for u in seen if "://" in u}
+    origins = {"/".join(origin_root) for origin_root in origin_roots}
+    assert origins == {"https://app.example.com:8443", "http://127.0.0.1:3000"}
+
+    # Zero speed-priming words across Phase-3 edited prompt & skill files.
+    speed_re = re.compile(r"\b(fast|rapid|quick|terse|brief)\b", re.IGNORECASE)
+    for rel_path in (
+        PROMPTS_DIR / "system_prompt.jinja",
+        SKILLS_ROOT / "coordination" / "root_agent.md",
+        SKILLS_ROOT / "coordination" / "source_aware_whitebox.md",
+        SKILLS_ROOT / "scan_modes" / "default.md",
+        SKILLS_ROOT / "reconnaissance" / "web_surface_discovery.md",
+    ):
+        text = rel_path.read_text(encoding="utf-8")
+        assert not speed_re.findall(text), f"Speed word in {rel_path}: {speed_re.findall(text)}"

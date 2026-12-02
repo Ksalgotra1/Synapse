@@ -235,6 +235,8 @@ def build_child_task_input(
     max_turns: int | None = None,
     is_whitebox: bool | None = None,
     is_hybrid_mode: bool = False,
+    instruction: str | None = None,
+    diff_scope: str | None = None,
     available_notes: Sequence[Mapping[str, Any]] = (),
 ) -> str:
     """Render a structured delegated task packet with runtime and blackboard context."""
@@ -272,10 +274,20 @@ def build_child_task_input(
         )
     if max_rps is not None and max_rps > 0:
         parts.append(f"Max Request Rate: {max_rps:g} req/s per host")
+    if instruction and str(instruction).strip():
+        parts.append(f"Mission Operator Instruction:\n  {str(instruction).strip()}")
+    if diff_scope and str(diff_scope).strip():
+        parts.append(f"Diff Scope Constraint:\n{str(diff_scope).strip()}")
+
+    valid_notes = [n for n in available_notes if isinstance(n, Mapping) and n.get("note_id")]
+    pinned_cats = {"environment", "credential"}
+    pinned_notes = [n for n in valid_notes if str(n.get("category") or "").lower() in pinned_cats]
+    pinned_ids = {str(n.get("note_id")) for n in pinned_notes}
+    other_notes = [n for n in valid_notes if str(n.get("note_id")) not in pinned_ids][-15:]
+    selected_notes = [*pinned_notes, *other_notes]
     note_lines = [
         f"  - {n.get('note_id')} [{n.get('category') or 'general'}] {n.get('title')}"
-        for n in list(available_notes)[-15:]
-        if isinstance(n, Mapping) and n.get("note_id")
+        for n in selected_notes
     ]
     if note_lines:
         parts.append(

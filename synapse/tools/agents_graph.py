@@ -213,14 +213,18 @@ def send_message_to_agent(
     return json.dumps({"success": True, **delivered}, ensure_ascii=False)
 
 
+WaitMode = Literal["any", "all"]
+
+
 @function_tool
 def wait_for_agents(
     ctx: RunContextWrapper[Any],
     reason: str,
     agent_ids: list[str] | None = None,
     timeout_seconds: int = 300,
+    wait_mode: WaitMode = "any",
 ) -> str:
-    """Block until child agents finish or deliver an inbox message without burning tokens."""
+    """Block until child agents finish (`any` or `all`) or deliver an inbox message."""
     _, caller_id, _, _ = _actor_meta(ctx)
     coordinator = _get_coordinator(ctx)
     if coordinator is None:
@@ -228,12 +232,14 @@ def wait_for_agents(
 
     clean_reason = str(reason or "").strip() or "Waiting for subagent completion or updates"
     bounded_timeout = max(1, min(int(timeout_seconds), 600))
+    normalized_mode: WaitMode = "all" if str(wait_mode).strip().lower() == "all" else "any"
     try:
         outcome = coordinator.prepare_wait(
             agent_id=caller_id,
             reason=clean_reason,
             target_agent_ids=agent_ids,
             timeout_seconds=bounded_timeout,
+            wait_mode=normalized_mode,
         )
     except (KeyError, ValueError, PermissionError) as exc:
         return json.dumps({"success": False, "error": str(exc)}, ensure_ascii=False)
@@ -581,18 +587,7 @@ def agent_finish(
 
 _OPEN_COVERAGE_ADVISORY_MAX_BUDGET_FRAC = 0.70
 _SCA_TOKENS = ("sca", "dependency", "trivy", "retire", "cve")
-_CORE_WEB_VULN_FAMILIES: tuple[str, ...] = (
-    "sql_injection",
-    "authentication_jwt",
-    "idor",
-    "broken_function_level_authorization",
-    "mass_assignment",
-    "path_traversal_lfi_rfi",
-    "information_disclosure",
-    "xss",
-    "business_logic",
-    "race_conditions",
-)
+_TM_PATH_RE = re.compile(r"(?:`(/[^\s`'\"]{2,100})`|(?<=[\s(])(/[A-Za-z0-9._/{}:-]{3,80}))")
 
 
 def _advisory_budget_note(
@@ -662,32 +657,97 @@ def _has_whitebox_sca_gap(
     return not (cov_has_sca or child_has_sca)
 
 
-def _check_web_depth_headroom_gap(
+def _min_headroom_slots(coordinator: AgentCoordinator) -> int:
+    max_agents = max(1, int(getattr(coordinator, "max_agents", 35) or 35))
+    return max(3, int(max_agents * 0.2))
+
+
+def _extract_uncovered_threat_model_surfaces(
     *,
+    inner: dict[str, Any],
+    all_entries: list[dict[str, Any]],
+    findings: list[dict[str, Any]],
+    breach_children: list[dict[str, Any]],
+) -> list[str]:
+    store = inner.get("threat_model_store")
+    if store is None:
+        return []
+    all_fn = getattr(store, "all_models", None)
+    if not callable(all_fn):
+        return []
+    models = all_fn()
+    if not isinstance(models, dict) or not models:
+        return []
+
+    tm_surfaces: list[str] = []
+    seen_tm: set[str] = set()
+    for entry in models.values():
+        if not isinstance(entry, dict):
+            continue
+        blob = str(entry.get("content") or "")
+        for amend in entry.get("amendments") or ():
+            if isinstance(amend, dict):
+                blob += "\n" + str(amend.get("addendum") or "")
+        for match in _TM_PATH_RE.finditer(blob):
+            tok = (match.group(1) or match.group(2) or "").strip().rstrip(".,;:)")
+            norm = tok.lower()
+            if len(norm) >= 3 and norm not in seen_tm:
+                seen_tm.add(norm)
+                tm_surfaces.append(tok)
+
+    if not tm_surfaces:
+        return []
+
+    covered_corpus = " ".join(
+        [
+            str(row.get("surface") or "") + " " + str(row.get("category") or "")
+            for row in all_entries
+        ]
+        + [
+            str(f.get("endpoint") or "") + " " + str(f.get("title") or "")
+            for f in findings
+        ]
+        + [
+            str(c.get("name") or "") + " " + str(c.get("task") or "")
+            for c in breach_children
+        ]
+    ).lower()
+    uncovered = [surf for surf in tm_surfaces if surf.lower() not in covered_corpus]
+    return uncovered if len(uncovered) >= 2 else []
+
+
+def _check_mission_reconciliation_gap(
+    *,
+    inner: dict[str, Any],
     coordinator: AgentCoordinator,
+    all_entries: list[dict[str, Any]],
     breach_children: list[dict[str, Any]],
     remaining_slots: int,
-    completed_breach: int,
     recon_only_gap: bool,
 ) -> tuple[bool, list[str], list[str]]:
-    if (
-        recon_only_gap
-        or remaining_slots < 12
-        or not (2 <= completed_breach <= 8)
-        or not bool(getattr(coordinator, "has_web_target", False))
-    ):
+    if recon_only_gap or remaining_slots < _min_headroom_slots(coordinator):
         return False, [], []
 
     completed_nodes = [
         c for c in breach_children if str(c.get("status") or "").lower() == "completed"
     ]
-    covered_families: set[str] = set()
-    low_turn_children: list[str] = []
+    report_state = inner.get("report_state") or getattr(coordinator, "report_state", None)
+    findings = report_state.list_findings() if report_state is not None else []
+    agent_ids_with_findings = {
+        str((f.get("reported_by") or {}).get("agent_id") or "")
+        for f in findings
+    }
+    agent_ids_with_cov = {
+        str((row.get("created_by") or {}).get("agent_id") or "")
+        for row in all_entries
+        if str(row.get("outcome") or "").strip().lower()
+        in ("reported", "ruled_out", "no_issue_found")
+    }
+    covered_agent_ids = {aid for aid in (agent_ids_with_findings | agent_ids_with_cov) if aid}
+
+    premature_children: list[str] = []
     for child in completed_nodes:
-        for raw_skill in child.get("skills") or ():
-            slug = str(raw_skill).strip().removeprefix("vulnerabilities/")
-            if slug:
-                covered_families.add(slug)
+        aid = str(child.get("agent_id") or "")
         turns_used = child.get("turns_used")
         max_turns = child.get("max_turns")
         if (
@@ -695,17 +755,19 @@ def _check_web_depth_headroom_gap(
             and isinstance(max_turns, int)
             and max_turns >= 20
             and 0 < turns_used < (max_turns * 0.25)
+            and aid not in covered_agent_ids
         ):
-            name = str(child.get("name") or child.get("agent_id") or "child")
-            low_turn_children.append(f"{name} ({turns_used}/{max_turns})")
+            name = str(child.get("name") or aid or "child")
+            premature_children.append(f"{name} ({turns_used}/{max_turns})")
 
-    missing_families = [
-        fam for fam in _CORE_WEB_VULN_FAMILIES if fam not in covered_families
-    ]
-    should_advise = len(missing_families) >= 2 or (
-        len(missing_families) >= 1 and len(low_turn_children) >= 2
+    uncovered_tm_surfaces = _extract_uncovered_threat_model_surfaces(
+        inner=inner,
+        all_entries=all_entries,
+        findings=findings,
+        breach_children=breach_children,
     )
-    return should_advise, missing_families, low_turn_children
+    should_advise = len(premature_children) >= 2 or len(uncovered_tm_surfaces) >= 2
+    return should_advise, uncovered_tm_surfaces, premature_children
 
 
 def _check_unread_notes_before_finish(
@@ -714,7 +776,7 @@ def _check_unread_notes_before_finish(
     caller_id: str,
 ) -> str | None:
     notes_store = inner.get("notes_store")
-    if notes_store is None or inner.get("_finish_unread_notes_rejected_once"):
+    if notes_store is None:
         return None
     child_notes = [
         n
@@ -728,8 +790,11 @@ def _check_unread_notes_before_finish(
     unread = [n for n in child_notes if str(n.get("note_id") or "") not in seen]
     if not unread:
         return None
+    unread_watermark = sorted(str(n.get("note_id") or "") for n in unread)
+    if inner.get("_finish_unread_notes_watermark") == unread_watermark:
+        return None
     if isinstance(ctx.context, dict):
-        ctx.context["_finish_unread_notes_rejected_once"] = True
+        ctx.context["_finish_unread_notes_watermark"] = unread_watermark
     unread_meta = [
         {
             "note_id": n.get("note_id"),
@@ -758,11 +823,12 @@ def _check_unread_notes_before_finish(
 
 def _check_open_gaps_with_headroom(
     *,
+    coordinator: AgentCoordinator,
     all_entries: list[dict[str, Any]],
     remaining_slots: int,
     recon_only_gap: bool,
 ) -> tuple[bool, list[str]]:
-    if recon_only_gap or remaining_slots < 12:
+    if recon_only_gap or remaining_slots < _min_headroom_slots(coordinator):
         return False, []
     open_surfaces = [
         str(row.get("surface") or "").strip()
@@ -778,9 +844,9 @@ def _build_open_coverage_advisory_bits(
     completed_breach: int,
     recon_only_gap: bool,
     sca_gap: bool,
-    depth_headroom_gap: bool,
-    missing_core: list[str],
-    low_turn_children: list[str],
+    reconciliation_gap: bool,
+    uncovered_tm_surfaces: list[str],
+    premature_children: list[str],
     open_gaps_with_headroom: bool,
     open_follow_up_surfaces: list[str],
 ) -> list[str]:
@@ -788,26 +854,27 @@ def _build_open_coverage_advisory_bits(
     if recon_only_gap:
         advisory_bits.append(
             f"only {completed_breach} BREACH child completed so far without Stage-2 "
-            "per-vulnerability-class specialists"
+            "specialist follow-through"
         )
     if sca_gap:
         advisory_bits.append(
             "no dependency/SCA specialist or `create_dependency_report` pass was recorded "
             "on this white-box scan"
         )
-    if depth_headroom_gap:
-        depth_msg = (
-            f"untouched core web classes remain ({', '.join(missing_core[:6])})"
-            if missing_core
-            else ""
-        )
-        if low_turn_children:
-            prefix = f"{depth_msg}; " if depth_msg else ""
-            depth_msg = (
-                f"{prefix}children exited below 25% turn budget: "
-                + ", ".join(low_turn_children)
+    if reconciliation_gap:
+        parts: list[str] = []
+        if uncovered_tm_surfaces:
+            sample_tm = ", ".join(uncovered_tm_surfaces[:6])
+            parts.append(
+                f"{len(uncovered_tm_surfaces)} Threat Model surface(s) show zero child/coverage "
+                f"mapping ({sample_tm})"
             )
-        advisory_bits.append(depth_msg)
+        if premature_children:
+            parts.append(
+                "children exited below 25% turn budget with zero findings or ruled-out proof: "
+                + ", ".join(premature_children)
+            )
+        advisory_bits.append("; ".join(parts))
     if open_gaps_with_headroom:
         sample = ", ".join(open_follow_up_surfaces[:5])
         advisory_bits.append(
@@ -823,11 +890,7 @@ def _check_open_coverage_advisory(
     coordinator: AgentCoordinator | None,
 ) -> str | None:
     remaining_fn = getattr(coordinator, "remaining_agent_slots", None)
-    if (
-        coordinator is None
-        or inner.get("_finish_open_coverage_advised_once")
-        or not callable(remaining_fn)
-    ):
+    if coordinator is None or not callable(remaining_fn):
         return None
     remaining_slots = int(remaining_fn())
     if remaining_slots < 3:
@@ -851,14 +914,18 @@ def _check_open_coverage_advisory(
         all_entries=all_entries,
         breach_children=breach_children,
     )
-    depth_headroom_gap, missing_core, low_turn_children = _check_web_depth_headroom_gap(
-        coordinator=coordinator,
-        breach_children=breach_children,
-        remaining_slots=remaining_slots,
-        completed_breach=completed_breach,
-        recon_only_gap=recon_only_gap,
+    reconciliation_gap, uncovered_tm_surfaces, premature_children = (
+        _check_mission_reconciliation_gap(
+            inner=inner,
+            coordinator=coordinator,
+            all_entries=all_entries,
+            breach_children=breach_children,
+            remaining_slots=remaining_slots,
+            recon_only_gap=recon_only_gap,
+        )
     )
     open_gaps_with_headroom, open_follow_up_surfaces = _check_open_gaps_with_headroom(
+        coordinator=coordinator,
         all_entries=all_entries,
         remaining_slots=remaining_slots,
         recon_only_gap=recon_only_gap,
@@ -866,21 +933,32 @@ def _check_open_coverage_advisory(
     if (
         not recon_only_gap
         and not sca_gap
-        and not depth_headroom_gap
+        and not reconciliation_gap
         and not open_gaps_with_headroom
     ):
         return None
 
+    gap_watermark = {
+        "completed_breach": completed_breach,
+        "recon_only_gap": recon_only_gap,
+        "sca_gap": sca_gap,
+        "tm": uncovered_tm_surfaces[:10],
+        "premature": premature_children[:10],
+        "follow_up": open_follow_up_surfaces[:10],
+    }
+    if inner.get("_finish_gap_watermark") == gap_watermark:
+        return None
+
     if isinstance(ctx.context, dict):
-        ctx.context["_finish_open_coverage_advised_once"] = True
+        ctx.context["_finish_gap_watermark"] = gap_watermark
 
     advisory_bits = _build_open_coverage_advisory_bits(
         completed_breach=completed_breach,
         recon_only_gap=recon_only_gap,
         sca_gap=sca_gap,
-        depth_headroom_gap=depth_headroom_gap,
-        missing_core=missing_core,
-        low_turn_children=low_turn_children,
+        reconciliation_gap=reconciliation_gap,
+        uncovered_tm_surfaces=uncovered_tm_surfaces,
+        premature_children=premature_children,
         open_gaps_with_headroom=open_gaps_with_headroom,
         open_follow_up_surfaces=open_follow_up_surfaces,
     )
@@ -890,17 +968,18 @@ def _check_open_coverage_advisory(
             "advisory": True,
             "recon_only_gap": recon_only_gap,
             "sca_gap": sca_gap,
-            "depth_headroom_gap": depth_headroom_gap,
+            "reconciliation_gap": reconciliation_gap,
+            "uncovered_threat_model_surfaces": uncovered_tm_surfaces,
+            "premature_children": premature_children,
             "open_gaps_with_headroom": open_gaps_with_headroom,
             "open_follow_up_surfaces": open_follow_up_surfaces,
-            "untouched_core_families": missing_core,
             "remaining_agent_slots": remaining_slots,
             "error": (
                 "Advisory check before finishing while mission headroom is available "
                 f"({remaining_slots} agent slots remaining{budget_note}): "
                 + " | ".join(advisory_bits)
-                + ". Dispatch the missing vulnerability-class or Stage-3 escalation specialist(s) "
-                "from `<delegatable_skills>`, or call `finish_scan` again to conclude after "
+                + ". Dispatch targeted specialist or Stage-3 follow-up coverage from "
+                "`<delegatable_skills>`, or call `finish_scan` again to conclude after "
                 "reconciling reports and Threat Model."
             ),
         },

@@ -56,6 +56,10 @@ class BudgetPausedError(RuntimeError):
         self.operator_pause = operator_pause
 
 
+class MidRunCompactionInterruptError(RuntimeError):
+    """Control signal raised at a turn boundary when context crosses the compaction threshold."""
+
+
 def validate_budget_usd(max_budget_usd: float | None) -> float | None:
     """Validate optional positive finite USD budget threshold."""
     if max_budget_usd is None:
@@ -156,11 +160,17 @@ class MissionBudgetController:
 
     def pause(self, reason: str = "Paused by operator") -> int:
         """Park all agents before their next LLM call and return current resume epoch."""
+        epoch, _newly = self.pause_with_status(reason)
+        return epoch
+
+    def pause_with_status(self, reason: str = "Paused by operator") -> tuple[int, bool]:
+        """Park all agents and return ``(resume_epoch, transitioned_from_unpaused)``."""
         with self._lock:
+            newly_paused = not self._paused
             self._paused = True
             self._pause_reason = reason.strip() or "Paused"
             self._clear_resume_locked()
-            return self._resume_epoch
+            return self._resume_epoch, newly_paused
 
     def resume(self, *, max_budget_usd: float | None = None) -> int:
         """Lift pause (optionally raising budget) and wake all parked agents."""
@@ -343,19 +353,22 @@ class UsageBudgetHooks(RunHooks[dict[str, Any]]):
         is_root = bool(ctx_map.get("is_root", True))
         if ctrl.budget_policy == "pause":
             if before_call and cost >= limit:
-                epoch = ctrl.pause(f"Budget ceiling ${limit:.2f} reached (spent ${cost:.4f})")
+                epoch, newly_paused = ctrl.pause_with_status(
+                    f"Budget ceiling ${limit:.2f} reached (spent ${cost:.4f})"
+                )
                 msg = (
                     f"Shared budget ceiling ${limit:.2f} reached "
                     f"(spent ${cost:.4f}); mission paused."
                 )
-                _emit_budget_event(
-                    ctx_map,
-                    stage="PAUSED",
-                    message=msg,
-                    spent_usd=cost,
-                    max_budget_usd=limit,
-                    paused=True,
-                )
+                if newly_paused:
+                    _emit_budget_event(
+                        ctx_map,
+                        stage="PAUSED",
+                        message=msg,
+                        spent_usd=cost,
+                        max_budget_usd=limit,
+                        paused=True,
+                    )
                 raise BudgetPausedError(msg, resume_epoch=epoch, operator_pause=False)
             return cost
 
@@ -474,9 +487,12 @@ class UsageBudgetHooks(RunHooks[dict[str, Any]]):
         system_prompt: str | None,  # noqa: ARG002
         input_items: list[TResponseInputItem],
     ) -> None:
-        """Check pause/budget limits before each call and inject single-shot band warnings."""
+        """Check pause/budget/compaction gates before each call and inject band warnings."""
         ctx_map = context.context if isinstance(context.context, dict) else {}
         cost = self._check_budget_gates(ctx_map, before_call=True)
+        midrun_cb = ctx_map.get("_on_midrun_compact_check")
+        if callable(midrun_cb) and midrun_cb():
+            raise MidRunCompactionInterruptError("Mid-run turn-boundary compaction needed.")
         self._inject_turn_warning_if_needed(ctx_map, input_items)
         self._inject_budget_warning_if_needed(ctx_map, input_items, cost=cost)
 
@@ -484,10 +500,13 @@ class UsageBudgetHooks(RunHooks[dict[str, Any]]):
         self,
         context: RunContextWrapper[dict[str, Any]],
         agent: Agent[dict[str, Any]],  # noqa: ARG002
-        response: Any,  # noqa: ARG002
+        response: Any,
     ) -> None:
-        """Enforce hard budget/reserve thresholds immediately after a paid call completes."""
+        """Record usage first, then enforce hard budget/reserve thresholds immediately."""
         ctx_map = context.context if isinstance(context.context, dict) else {}
+        usage_cb = ctx_map.get("_on_llm_end_usage")
+        if callable(usage_cb):
+            usage_cb(response)
         self._check_budget_gates(ctx_map, before_call=False)
 
 
@@ -497,6 +516,7 @@ __all__ = [
     "SUBAGENT_BUDGET_RESERVE",
     "BudgetExceededError",
     "BudgetPausedError",
+    "MidRunCompactionInterruptError",
     "MissionBudgetController",
     "SubagentBudgetReservedError",
     "UsageBudgetHooks",

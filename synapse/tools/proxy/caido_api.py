@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import fnmatch
+import gzip
+import importlib
 import json
 import logging
 import os
@@ -13,9 +16,18 @@ import threading
 import time
 import urllib.request
 import weakref
+import zlib
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
-from urllib.parse import parse_qs, quote, unquote, urlencode, urlparse, urlsplit, urlunparse
+from urllib.parse import (
+    parse_qsl,
+    quote,
+    unquote,
+    urlencode,
+    urlparse,
+    urlsplit,
+    urlunparse,
+)
 
 
 if TYPE_CHECKING:
@@ -27,7 +39,7 @@ if TYPE_CHECKING:
     from caido_sdk_client.types import ConnectionInfoInput
 
 
-RequestPart = Literal["request", "response"]
+RequestPart = Literal["request", "response", "both"]
 SortBy = Literal[
     "timestamp",
     "host",
@@ -260,6 +272,41 @@ def make_http_client(
     )
 
 
+def make_async_http_client(
+    *,
+    timeout: float = 15.0,
+    verify: str | bool | None = None,
+    follow_redirects: bool = False,
+    **kwargs: Any,
+) -> httpx.AsyncClient:
+    """Return an async ``httpx.AsyncClient`` pinned to Caido (ignores ``NO_PROXY``)."""
+    import httpx as httpx_mod
+
+    ca_path = "/app/certs/ca.crt"
+    resolved_verify: str | bool = (
+        verify if verify is not None else (ca_path if Path(ca_path).exists() else True)
+    )
+    user_hooks = dict(kwargs.pop("event_hooks", None) or {})
+    request_hooks = list(user_hooks.get("request") or ())
+
+    async def _async_guardrail_request_hook(request: httpx_mod.Request) -> None:
+        allowed, reason = check_excluded_path(request.method, str(request.url))
+        if not allowed:
+            raise PermissionError(f"Blocked by mission excluded_paths guardrail: {reason}")
+        await _HOST_PACER.acquire_async(str(request.url), _env_max_rps())
+
+    user_hooks["request"] = [_async_guardrail_request_hook, *request_hooks]
+    return httpx_mod.AsyncClient(
+        proxy=caido_url(),
+        trust_env=False,
+        verify=resolved_verify,
+        timeout=timeout,
+        follow_redirects=follow_redirects,
+        event_hooks=user_hooks,
+        **kwargs,
+    )
+
+
 async def _new_client() -> Client:
     from caido_sdk_client import Client, TokenAuthOptions
 
@@ -308,8 +355,11 @@ async def list_requests_with_client(
     sort_by: SortBy = "timestamp",
     sort_order: SortOrder = "desc",
     scope_id: str | None = None,
+    include_raw: bool = False,
 ) -> Any:
     builder = client.request.list().first(first)
+    if not include_raw and hasattr(builder, "include_raw"):
+        builder = builder.include_raw(False)  # noqa: FBT003
     if httpql_filter:
         builder = builder.filter(httpql_filter)
     if after:
@@ -327,14 +377,160 @@ async def get_request_with_client(
     *,
     part: RequestPart = "request",
 ) -> Any:
-    del part
     from caido_sdk_client.types import RequestGetOptions
 
-    opts = RequestGetOptions(request_raw=True, response_raw=True)
+    opts = RequestGetOptions(
+        request_raw=part in ("request", "both"),
+        response_raw=part in ("response", "both"),
+    )
     return await client.request.get(request_id, opts)
 
 
 _FRAMING_HEADERS = frozenset({"content-length", "transfer-encoding"})
+_METHODS_WITH_EMPTY_CL = frozenset({"POST", "PUT", "PATCH"})
+
+
+def _parse_chunk_line(raw_body: bytes, pos: int) -> tuple[int, int] | None:
+    line_end = raw_body.find(b"\r\n", pos)
+    sep_len = 2
+    if line_end == -1:
+        line_end = raw_body.find(b"\n", pos)
+        sep_len = 1
+    if line_end == -1:
+        return None
+    size_token = raw_body[pos:line_end].split(b";", 1)[0].strip()
+    if not size_token:
+        return None
+    try:
+        return int(size_token, 16), line_end + sep_len
+    except ValueError:
+        return None
+
+
+def _decode_chunked_body(raw_body: bytes) -> bytes | None:
+    """Decode HTTP/1.1 Transfer-Encoding: chunked body; return None on malformed framing."""
+    pos = 0
+    total = len(raw_body)
+    chunks: list[bytes] = []
+    while pos < total:
+        parsed = _parse_chunk_line(raw_body, pos)
+        if parsed is None:
+            return None
+        chunk_size, pos = parsed
+        if chunk_size == 0:
+            return b"".join(chunks)
+        if pos + chunk_size > total:
+            return None
+        chunks.append(raw_body[pos : pos + chunk_size])
+        pos += chunk_size
+        if raw_body[pos : pos + 2] == b"\r\n":
+            pos += 2
+        elif raw_body[pos : pos + 1] == b"\n":
+            pos += 1
+        else:
+            return None
+    return b"".join(chunks) if chunks else None
+
+
+def _decompress_deflate(body_bytes: bytes) -> bytes | None:
+    for wbits in (zlib.MAX_WBITS, -zlib.MAX_WBITS):
+        try:
+            return zlib.decompress(body_bytes, wbits)
+        except Exception:  # noqa: BLE001, S112
+            continue
+    return None
+
+
+def _decompress_brotli(body_bytes: bytes) -> bytes | None:
+    try:
+        brotli = importlib.import_module("brotli")
+        return bytes(brotli.decompress(body_bytes))
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _decompress_zstd(body_bytes: bytes) -> bytes | None:
+    try:
+        zstandard = importlib.import_module("zstandard")
+        dctx = zstandard.ZstdDecompressor()
+        return bytes(dctx.decompress(body_bytes, max_output_size=16 * 1024 * 1024))
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _decompress_bytes(body_bytes: bytes, encoding: str) -> bytes | None:
+    enc = encoding.strip().lower()
+    if not enc or enc == "identity":
+        return body_bytes
+    if enc in ("gzip", "x-gzip"):
+        try:
+            return gzip.decompress(body_bytes)
+        except Exception:  # noqa: BLE001
+            return None
+    decoders = {
+        "deflate": _decompress_deflate,
+        "br": _decompress_brotli,
+        "zstd": _decompress_zstd,
+    }
+    decoder = decoders.get(enc)
+    return decoder(body_bytes) if decoder is not None else None
+
+
+def _decode_http_wire_body(
+    headers_multi: dict[str, list[str]],
+    body_bytes: bytes,
+) -> tuple[bytes, list[str]]:
+    """Decode chunked framing and Content-Encoding layers, returning decoded bytes and steps."""
+    decoded = body_bytes
+    steps: list[str] = []
+    lower_multi = {k.lower(): v for k, v in headers_multi.items()}
+
+    te_vals = [
+        tok.strip().lower()
+        for raw_v in lower_multi.get("transfer-encoding", ())
+        for tok in raw_v.split(",")
+        if tok.strip()
+    ]
+    if "chunked" in te_vals and decoded:
+        dechunked = _decode_chunked_body(decoded)
+        if dechunked is not None:
+            decoded = dechunked
+            steps.append("chunked")
+
+    ce_vals = [
+        tok.strip().lower()
+        for raw_v in lower_multi.get("content-encoding", ())
+        for tok in raw_v.split(",")
+        if tok.strip()
+    ]
+    for enc in reversed(ce_vals):
+        if enc == "identity":
+            continue
+        decompressed = _decompress_bytes(decoded, enc)
+        if decompressed is None:
+            break
+        decoded = decompressed
+        steps.append(enc)
+    return decoded, steps
+
+
+def decode_raw_http_response_text(raw_bytes: bytes) -> tuple[str, list[str]]:
+    """Decode raw HTTP response bytes into headers + dechunked/decompressed body text."""
+    head, sep, body_bytes = raw_bytes.partition(b"\r\n\r\n")
+    if not sep and b"\n\n" in raw_bytes:
+        head, sep, body_bytes = raw_bytes.partition(b"\n\n")
+    if not sep:
+        return raw_bytes.decode("utf-8", errors="replace"), []
+    lines = head.decode("iso-8859-1", errors="replace").splitlines()
+    headers_multi: dict[str, list[str]] = {}
+    for line in lines[1:]:
+        if ":" in line:
+            k, v = line.split(":", 1)
+            headers_multi.setdefault(k.strip(), []).append(v.strip())
+    decoded_body, steps = _decode_http_wire_body(headers_multi, body_bytes)
+    head_text = head.decode("utf-8", errors="replace")
+    sep_text = sep.decode("ascii", errors="replace")
+    return f"{head_text}{sep_text}{decoded_body.decode('utf-8', errors='replace')}", steps
 
 
 def build_raw_request(
@@ -342,9 +538,11 @@ def build_raw_request(
     method: str,
     url: str,
     headers: dict[str, str],
-    body: str,
+    body: str | bytes = "",
+    body_bytes: bytes | None = None,
+    raw_framing: bool = False,
 ) -> tuple[ConnectionInfoInput, bytes]:
-    """Serialize an HTTP/1.1 request, clearing stale framing headers per RFC 7230."""
+    """Serialize an HTTP/1.1 request cleanly (bytes-safe, with optional ``raw_framing``)."""
     parsed = urlparse(url)
     if not parsed.scheme or not parsed.netloc:
         raise ValueError(f"Invalid URL: {url}")
@@ -355,35 +553,49 @@ def build_raw_request(
     if parsed.query:
         path = f"{path}?{parsed.query}"
 
-    final_headers = {**headers}
-    final_headers.setdefault("Host", parsed.netloc)
-    final_headers.setdefault(
-        "User-Agent",
-        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-        "(KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
+    payload_bytes = (
+        body_bytes
+        if body_bytes is not None
+        else (body if isinstance(body, bytes) else body.encode("utf-8"))
     )
-    final_headers = {k: v for k, v in final_headers.items() if k.lower() not in _FRAMING_HEADERS}
-    if body:
-        final_headers["Content-Length"] = str(len(body.encode("utf-8")))
+
+    final_headers = {**headers}
+    if not any(k.lower() == "host" for k in final_headers):
+        final_headers["Host"] = parsed.netloc
+    if not any(k.lower() == "user-agent" for k in final_headers):
+        final_headers["User-Agent"] = (
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
+        )
+    if not raw_framing:
+        final_headers = {
+            k: v for k, v in final_headers.items() if k.lower() not in _FRAMING_HEADERS
+        }
+        if payload_bytes or method.upper() in _METHODS_WITH_EMPTY_CL:
+            final_headers["Content-Length"] = str(len(payload_bytes))
 
     from caido_sdk_client.types import ConnectionInfoInput
 
     lines = [f"{method.upper()} {path} HTTP/1.1"]
     lines.extend(f"{k}: {v}" for k, v in final_headers.items())
-    raw = ("\r\n".join(lines) + "\r\n\r\n" + body).encode("utf-8")
-    return ConnectionInfoInput(host=host, port=port, is_tls=is_tls), raw
+    head_bytes = ("\r\n".join(lines) + "\r\n\r\n").encode("utf-8")
+    return ConnectionInfoInput(host=host, port=port, is_tls=is_tls), head_bytes + payload_bytes
 
 
 _RESPONSE_BODY_MAX_CHARS = 8192
 
 
-def parse_raw_response(raw_bytes: bytes | None) -> dict[str, Any] | None:
-    """Parse raw HTTP response bytes into status/headers/bounded body."""
+def parse_raw_response(
+    raw_bytes: bytes | None,
+    *,
+    max_body_chars: int | None = _RESPONSE_BODY_MAX_CHARS,
+) -> dict[str, Any] | None:
+    """Parse raw HTTP response bytes (decoding chunked/compressed bodies & multi headers)."""
     if not raw_bytes:
         return None
     try:
-        head, _, body_bytes = raw_bytes.partition(b"\r\n\r\n")
-        if not body_bytes and b"\n\n" in raw_bytes:
+        head, sep, body_bytes = raw_bytes.partition(b"\r\n\r\n")
+        if not sep and b"\n\n" in raw_bytes:
             head, _, body_bytes = raw_bytes.partition(b"\n\n")
         lines = head.decode("iso-8859-1", errors="replace").splitlines()
         if not lines:
@@ -393,28 +605,56 @@ def parse_raw_response(raw_bytes: bytes | None) -> dict[str, Any] | None:
             return None
         status_code = int(status_parts[1])
         headers: dict[str, str] = {}
+        headers_multi: dict[str, list[str]] = {}
+        set_cookies: list[str] = []
         for line in lines[1:]:
             if ":" not in line:
                 continue
             k, v = line.split(":", 1)
-            headers[k.strip()] = v.strip()
-        body_text = body_bytes.decode("utf-8", errors="replace")
-        body_truncated = len(body_text) > _RESPONSE_BODY_MAX_CHARS
-        if body_truncated:
-            body_text = body_text[:_RESPONSE_BODY_MAX_CHARS]
-        return {
+            key_clean = k.strip()
+            val_clean = v.strip()
+            headers[key_clean] = val_clean
+            headers_multi.setdefault(key_clean, []).append(val_clean)
+            if key_clean.lower() == "set-cookie":
+                set_cookies.append(val_clean)
+
+        decoded_bytes, decoded_steps = _decode_http_wire_body(headers_multi, body_bytes)
+        body_text = decoded_bytes.decode("utf-8", errors="replace")
+        body_truncated = bool(max_body_chars is not None and len(body_text) > max_body_chars)
+        if body_truncated and max_body_chars is not None:
+            body_text = body_text[:max_body_chars]
+        result: dict[str, Any] = {
             "status_code": status_code,
-            "length": len(body_bytes),
+            "length": len(decoded_bytes),
             "headers": headers,
+            "headers_multi": headers_multi,
+            "set_cookies": set_cookies,
             "body": body_text,
             "body_truncated": body_truncated,
         }
+        if decoded_steps:
+            result["decoded_from"] = decoded_steps
+            result["wire_length"] = len(body_bytes)
     except Exception:  # noqa: BLE001
         return None
+    else:
+        return result
 
 
 _SUPPORTED_MODIFICATION_KEYS = frozenset(
-    {"method", "url", "path", "params", "query", "raw_query", "headers", "body", "cookies"}
+    {
+        "method",
+        "url",
+        "path",
+        "params",
+        "query",
+        "raw_query",
+        "headers",
+        "body",
+        "body_base64",
+        "cookies",
+        "raw_framing",
+    }
 )
 
 
@@ -427,9 +667,13 @@ def _validate_modification_keys(modifications: dict[str, Any]) -> None:
         )
 
 
-def parse_raw_request(raw_content: str) -> dict[str, Any]:
-    """Parse raw HTTP/1.x request text into method, url_path, headers, and body."""
-    lines = raw_content.splitlines()
+def parse_raw_request_bytes(raw_content: bytes | str) -> dict[str, Any]:
+    """Bytes-safe parser preserving binary and ``multipart/form-data`` CRLF framing."""
+    raw_bytes = raw_content.encode("utf-8") if isinstance(raw_content, str) else bytes(raw_content)
+    head_bytes, sep, body_bytes = raw_bytes.partition(b"\r\n\r\n")
+    if not sep and b"\n\n" in raw_bytes:
+        head_bytes, sep, body_bytes = raw_bytes.partition(b"\n\n")
+    lines = head_bytes.decode("iso-8859-1", errors="replace").splitlines()
     if not lines:
         raise ValueError("Empty raw request")
     first = lines[0].strip()
@@ -441,17 +685,23 @@ def parse_raw_request(raw_content: str) -> dict[str, Any]:
         raise ValueError("Invalid request line format")
 
     parsed_headers: dict[str, str] = {}
-    body_start = len(lines)
-    for i, line in enumerate(lines[1:], 1):
-        if line.strip() == "":
-            body_start = i + 1
-            break
+    for line in lines[1:]:
         if ":" in line:
             key, value = line.split(":", 1)
             parsed_headers[key.strip()] = value.strip()
 
-    body = "\n".join(lines[body_start:]) if body_start < len(lines) else ""
-    return {"method": method, "url_path": url_path, "headers": parsed_headers, "body": body}
+    return {
+        "method": method,
+        "url_path": url_path,
+        "headers": parsed_headers,
+        "body": body_bytes.decode("utf-8", errors="replace"),
+        "body_bytes": body_bytes,
+    }
+
+
+def parse_raw_request(raw_content: str | bytes) -> dict[str, Any]:
+    """Parse raw HTTP/1.x request text or bytes into components & body_bytes."""
+    return parse_raw_request_bytes(raw_content)
 
 
 def full_url_from_components(
@@ -473,6 +723,13 @@ def full_url_from_components(
     return f"{scheme}://{host_header}{components['url_path']}"
 
 
+def _append_query_value(result_pairs: list[tuple[str, str]], key: str, upd: Any) -> None:
+    if isinstance(upd, list | tuple):
+        result_pairs.extend((key, str(item)) for item in upd)
+    else:
+        result_pairs.append((key, str(upd)))
+
+
 def _apply_query_modifications(final_url: str, modifications: dict[str, Any]) -> str:
     if "raw_query" in modifications:
         raw_q = str(modifications["raw_query"]).lstrip("?")
@@ -490,16 +747,23 @@ def _apply_query_modifications(final_url: str, modifications: dict[str, Any]) ->
         return final_url
 
     parsed = urlparse(final_url)
-    existing = {
-        k: v[0] if v else ""
-        for k, v in parse_qs(parsed.query, keep_blank_values=True).items()
-    }
-    for key, val in merged_updates.items():
-        if val is None:
-            existing.pop(key, None)
-        else:
-            existing[key] = str(val)
-    return urlunparse(parsed._replace(query=urlencode(existing, quote_via=quote)))
+    existing_pairs = parse_qsl(parsed.query, keep_blank_values=True)
+    result_pairs: list[tuple[str, str]] = []
+    seen_replaced: set[str] = set()
+
+    for key, val in existing_pairs:
+        if key not in merged_updates:
+            result_pairs.append((key, val))
+        elif key not in seen_replaced:
+            seen_replaced.add(key)
+            if merged_updates[key] is not None:
+                _append_query_value(result_pairs, key, merged_updates[key])
+
+    for key, upd in merged_updates.items():
+        if key not in seen_replaced and upd is not None:
+            _append_query_value(result_pairs, key, upd)
+
+    return urlunparse(parsed._replace(query=urlencode(result_pairs, doseq=True, quote_via=quote)))
 
 
 def _apply_header_modifications(headers: dict[str, str], updates: dict[str, Any]) -> None:
@@ -536,22 +800,46 @@ def apply_modifications(
     modifications: dict[str, Any],
     full_url: str,
 ) -> dict[str, Any]:
-    """Overlay url, path, query/params, raw_query, headers, body, and cookies onto a request."""
+    """Overlay url, path, query/params, raw_query, headers, body/body_base64, cookies & framing."""
     _validate_modification_keys(modifications)
     headers = dict(components["headers"])
+    raw_body_bytes = components.get("body_bytes")
+    body_bytes: bytes = (
+        bytes(raw_body_bytes)
+        if isinstance(raw_body_bytes, bytes | bytearray)
+        else str(components.get("body") or "").encode("utf-8")
+    )
     body = components["body"]
     final_url = _apply_query_modifications(full_url, modifications)
 
-    if isinstance(modifications.get("headers"), dict):
-        _apply_header_modifications(headers, modifications["headers"])
-    if "body" in modifications:
+    raw_explicit_headers = modifications.get("headers")
+    explicit_headers: dict[str, Any] = (
+        raw_explicit_headers if isinstance(raw_explicit_headers, dict) else {}
+    )
+    if "url" in modifications and not any(str(k).lower() == "host" for k in explicit_headers):
+        new_netloc = urlparse(final_url).netloc
+        if new_netloc:
+            _apply_header_modifications(headers, {"Host": new_netloc})
+
+    if explicit_headers:
+        _apply_header_modifications(headers, explicit_headers)
+
+    if "body_base64" in modifications and modifications["body_base64"] is not None:
+        body_bytes = base64.b64decode(str(modifications["body_base64"]), validate=True)
+        body = body_bytes.decode("utf-8", errors="replace")
+    elif "body" in modifications:
         raw_body = modifications["body"]
         if isinstance(raw_body, dict | list):
             body = json.dumps(raw_body, ensure_ascii=False)
             if not any(k.lower() == "content-type" for k in headers):
                 headers["Content-Type"] = "application/json"
+            body_bytes = body.encode("utf-8")
+        elif isinstance(raw_body, bytes | bytearray):
+            body_bytes = bytes(raw_body)
+            body = body_bytes.decode("utf-8", errors="replace")
         else:
             body = str(raw_body)
+            body_bytes = body.encode("utf-8")
     if isinstance(modifications.get("cookies"), dict):
         _apply_cookie_modifications(headers, modifications["cookies"])
 
@@ -560,6 +848,8 @@ def apply_modifications(
         "url": final_url,
         "headers": headers,
         "body": body,
+        "body_bytes": body_bytes,
+        "raw_framing": bool(modifications.get("raw_framing", False)),
     }
 
 
@@ -893,9 +1183,9 @@ query GetSitemapEntry($id: ID!) {
     sitemapEntry(id: $id) {
         id kind label hasDescendants
         metadata { ... on SitemapEntryMetadataDomain { isTls port } }
-        request { method path response { statusCode length roundtripTime } }
+        request { id method path response { statusCode length roundtripTime } }
         requests(first: 30, order: {by: CREATED_AT, ordering: DESC}) {
-            edges { node { method path response { statusCode length } } }
+            edges { node { id method path response { statusCode length } } }
             count { value }
         }
     }
@@ -925,6 +1215,8 @@ def _clean_sitemap_request_summary(req: dict[str, Any] | None) -> dict[str, Any]
     if not req:
         return None
     out: dict[str, Any] = {}
+    if req.get("id"):
+        out["id"] = req["id"]
     if req.get("method"):
         out["method"] = req["method"]
     if req.get("path"):
@@ -1007,6 +1299,8 @@ async def view_sitemap_entry_with_client(
     primary = entry.get("request") or {}
     if primary:
         primary_clean: dict[str, Any] = {}
+        if primary.get("id"):
+            primary_clean["id"] = primary["id"]
         if primary.get("method"):
             primary_clean["method"] = primary["method"]
         if primary.get("path"):
@@ -1069,6 +1363,7 @@ __all__ = [
     "get_client",
     "list_requests",
     "list_sitemap",
+    "make_async_http_client",
     "make_http_client",
     "parse_raw_request",
     "parse_raw_response",
