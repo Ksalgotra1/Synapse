@@ -1753,12 +1753,49 @@ async def test_phase2_cache_aware_compaction_and_limiter_invariants(tmp_path: Pa
         build_blackboard_anchor,
         maybe_compact_session,
     )
+    from synapse.llm.context_budget import compute_compaction_thresholds
     from synapse.tools.blackboard import CoverageStore, NotesStore
 
-    # 1. Effective context window caps 1M+ models cleanly at 200k by default.
+    # 1. Model-native 90%/95% compaction thresholds + CLIProxy alias resolution + explicit cap.
+
     cs = ContextSettings()
+    w_gpt5, trig_gpt5, ceil_gpt5 = compute_compaction_thresholds("gpt-5", cs)
+    assert w_gpt5 == 272_000
+    assert trig_gpt5 == 244_800
+    assert ceil_gpt5 == 258_400
+
+    w_opus, trig_opus, ceil_opus = compute_compaction_thresholds("claude-opus-4-6", cs)
+    assert w_opus == 1_000_000
+    assert trig_opus == 900_000
+    assert ceil_opus == 950_000
+
+    w_54, trig_54, _ = compute_compaction_thresholds("gpt-5.4", cs)
+    assert w_54 == 1_050_000
+    assert trig_54 == 945_000
+
+    w_o3, trig_o3, _ = compute_compaction_thresholds("o3", cs)
+    assert w_o3 == 200_000
+    assert trig_o3 == 180_000
+
+    # CLIProxy / custom router prefixed aliases resolve to native windows
+    w_cp_codex, trig_cp_codex, _ = compute_compaction_thresholds("cliproxy/gpt-5.2-codex", cs)
+    assert w_cp_codex >= 272_000
+    assert trig_cp_codex == int(w_cp_codex * 0.90)
+
+    w_cp_1m, trig_cp_1m, _ = compute_compaction_thresholds(
+        "custom-router/claude-sonnet-4-5[1m]", cs
+    )
+    assert w_cp_1m == 1_000_000
+    assert trig_cp_1m == 900_000
+
+    w_cp_gem, trig_cp_gem, _ = compute_compaction_thresholds("cliproxy/gemini-3-pro", cs)
+    assert w_cp_gem >= 1_000_000
+    assert trig_cp_gem == int(w_cp_gem * 0.90)
+
+    # Explicit effective_context_window cap still works when configured
+    capped = ContextSettings(effective_context_window=200_000)
     usable_1m, _ = _compute_budget(
-        context_settings=cs,
+        context_settings=capped,
         model="gemini/gemini-2.5-pro",
         instructions="sys",
         tools_text="",
@@ -1919,3 +1956,53 @@ async def test_phase2_cache_aware_compaction_and_limiter_invariants(tmp_path: Pa
     )
     assert t3_items is not None
     assert any("<live-mission-state>pinned-t3</live-mission-state>" in str(it) for it in t3_items)
+
+
+def test_model_window_fallback_map_multi_provider_coverage() -> None:
+    from synapse.llm.context_budget import (
+        _MODEL_WINDOW_FALLBACKS_MAP,
+        compute_compaction_thresholds,
+        context_window,
+    )
+
+    assert len(_MODEL_WINDOW_FALLBACKS_MAP) >= 120
+    cs = ContextSettings()
+
+    # GPT-6 series (922K input / 128K output = 1.05M total)
+    w_61, trig_61, ceil_61 = compute_compaction_thresholds("cliproxy/gpt-6.1-sol", cs)
+    assert w_61 == 922_000
+    assert trig_61 == 829_800
+    assert ceil_61 == int(922_000 * 0.95)
+    assert context_window("cliproxy/gpt-6-astra") == 922_000
+    assert context_window("cliproxy/gpt-6.2") == 922_000
+
+    # Longest-prefix precedence checks
+    assert context_window("cliproxy/gpt-5.4-mini") == 272_000
+    assert context_window("cliproxy/gpt-5.4") == 1_050_000
+    assert context_window("cliproxy/qwen3-coder-plus") == 1_000_000
+    assert context_window("cliproxy/qwen3-coder") == 262_144
+    assert context_window("cliproxy/mistral-large-4") == 1_048_576
+    assert context_window("cliproxy/mistral-large-3") == 256_000
+
+    # 2026 & multi-provider proxy / Bedrock / p-notation checks
+    expected = {
+        "cliproxy/deepseek-v4p1-flash": 1_048_576,
+        "cliproxy/gemini-4-argon": 1_048_576,
+        "cliproxy/claude-opus-4-8": 1_000_000,
+        "bedrock/us.anthropic.claude-opus-4-6-v1:0": 1_000_000,
+        "bedrock/us.amazon.nova-premier-v1:0": 1_000_000,
+        "cliproxy/grok-5": 1_500_000,
+        "cliproxy/grok-4.20": 1_000_000,
+        "cliproxy/kimi-k3": 1_048_576,
+        "cliproxy/kimi-k2p5": 262_144,
+        "cliproxy/glm-5p3": 1_048_576,
+        "cliproxy/glm-4p7": 200_000,
+        "cliproxy/minimax-m3.1-flash": 1_048_576,
+        "cliproxy/llama-4-maverick": 1_000_000,
+        "cliproxy/command-a": 256_000,
+        "cliproxy/nemotron-3_5-lightning": 1_048_576,
+        "cliproxy/devstral-medium": 256_000,
+        "cliproxy/sonar-pro": 200_000,
+    }
+    for model_id, expected_window in expected.items():
+        assert context_window(model_id) == expected_window, f"Mismatch for {model_id}"

@@ -242,6 +242,7 @@ def make_http_client(
     timeout: float = 15.0,
     verify: str | bool | None = None,
     follow_redirects: bool = False,
+    proxy_url: str | None = None,
     **kwargs: Any,
 ) -> httpx.Client:
     """Return a synchronous ``httpx.Client`` pinned to Caido (ignores ``NO_PROXY``)."""
@@ -262,7 +263,7 @@ def make_http_client(
 
     user_hooks["request"] = [_guardrail_request_hook, *request_hooks]
     return httpx_mod.Client(
-        proxy=caido_url(),
+        proxy=proxy_url or caido_url(),
         trust_env=False,
         verify=resolved_verify,
         timeout=timeout,
@@ -277,6 +278,7 @@ def make_async_http_client(
     timeout: float = 15.0,
     verify: str | bool | None = None,
     follow_redirects: bool = False,
+    proxy_url: str | None = None,
     **kwargs: Any,
 ) -> httpx.AsyncClient:
     """Return an async ``httpx.AsyncClient`` pinned to Caido (ignores ``NO_PROXY``)."""
@@ -297,7 +299,7 @@ def make_async_http_client(
 
     user_hooks["request"] = [_async_guardrail_request_hook, *request_hooks]
     return httpx_mod.AsyncClient(
-        proxy=caido_url(),
+        proxy=proxy_url or caido_url(),
         trust_env=False,
         verify=resolved_verify,
         timeout=timeout,

@@ -525,6 +525,69 @@ def _format_text_page(content: str, *, page: int, page_size: int) -> dict[str, A
     }
 
 
+async def replay_request_via_ctx(
+    ctx: RunContextWrapper[Any],
+    request_id: str,
+    *,
+    modifications: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Replay a captured Caido request through the mission's host ``caido_client``."""
+    client = await _ctx_client(ctx)
+    if client is None:
+        raise RuntimeError("Caido client not available in run context")
+    mods = modifications or {}
+
+    inner_ctx = ctx.context if isinstance(ctx.context, dict) else {}
+    settings_obj = inner_ctx.get("settings")
+    excluded_paths = list(
+        getattr(getattr(settings_obj, "runtime", None), "exclude_paths", ()) or ()
+    ) or caido_api._env_excluded_paths()
+    raw_max_rps = getattr(getattr(settings_obj, "runtime", None), "max_rps", None)
+    max_rps = (
+        float(raw_max_rps) if (raw_max_rps is not None and float(raw_max_rps) > 0) else None
+    )
+
+    async def _fetch_orig(c: Client) -> Any:
+        return await caido_api.get_request_with_client(c, request_id, part="request")
+
+    orig_res = await _call(client, _fetch_orig)
+    if orig_res is None or orig_res.request.raw is None:
+        raise ValueError(f"Request {request_id} not found")
+    original = orig_res.request
+    components = caido_api.parse_raw_request_bytes(orig_res.request.raw)
+    full_url = caido_api.full_url_from_components(original, components, mods)
+    modified = caido_api.apply_modifications(components, mods, full_url)
+    if excluded_paths:
+        allowed_path, path_reason = check_request_path(
+            str(modified["method"]),
+            urlsplit(str(modified["url"])).path or "/",
+            EgressPolicy(excluded_paths=excluded_paths),
+        )
+        if not allowed_path:
+            raise PermissionError(
+                f"Blocked by mission excluded_paths guardrail: {path_reason}"
+            )
+
+    # Release _caido_call_lock during RPS sleep so concurrent BREACH agents aren't stalled.
+    await caido_api.pace_request_async(str(modified["url"]), max_rps=max_rps)
+    connection, raw = caido_api.build_raw_request(
+        method=modified["method"],
+        url=modified["url"],
+        headers=modified["headers"],
+        body_bytes=modified.get("body_bytes"),
+        body=modified["body"],
+        raw_framing=bool(modified.get("raw_framing", False)),
+    )
+    replay = await _call(
+        client,
+        lambda c: caido_api.replay_send_raw(c, raw=raw, connection=connection),
+    )
+    if isinstance(replay, dict):
+        replay["effective_method"] = modified["method"]
+        replay["effective_url"] = modified["url"]
+    return replay
+
+
 @function_tool(timeout=120, strict_mode=False)
 async def repeat_request(
     ctx: RunContextWrapper[Any],
@@ -543,64 +606,19 @@ async def repeat_request(
       - ``body``: replacement body string or JSON dict/list
       - ``cookies``: cookie dict overlay (``None`` removes a cookie)
     """
-    client = await _ctx_client(ctx)
-    if client is None:
-        return _no_client()
-    mods = modifications or {}
-
-    inner_ctx = ctx.context if isinstance(ctx.context, dict) else {}
-    settings_obj = inner_ctx.get("settings")
-    excluded_paths = list(
-        getattr(getattr(settings_obj, "runtime", None), "exclude_paths", ()) or ()
-    ) or caido_api._env_excluded_paths()
-    raw_max_rps = getattr(getattr(settings_obj, "runtime", None), "max_rps", None)
-    max_rps = float(raw_max_rps) if (raw_max_rps is not None and float(raw_max_rps) > 0) else None
-
-    async def _fetch_orig(c: Client) -> Any:
-        return await caido_api.get_request_with_client(c, request_id, part="request")
-
     try:
-        orig_res = await _call(client, _fetch_orig)
-        if orig_res is None or orig_res.request.raw is None:
+        replay = await replay_request_via_ctx(ctx, request_id, modifications=modifications)
+        return await _format_and_spill_replay_tool_result(replay)
+    except RuntimeError:
+        return _no_client()
+    except ValueError as exc:
+        if f"Request {request_id} not found" in str(exc):
             return json.dumps(
                 {"success": False, "error": f"Request {request_id} not found"},
                 ensure_ascii=False,
                 default=str,
             )
-        original = orig_res.request
-        components = caido_api.parse_raw_request_bytes(orig_res.request.raw)
-        full_url = caido_api.full_url_from_components(original, components, mods)
-        modified = caido_api.apply_modifications(components, mods, full_url)
-        if excluded_paths:
-            allowed_path, path_reason = check_request_path(
-                str(modified["method"]),
-                urlsplit(str(modified["url"])).path or "/",
-                EgressPolicy(excluded_paths=excluded_paths),
-            )
-            if not allowed_path:
-                return _err(
-                    "repeat_request",
-                    PermissionError(f"Blocked by mission excluded_paths guardrail: {path_reason}"),
-                )
-
-        # Release _caido_call_lock during RPS sleep so concurrent BREACH agents aren't stalled.
-        await caido_api.pace_request_async(str(modified["url"]), max_rps=max_rps)
-        connection, raw = caido_api.build_raw_request(
-            method=modified["method"],
-            url=modified["url"],
-            headers=modified["headers"],
-            body_bytes=modified.get("body_bytes"),
-            body=modified["body"],
-            raw_framing=bool(modified.get("raw_framing", False)),
-        )
-        replay = await _call(
-            client,
-            lambda c: caido_api.replay_send_raw(c, raw=raw, connection=connection),
-        )
-        if isinstance(replay, dict):
-            replay["effective_method"] = modified["method"]
-            replay["effective_url"] = modified["url"]
-        return await _format_and_spill_replay_tool_result(replay)
+        return _err("repeat_request", exc)
     except Exception as exc:  # noqa: BLE001
         return _err("repeat_request", exc)
 
@@ -871,6 +889,7 @@ async def send_request(
         req_kwargs["content"] = body
 
     transport = inner.get("http_transport")
+    host_caido_url = clean_optional(inner.get("host_caido_url"))
     try:
         if transport is not None:
             async_client = httpx_mod.AsyncClient(
@@ -878,10 +897,11 @@ async def send_request(
                 timeout=timeout_seconds,
                 follow_redirects=follow_redirects,
             )
-        elif inner.get("caido_client") is not None:
+        elif host_caido_url or inner.get("caido_client") is not None:
             async_client = caido_api.make_async_http_client(
                 timeout=timeout_seconds,
                 follow_redirects=follow_redirects,
+                proxy_url=host_caido_url,
             )
         else:
             async_client = httpx_mod.AsyncClient(

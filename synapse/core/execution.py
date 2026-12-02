@@ -46,7 +46,7 @@ from synapse.llm.compaction import (
     is_context_overflow,
     maybe_compact_session,
 )
-from synapse.llm.context_budget import context_window
+from synapse.llm.context_budget import compute_compaction_thresholds
 from synapse.llm.pricing import extract_provider_reported_cost, streamed_provider_costs
 from synapse.llm.reasoning_stream import (
     KeyPoolManager,
@@ -127,6 +127,8 @@ class AgentRunContext:
     auth_vault_store: AuthVaultStore | None = None
     callback_store: CallbackStore | None = None
     workspace_mounts: Sequence[Mapping[str, Any]] = ()
+    host_caido_url: str | None = None
+    session_bundle: dict[str, Any] | None = None
     interactive: bool = False
     user_input_callback: Any = None
     operator_inbox: OperatorInbox | None = None
@@ -178,6 +180,10 @@ class AgentRunContext:
             "auth_vault_store": self.auth_vault_store,
             "callback_store": self.callback_store,
             "workspace_mounts": list(self.workspace_mounts),
+            "host_caido_url": (
+                self.host_caido_url
+                or ((self.session_bundle or {}).get("host_caido_url"))
+            ),
             "interactive": self.interactive,
             "user_input_callback": self.user_input_callback,
             "report_id": self.report_id,
@@ -678,16 +684,8 @@ def _should_trigger_midrun_compaction(
         min_gap = int(getattr(cfg.context, "min_turns_between_compactions", 0) or 0)
         if min_gap > 0 and (current_turn - run_ctx._last_compacted_turn) < min_gap:
             return False
-    raw_win = context_window(model_name, fallback=cfg.context.fallback_context_tokens)
-    eff_cap = int(getattr(cfg.context, "effective_context_window", 0) or 0)
-    window = min(raw_win, eff_cap) if eff_cap > 0 else raw_win
-    reserve = max(cfg.context.compact_buffer_tokens, min(20_000, max(1, window // 4)))
-    usable = max(cfg.context.keep_tokens, window - reserve)
-    trigger = (
-        int(usable * cfg.context.microcompact_trigger_ratio)
-        if cfg.context.microcompact_enabled
-        else usable
-    )
+    _, auto_trigger, hard_usable = compute_compaction_thresholds(model_name, cfg.context)
+    trigger = auto_trigger if cfg.context.microcompact_enabled else hard_usable
     return run_ctx._last_input_tokens > trigger
 
 

@@ -16,7 +16,12 @@ from litellm.exceptions import BadRequestError, ContextWindowExceededError
 from openai.types.responses import ResponseOutputMessage, ResponseOutputText
 from openai.types.shared import Reasoning
 
-from synapse.llm.context_budget import context_window, count_tokens, output_limit
+from synapse.llm.context_budget import (
+    compute_compaction_thresholds,
+    context_window,
+    count_tokens,
+    output_limit,
+)
 from synapse.llm.pricing import extract_provider_reported_cost, streamed_provider_costs
 from synapse.llm.session_sync import replace_session_items
 
@@ -973,12 +978,7 @@ def _compute_budget(
     instructions: str,
     tools_text: str,
 ) -> tuple[int, int]:
-    raw_window = context_window(model, fallback=context_settings.fallback_context_tokens)
-    eff_cap = int(getattr(context_settings, "effective_context_window", 0) or 0)
-    window = min(raw_window, eff_cap) if eff_cap > 0 else raw_window
-    out_reserve = min(output_limit(model), 20_000, max(1, window // 4))
-    reserve = max(context_settings.compact_buffer_tokens, out_reserve)
-    usable = max(context_settings.keep_tokens, window - reserve)
+    _, _, usable = compute_compaction_thresholds(model, context_settings)
     cleaned_inst = (instructions or "").replace("<cache_point>", "").strip()
     static_tokens = count_tokens(model, f"{cleaned_inst}\n{tools_text}")
     return usable, static_tokens
@@ -1118,6 +1118,7 @@ async def _run_compaction_tiers(
     failure_counter: list[int] | None,
     on_compacted: Callable[[dict[str, Any]], None] | None,
     spill_writer: Callable[[str, str], Awaitable[str | None]] | None,
+    tier1_target_tokens: int | None = None,
 ) -> bool:
     original_items: list[Any] = list(items)
     working_items: list[Any] = list(items)
@@ -1133,7 +1134,12 @@ async def _run_compaction_tiers(
         after_t1 = _measure_history_tokens(
             working_items, model=model, static_tokens=static_tokens
         )
-        if masked > 0 and not force and after_t1 <= int(usable_budget * 0.85):
+        t1_target = (
+            tier1_target_tokens
+            if tier1_target_tokens is not None
+            else int(usable_budget * 0.85)
+        )
+        if masked > 0 and not force and after_t1 <= t1_target:
             return await _commit_compaction(
                 session,
                 working_items,
@@ -1214,6 +1220,7 @@ async def maybe_compact_session(
     if len(items) < (2 if force else 4):
         return False
 
+    _, auto_trigger, hard_usable = compute_compaction_thresholds(model, context_settings)
     usable_budget, static_tokens = _compute_budget(
         context_settings=context_settings,
         model=model,
@@ -1225,9 +1232,9 @@ async def maybe_compact_session(
         int(last_input_tokens or 0),
     )
     micro_trigger = (
-        int(usable_budget * context_settings.microcompact_trigger_ratio)
+        auto_trigger
         if context_settings.microcompact_enabled and provider is not None
-        else usable_budget
+        else hard_usable
     )
     if not force and used_tokens <= micro_trigger:
         return False
@@ -1250,6 +1257,7 @@ async def maybe_compact_session(
         failure_counter=failure_counter,
         on_compacted=on_compacted,
         spill_writer=spill_writer,
+        tier1_target_tokens=auto_trigger,
     )
 
 

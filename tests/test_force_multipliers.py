@@ -427,3 +427,73 @@ async def test_callback_collector_roundtrip(tmp_path: Path) -> None:
         assert polled["hits"][0]["body_preview"] == "oob-ping"
     finally:
         await store.aclose()
+
+
+@pytest.mark.asyncio
+async def test_send_request_uses_host_caido_url_and_diff_replay_uses_host_client(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    seen_proxy_urls: list[str | None] = []
+
+    def fake_make_async_http_client(
+        *, proxy_url: str | None = None, **_kwargs: Any
+    ) -> httpx.AsyncClient:
+        seen_proxy_urls.append(proxy_url)
+        transport = httpx.MockTransport(
+            lambda _request: httpx.Response(200, text="proxied-ok", headers={"x-proxied": "1"})
+        )
+        return httpx.AsyncClient(transport=transport)
+
+    monkeypatch.setattr(caido_api, "make_async_http_client", fake_make_async_http_client)
+
+    ctx = _tool_ctx(
+        {"host_caido_url": "http://127.0.0.1:49999", "agent_id": "breach-1"},
+        "send_request",
+    )
+    res = json.loads(
+        await send_request.on_invoke_tool(
+            ctx,
+            json.dumps({"method": "GET", "url": "http://127.0.0.1:5000/api/me"}),
+        )
+    )
+    assert res["status_code"] == 200
+    assert seen_proxy_urls == ["http://127.0.0.1:49999"]
+
+    # diff_replay without auth_diff_replay_fn delegates via replay_request_via_ctx
+    store = AuthVaultStore(tmp_path)
+    diff_ctx = _tool_ctx({"auth_vault_store": store, "caido_client": object()}, "diff_replay")
+    await register_principal.on_invoke_tool(
+        diff_ctx,
+        json.dumps(
+            {
+                "name": "alice",
+                "role_label": "user",
+                "headers": {"Authorization": "Bearer alice-secret"},
+            }
+        ),
+    )
+    replay_calls: list[tuple[str, dict[str, Any] | None]] = []
+
+    async def fake_replay_via_ctx(
+        _replay_ctx: Any,
+        request_id: str,
+        *,
+        modifications: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        replay_calls.append((request_id, modifications))
+        hdrs = (modifications or {}).get("headers") or {}
+        if hdrs.get("Authorization") == "Bearer alice-secret":
+            return {"status": 200, "body_preview": '{"user":"alice"}', "headers": {}}
+        return {"status": 401, "body_preview": '{"error":"unauth"}', "headers": {}}
+
+    monkeypatch.setattr("synapse.tools.auth_vault.replay_request_via_ctx", fake_replay_via_ctx)
+    diff = json.loads(await diff_replay.on_invoke_tool(diff_ctx, json.dumps({"request_id": "77"})))
+    assert diff["success"] is True
+    assert {r["principal"]: r["status"] for r in diff["matrix"]} == {
+        "unauthenticated": 401,
+        "alice": 200,
+    }
+    assert replay_calls[0][0] == "77"
+    assert replay_calls[1][1] is not None
+    assert replay_calls[1][1]["headers"]["Authorization"] == "Bearer alice-secret"
