@@ -583,6 +583,28 @@ def _warn_open_and_tls_limits(
         report("Warning: TLS CLI tools bypass CONNECT path inspection")
 
 
+def _extract_target_hosts(targets: Sequence[Mapping[str, Any]] | None) -> list[str]:
+    hosts: list[str] = []
+    for entry in targets or ():
+        raw = str(
+            (entry.get("details") or {}).get("target_url")
+            or entry.get("original")
+            or entry.get("value")
+            or ""
+        ).strip()
+        if not raw:
+            continue
+        hn = (
+            urlsplit(raw).hostname
+            if "://" in raw
+            else raw.split("/", 1)[0].split(":", 1)[0]
+        )
+        clean_hn = (hn or "").strip().lower()
+        if clean_hn and clean_hn not in hosts and not clean_hn.startswith((".", "/")):
+            hosts.append(clean_hn)
+    return hosts
+
+
 def _extract_dotless_target_hosts(
     cfg: Any,
     targets: Sequence[Mapping[str, Any]] | None,
@@ -696,6 +718,7 @@ async def create_or_reuse(
             container_url=container_caido_url,
             upstream_proxy=upstream,
             upstream_denylist=_dotless_target_hosts(),
+            default_scope_hosts=_extract_target_hosts(targets),
         )
 
     def _on_deferred_ready(

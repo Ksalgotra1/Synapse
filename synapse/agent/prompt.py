@@ -39,11 +39,19 @@ _PROXY_TOOL_NAMES: frozenset[str] = frozenset(
         "list_requests",
         "view_request",
         "repeat_request",
+        "send_request",
         "list_sitemap",
         "view_sitemap_entry",
         "scope_rules",
     }
 )
+_CODE_TOOL_NAMES: frozenset[str] = frozenset(
+    {"read_file", "search_code", "list_files", "ast_search"}
+)
+_AUTH_VAULT_TOOL_NAMES: frozenset[str] = frozenset(
+    {"register_principal", "list_principals", "diff_replay"}
+)
+_CALLBACK_TOOL_NAMES: frozenset[str] = frozenset({"create_callback_url", "poll_callbacks"})
 _AGENT_GRAPH_TOOL_NAMES: frozenset[str] = frozenset(
     {"create_agent", "view_agent_graph", "send_message_to_agent", "wait_for_agents", "stop_agent"}
 )
@@ -83,6 +91,11 @@ class ToolCapabilityFlags:
     has_todos: bool = False
     has_web_search: bool = False
     has_wait_for_user: bool = False
+    has_code_tools: bool = False
+    has_auth_vault: bool = False
+    has_auth_vault_write: bool = False
+    has_callbacks: bool = False
+    has_proxy_active: bool = False
 
     def to_skill_context(self) -> dict[str, bool]:
         """Return template context flags consumed by ``template: jinja`` skills."""
@@ -116,10 +129,11 @@ def resolve_tool_flags(
     """Derive ``ToolCapabilityFlags`` from registered tool names or default core capabilities."""
     if available_tools is None:
         return ToolCapabilityFlags(
-            has_shell=True,
+            has_shell=(role != "CORE"),
             has_filesystem=False,
             has_view_image=role in ("CORE", "BREACH"),
             has_proxy=True,
+            has_proxy_active=(role != "CORE"),
             has_threat_model_write=(role == "CORE"),
             has_coverage=bool(coverage_tools) if coverage_tools is not None else False,
         )
@@ -130,6 +144,7 @@ def resolve_tool_flags(
         has_filesystem="apply_patch" in tool_set,
         has_view_image="view_image" in tool_set,
         has_proxy=bool(tool_set & _PROXY_TOOL_NAMES),
+        has_proxy_active=bool(tool_set & {"repeat_request", "send_request", "scope_rules"}),
         has_agent_graph=bool(tool_set & _AGENT_GRAPH_TOOL_NAMES),
         has_threat_model=bool(tool_set & _THREAT_MODEL_TOOL_NAMES),
         has_threat_model_write=bool(tool_set & {"save_threat_model", "amend_threat_model"}),
@@ -147,6 +162,10 @@ def resolve_tool_flags(
         has_todos=bool(tool_set & _TODO_TOOL_NAMES),
         has_web_search="web_search" in tool_set,
         has_wait_for_user="wait_for_user" in tool_set,
+        has_code_tools=bool(tool_set & _CODE_TOOL_NAMES),
+        has_auth_vault=bool(tool_set & _AUTH_VAULT_TOOL_NAMES),
+        has_auth_vault_write=bool(tool_set & {"register_principal", "diff_replay"}),
+        has_callbacks=bool(tool_set & _CALLBACK_TOOL_NAMES),
     )
 
 

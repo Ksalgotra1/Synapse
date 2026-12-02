@@ -11,6 +11,9 @@ from synapse.tools.agents_graph import (
     submit_gate_verdict,
     view_agent_graph,
 )
+from synapse.tools.auth_vault import AUTH_VAULT_TOOLS, list_principals
+from synapse.tools.callback_tools import CALLBACK_TOOLS
+from synapse.tools.code_tools import CODE_TOOLS
 from synapse.tools.nullish import clean_optional
 from synapse.tools.proxy import READONLY_PROXY_TOOLS
 from synapse.tools.reporting import (
@@ -117,6 +120,8 @@ def build_mission_tools(
         tools.extend(NOTE_TOOLS)
         tools.extend(TODO_TOOLS)
         tools.extend(READONLY_PROXY_TOOLS)
+        tools.extend(CODE_TOOLS)
+        tools.append(list_principals)
         tools.extend(
             [
                 list_reports,
@@ -136,6 +141,8 @@ def build_mission_tools(
     if role == "BREACH":
         tools.extend(REPORTING_TOOLS)
         tools.extend(NOTE_TOOLS)
+        tools.extend(AUTH_VAULT_TOOLS)
+        tools.extend(CALLBACK_TOOLS)
         tools.extend(
             [*THREAT_MODEL_TOOLS, *COVERAGE_TOOLS] if single_agent else [get_threat_model]
         )

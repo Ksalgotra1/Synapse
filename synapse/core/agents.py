@@ -43,7 +43,9 @@ if TYPE_CHECKING:
     from synapse.report.state import ReportState
     from synapse.server.events import MissionEventBus
     from synapse.skills import RoleType
+    from synapse.tools.auth_vault import AuthVaultStore
     from synapse.tools.blackboard import CoverageStore, NotesStore, TodosStore
+    from synapse.tools.callback_tools import CallbackStore
     from synapse.tools.threat_model import ThreatModelStore
 
 
@@ -168,6 +170,8 @@ class AgentCoordinator:
         notes_store: NotesStore | None = None,
         todos_store: TodosStore | None = None,
         coverage_store: CoverageStore | None = None,
+        auth_vault_store: AuthVaultStore | None = None,
+        callback_store: CallbackStore | None = None,
         session_bundle: dict[str, Any] | None = None,
         caido_client: Any = None,
         ledger: TokenCostLedger | None = None,
@@ -206,6 +210,8 @@ class AgentCoordinator:
         self.notes_store = notes_store
         self.todos_store = todos_store
         self.coverage_store = coverage_store
+        self.auth_vault_store = auth_vault_store
+        self.callback_store = callback_store
         self.session_bundle = session_bundle
         self.caido_client = caido_client
         self.ledger = ledger
@@ -1203,6 +1209,9 @@ class AgentCoordinator:
                 notes_store=self.notes_store,
                 todos_store=self.todos_store,
                 coverage_store=self.coverage_store,
+                auth_vault_store=self.auth_vault_store,
+                callback_store=self.callback_store,
+                workspace_mounts=self.workspace_mounts,
                 interactive=self.interactive,
                 user_input_callback=self.user_input_callback,
                 budget_controller=self.budget_controller,

@@ -148,7 +148,16 @@ CLOSURE & EVIDENCE:
 TOOLS:
 - `think`, `load_skill`{% if has_shell %}, `exec_command` / `write_stdin`{% endif %}{% if has_filesystem or has_view_image %}, {% if has_filesystem %}`apply_patch`{% if has_view_image %} / {% endif %}{% endif %}{% if has_view_image %}`view_image`{% endif %}{% endif %}.
 {% if has_proxy %}
-- Caido proxy: {% if role == "CORE" %}`list_requests`, `view_request`, `list_sitemap`, `view_sitemap_entry`{% else %}`list_requests`, `view_request`, `repeat_request`, `list_sitemap`, `view_sitemap_entry`, `scope_rules`{% endif %}
+- Caido proxy: {% if has_proxy_active %}`list_requests`, `view_request`, `repeat_request`, `send_request`, `list_sitemap`, `view_sitemap_entry`, `scope_rules`{% else %}`list_requests`, `view_request`, `list_sitemap`, `view_sitemap_entry`{% endif %}
+{% endif %}
+{% if has_code_tools %}
+- Code inspection: `read_file`, `search_code`, `list_files`, `ast_search`
+{% endif %}
+{% if has_auth_vault %}
+- Auth vault: `list_principals`{% if has_auth_vault_write %}, `register_principal`, `diff_replay`{% endif %}
+{% endif %}
+{% if has_callbacks %}
+- OAST callbacks: `create_callback_url`, `poll_callbacks`
 {% endif %}
 {% if has_todos %}
 - Checklist: `create_todo`, `list_todos`, `update_todo`, `mark_todo_done`

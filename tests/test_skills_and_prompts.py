@@ -1009,7 +1009,7 @@ def test_prompt_listed_tools_match_real_registered_tools() -> None:
 
         real_tools = (
             {t.name for t in agent.tools}
-            | {"exec_command", "write_stdin"}
+            | ({"exec_command", "write_stdin"} if role != "CORE" else set())
             | ({"view_image"} if role in ("CORE", "BREACH") else set())
         )
         section = re.search(r"\nTOOLS:\n(.*?)\n</execution_guidelines>", agent.instructions, re.S)
@@ -1020,11 +1020,15 @@ def test_prompt_listed_tools_match_real_registered_tools() -> None:
             assert listed <= real_tools, f"{role} lists unregistered tools: {listed - real_tools}"
             assert "apply_patch" not in listed
             assert "view_image" in listed
+            if role == "CORE":
+                assert "exec_command" not in listed
+                assert "write_stdin" not in listed
             if role == "BREACH":
                 expected_proxy = {
                     "list_requests",
                     "view_request",
                     "repeat_request",
+                    "send_request",
                     "list_sitemap",
                     "view_sitemap_entry",
                     "scope_rules",
@@ -1105,7 +1109,7 @@ def test_full_mission_tools_match_prompt_listed_tools_across_all_roles() -> None
         )
         real_tools = (
             {t.name for t in agent.tools}
-            | {"exec_command", "write_stdin"}
+            | ({"exec_command", "write_stdin"} if role != "CORE" else set())
             | ({"view_image"} if role in ("CORE", "BREACH") else set())
         )
         section = re.search(

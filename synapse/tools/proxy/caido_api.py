@@ -272,6 +272,41 @@ def make_http_client(
     )
 
 
+def make_async_http_client(
+    *,
+    timeout: float = 15.0,
+    verify: str | bool | None = None,
+    follow_redirects: bool = False,
+    **kwargs: Any,
+) -> httpx.AsyncClient:
+    """Return an async ``httpx.AsyncClient`` pinned to Caido (ignores ``NO_PROXY``)."""
+    import httpx as httpx_mod
+
+    ca_path = "/app/certs/ca.crt"
+    resolved_verify: str | bool = (
+        verify if verify is not None else (ca_path if Path(ca_path).exists() else True)
+    )
+    user_hooks = dict(kwargs.pop("event_hooks", None) or {})
+    request_hooks = list(user_hooks.get("request") or ())
+
+    async def _async_guardrail_request_hook(request: httpx_mod.Request) -> None:
+        allowed, reason = check_excluded_path(request.method, str(request.url))
+        if not allowed:
+            raise PermissionError(f"Blocked by mission excluded_paths guardrail: {reason}")
+        await _HOST_PACER.acquire_async(str(request.url), _env_max_rps())
+
+    user_hooks["request"] = [_async_guardrail_request_hook, *request_hooks]
+    return httpx_mod.AsyncClient(
+        proxy=caido_url(),
+        trust_env=False,
+        verify=resolved_verify,
+        timeout=timeout,
+        follow_redirects=follow_redirects,
+        event_hooks=user_hooks,
+        **kwargs,
+    )
+
+
 async def _new_client() -> Client:
     from caido_sdk_client import Client, TokenAuthOptions
 
@@ -1328,6 +1363,7 @@ __all__ = [
     "get_client",
     "list_requests",
     "list_sitemap",
+    "make_async_http_client",
     "make_http_client",
     "parse_raw_request",
     "parse_raw_response",

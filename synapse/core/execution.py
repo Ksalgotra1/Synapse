@@ -71,7 +71,7 @@ from synapse.tools.output_store import (
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
 
     from agents.models.interface import ModelProvider
     from agents.sandbox import SandboxAgent
@@ -84,7 +84,9 @@ if TYPE_CHECKING:
     from synapse.report.state import ReportState
     from synapse.server.events import MissionEventBus
     from synapse.skills import RoleType
+    from synapse.tools.auth_vault import AuthVaultStore
     from synapse.tools.blackboard import CoverageStore, NotesStore, TodosStore
+    from synapse.tools.callback_tools import CallbackStore
     from synapse.tools.threat_model import ThreatModelStore
 
 
@@ -122,6 +124,9 @@ class AgentRunContext:
     notes_store: NotesStore | None = None
     todos_store: TodosStore | None = None
     coverage_store: CoverageStore | None = None
+    auth_vault_store: AuthVaultStore | None = None
+    callback_store: CallbackStore | None = None
+    workspace_mounts: Sequence[Mapping[str, Any]] = ()
     interactive: bool = False
     user_input_callback: Any = None
     operator_inbox: OperatorInbox | None = None
@@ -170,6 +175,9 @@ class AgentRunContext:
             "notes_store": self.notes_store,
             "todos_store": self.todos_store,
             "coverage_store": self.coverage_store,
+            "auth_vault_store": self.auth_vault_store,
+            "callback_store": self.callback_store,
+            "workspace_mounts": list(self.workspace_mounts),
             "interactive": self.interactive,
             "user_input_callback": self.user_input_callback,
             "report_id": self.report_id,
@@ -607,6 +615,7 @@ async def _compact_with_context(
         todos_store=run_ctx.todos_store,
         notes_store=run_ctx.notes_store,
         threat_model_store=run_ctx.threat_model_store,
+        auth_vault_store=run_ctx.auth_vault_store,
         coordinator=run_ctx.coordinator,
         instruction=run_ctx.instruction,
         diff_scope=run_ctx.diff_scope,

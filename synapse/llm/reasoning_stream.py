@@ -11,8 +11,6 @@ from typing import Any
 
 import httpx
 
-from synapse.config.settings import provider_family_for_model
-
 
 _TRANSIENT_STATUS_CODES = frozenset({408, 409, 429, 500, 502, 503, 504, 520, 522, 524, 529})
 _TRANSIENT_TEXT_PATTERNS = (
@@ -214,6 +212,8 @@ class ProviderKeyPoolRegistry:
         self._lock = threading.Lock()
 
     def _bucket_key(self, model: str | None) -> tuple[str, str]:
+        from synapse.config.settings import provider_family_for_model  # noqa: PLC0415
+
         family = provider_family_for_model(model or getattr(self._settings.llm, "model", None))
         api_base = str(getattr(self._settings.llm, "api_base", "") or "").strip().lower()
         return family, api_base

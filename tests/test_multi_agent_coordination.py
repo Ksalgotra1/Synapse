@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import re
 from typing import TYPE_CHECKING, Any
@@ -813,11 +814,16 @@ async def test_operator_steer_defers_during_active_tool_call(tmp_path: Path) -> 
             seen_turn2.append((instructions or "", json.dumps(user_input, default=str)))
 
     def _script(agent_name: str, turn: int, _user_input: Any) -> list[Any]:
-        if agent_name == "SYNAPSE Core" and turn == 1:
+        if agent_name == "SYNAPSE BREACH" and turn == 1:
             return _tool_response_events("t1", [("exec_command", {"cmd": "echo DEFER_HOLD"})])
         return _tool_response_events(
             f"t{turn}",
-            [("finish_scan", {"executive_summary": "Finished after active tool and steer."})],
+            [
+                (
+                    "agent_finish",
+                    {"summary": "Finished after active tool and steer.", "findings_count": 0},
+                )
+            ],
         )
 
     bus = MissionEventBus(run_dir, run_id="active-tool-steer")
@@ -831,7 +837,7 @@ async def test_operator_steer_defers_during_active_tool_call(tmp_path: Path) -> 
     async def _steer_while_tool_running() -> None:
         await tool_started.wait()
         await asyncio.sleep(0.05)
-        handle.steer("core-root", "Focus on report summary after tool.")
+        handle.steer("breach-root", "Focus on report summary after tool.")
         await asyncio.sleep(0.05)
         assert tool_completed is False
         assert not seen_turn2
@@ -844,6 +850,8 @@ async def test_operator_steer_defers_during_active_tool_call(tmp_path: Path) -> 
                 targets=[{"type": "local_code", "original": str(ws_dir), "workspace_subdir": "ws"}],
                 run_dir=run_dir,
                 run_id="active-tool-steer",
+                role="BREACH",
+                single_agent=True,
                 disable_dedupe=True,
                 settings=Settings(),
                 event_bus=bus,
@@ -855,7 +863,10 @@ async def test_operator_steer_defers_during_active_tool_call(tmp_path: Path) -> 
             timeout=5.0,
         )
     finally:
-        await steer_task
+        if not steer_task.done():
+            steer_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await steer_task
         bus.close()
 
     assert res.status == "completed"

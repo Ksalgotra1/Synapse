@@ -423,13 +423,16 @@ def build_synapse_agent(
     validated_skills = validate_requested_skills(skills, role, max_skills=5)
     target_model = (model_name or cfg.llm.model_for_role(role) or DEFAULT_MODEL).strip()
 
-    shell_cap = Shell(
-        configure_tools=lambda toolset: _configure_shell_tools(
-            toolset,
-            context_settings=cfg.context,
+    capabilities: list[Capability] = []
+    if role != "CORE":
+        capabilities.append(
+            Shell(
+                configure_tools=lambda toolset: _configure_shell_tools(
+                    toolset,
+                    context_settings=cfg.context,
+                )
+            )
         )
-    )
-    capabilities: list[Capability] = [shell_cap]
     has_view_image = role in ("CORE", "BREACH")
     if has_view_image:
         capabilities.append(
@@ -463,7 +466,7 @@ def build_synapse_agent(
 
     registered_tool_names: frozenset[str] = frozenset(
         {t.name for t in raw_tools}
-        | {"exec_command", "write_stdin"}
+        | ({"exec_command", "write_stdin"} if role != "CORE" else set())
         | ({"view_image"} if has_view_image else set())
         | ({"apply_patch"} if has_scratch_patch else set())
     )

@@ -9,6 +9,7 @@ from synapse.tools.proxy.tools import (
     list_sitemap,
     repeat_request,
     scope_rules,
+    send_request,
     view_request,
     view_sitemap_entry,
 )
@@ -23,6 +24,7 @@ __all__ = [
     "list_sitemap",
     "repeat_request",
     "scope_rules",
+    "send_request",
     "view_request",
     "view_sitemap_entry",
 ]

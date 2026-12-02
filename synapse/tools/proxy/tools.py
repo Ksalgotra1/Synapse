@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlsplit
 from weakref import WeakKeyDictionary
 
+import httpx as httpx_mod
 from agents import RunContextWrapper, function_tool
 from caido_sdk_client import BaseError
 
@@ -282,6 +283,27 @@ def _err(name: str, exc: Exception) -> str:
     )
 
 
+_GRAPHQL_OP_RE = re.compile(
+    r"(?:operationName[\"']?\s*[:=]\s*[\"']?([A-Za-z_][A-Za-z0-9_]*)"
+    r"|(?:query|mutation|subscription)\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:\(|\{))"
+)
+
+
+def _extract_graphql_op_name(path: str | None, *sources: str | None) -> str | None:
+    if "graphql" not in str(path or "").lower():
+        return None
+    for src in sources:
+        raw = str(src or "")
+        if not raw:
+            continue
+        match = _GRAPHQL_OP_RE.search(raw)
+        if match is not None:
+            op = match.group(1) or match.group(2)
+            if op:
+                return op
+    return None
+
+
 @function_tool(timeout=120)
 async def list_requests(
     ctx: RunContextWrapper[Any],
@@ -329,18 +351,22 @@ async def list_requests(
                 }
                 if resp.roundtrip_time:
                     response_payload["roundtrip_ms"] = resp.roundtrip_time
+            req_entry: dict[str, Any] = {
+                "id": req.id,
+                "host": req.host,
+                "port": req.port,
+                "method": req.method,
+                "path": req.path,
+                "query": req.query,
+                "is_tls": req.is_tls,
+                "created_at": req.created_at.isoformat(),
+            }
+            gql_op = _extract_graphql_op_name(req.path, req.query)
+            if gql_op:
+                req_entry["graphql_operation"] = gql_op
             entries.append(
                 {
-                    "request": {
-                        "id": req.id,
-                        "host": req.host,
-                        "port": req.port,
-                        "method": req.method,
-                        "path": req.path,
-                        "query": req.query,
-                        "is_tls": req.is_tls,
-                        "created_at": req.created_at.isoformat(),
-                    },
+                    "request": req_entry,
                     "response": response_payload,
                 },
             )
@@ -662,6 +688,13 @@ async def view_sitemap_entry(
             client,
             lambda client: caido_api.view_sitemap_entry_with_client(client, entry_id),
         )
+        entry_obj = payload.get("entry") if isinstance(payload, dict) else None
+        if isinstance(entry_obj, dict):
+            req_obj = entry_obj.get("request")
+            if isinstance(req_obj, dict):
+                gql_op = _extract_graphql_op_name(req_obj.get("path"), req_obj.get("query"))
+                if gql_op:
+                    req_obj["graphql_operation"] = gql_op
         return json.dumps(payload, ensure_ascii=False, default=str)
     except Exception as exc:  # noqa: BLE001
         return _err("view_sitemap_entry", exc)
@@ -764,6 +797,123 @@ async def scope_rules(
         return _err("scope_rules", exc)
 
 
+async def _lookup_recent_caido_request_id(
+    ctx: RunContextWrapper[Any],
+    *,
+    method: str,
+    target_path: str,
+) -> str | None:
+    client = await _ctx_client(ctx)
+    if client is None or not hasattr(client, "request"):
+        return None
+    try:
+        conn = await _call(
+            client,
+            lambda c: caido_api.list_requests_with_client(
+                c, first=5, sort_by="timestamp", sort_order="desc"
+            ),
+        )
+        for edge in getattr(conn, "edges", ()) or ():
+            node_req = getattr(getattr(edge, "node", None), "request", None)
+            if node_req is None:
+                continue
+            if (
+                str(getattr(node_req, "method", "")).upper() == method.upper()
+                and str(getattr(node_req, "path", "")) == target_path
+            ):
+                return str(node_req.id)
+    except Exception:  # noqa: BLE001
+        return None
+    return None
+
+
+@function_tool(timeout=60, strict_mode=False)
+async def send_request(
+    ctx: RunContextWrapper[Any],
+    url: str,
+    method: str = "GET",
+    headers: dict[str, str] | None = None,
+    body: str | None = None,
+    json_body: dict[str, Any] | list[Any] | None = None,
+    follow_redirects: bool = False,
+    timeout_seconds: float = 20.0,
+) -> str:
+    """Send an active HTTP probe through Caido (enforcing egress and excluded_paths guardrails)."""
+    norm_method = str(method or "GET").strip().upper() or "GET"
+    clean_url = str(url or "").strip()
+    parsed = urlsplit(clean_url)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        return json.dumps(
+            {"success": False, "error": f"Invalid HTTP(S) URL: {url!r}"},
+            ensure_ascii=False,
+        )
+
+    inner: dict[str, Any] = ctx.context if isinstance(ctx.context, dict) else {}
+    egress_policy: EgressPolicy | None = inner.get("egress_policy")
+    if egress_policy is not None:
+        allowed, reason = check_request_path(norm_method, clean_url, policy=egress_policy)
+        if not allowed:
+            return json.dumps(
+                {"success": False, "error": f"Blocked by mission policy: {reason}"},
+                ensure_ascii=False,
+            )
+    allowed_ex, ex_reason = caido_api.check_excluded_path(norm_method, clean_url)
+    if not allowed_ex:
+        return json.dumps(
+            {"success": False, "error": f"Blocked by excluded_paths: {ex_reason}"},
+            ensure_ascii=False,
+        )
+
+    req_kwargs: dict[str, Any] = {"headers": dict(headers or {})}
+    if json_body is not None:
+        req_kwargs["json"] = json_body
+    elif body is not None:
+        req_kwargs["content"] = body
+
+    transport = inner.get("http_transport")
+    try:
+        if transport is not None:
+            async_client = httpx_mod.AsyncClient(
+                transport=transport,
+                timeout=timeout_seconds,
+                follow_redirects=follow_redirects,
+            )
+        elif inner.get("caido_client") is not None:
+            async_client = caido_api.make_async_http_client(
+                timeout=timeout_seconds,
+                follow_redirects=follow_redirects,
+            )
+        else:
+            async_client = httpx_mod.AsyncClient(
+                trust_env=False,
+                timeout=timeout_seconds,
+                follow_redirects=follow_redirects,
+            )
+
+        async with async_client:
+            resp = await async_client.request(norm_method, clean_url, **req_kwargs)
+    except Exception as exc:  # noqa: BLE001
+        return _err("send_request", exc)
+
+    req_path = parsed.path or "/"
+    if parsed.query:
+        req_path = f"{req_path}?{parsed.query}"
+    matched_id = await _lookup_recent_caido_request_id(
+        ctx, method=norm_method, target_path=req_path
+    )
+    payload: dict[str, Any] = {
+        "success": True,
+        "status_code": resp.status_code,
+        "url": str(resp.url),
+        "headers": dict(resp.headers),
+        "body": resp.text,
+    }
+    if matched_id is not None:
+        payload["request_id"] = matched_id
+    serialized = json.dumps(payload, ensure_ascii=False, default=str)
+    return await bound_and_store(serialized, max_lines=300, max_bytes=24_576)
+
+
 READONLY_PROXY_TOOLS = [
     list_requests,
     view_request,
@@ -775,6 +925,7 @@ PROXY_TOOLS = [
     list_requests,
     view_request,
     repeat_request,
+    send_request,
     list_sitemap,
     view_sitemap_entry,
     scope_rules,

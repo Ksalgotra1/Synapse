@@ -28,7 +28,9 @@ from synapse.llm.request_log import RequestLogger, TokenCostLedger, summarize_re
 from synapse.report.state import ReportState
 from synapse.runtime.mcp_loader import ManagedMCPPool
 from synapse.server.events import MissionEventBus
+from synapse.tools.auth_vault import AuthVaultStore
 from synapse.tools.blackboard import CoverageStore, NotesStore, TodosStore
+from synapse.tools.callback_tools import CallbackStore
 from synapse.tools.registry import build_mission_tools, has_web_search_credentials
 from synapse.tools.threat_model import ThreatModelStore
 
@@ -405,8 +407,11 @@ async def _cleanup_mission_runtime(
     mission_handle: LiveMissionHandle | None,
     coordinator: AgentCoordinator | None,
     owned_provider: SynapseProvider | None,
+    callback_store: CallbackStore | None = None,
 ) -> int:
     await _stop_egress_poller(egress_poll_task, egress_client, bus)
+    if callback_store is not None:
+        await callback_store.aclose()
     budget_controller.close()
     if mission_handle is not None:
         mission_handle.cancel_pending_prompt()
@@ -430,6 +435,8 @@ async def _setup_scan_graph(
     notes_store: NotesStore,
     todos_store: TodosStore,
     coverage_store: CoverageStore,
+    auth_vault_store: AuthVaultStore | None = None,
+    callback_store: CallbackStore | None = None,
     req_logger: RequestLogger,
     active_ledger: TokenCostLedger,
     active_provider: ModelProvider,
@@ -473,6 +480,8 @@ async def _setup_scan_graph(
             notes_store=notes_store,
             todos_store=todos_store,
             coverage_store=coverage_store,
+            auth_vault_store=auth_vault_store,
+            callback_store=callback_store,
             session_bundle=session_bundle,
             caido_client=caido_client,
             ledger=active_ledger,
@@ -628,6 +637,8 @@ async def run_synapse_scan(
         workspace_mounts=workspace_mounts,
         scan_mode=scan_mode,
     )
+    auth_vault_store = AuthVaultStore(resolved_run_dir)
+    callback_store = CallbackStore(resolved_run_dir)
     if not resume:
         report_state.update_resume_config(
             _build_resume_config_snapshot(
@@ -681,6 +692,8 @@ async def run_synapse_scan(
             notes_store=notes_store,
             todos_store=todos_store,
             coverage_store=coverage_store,
+            auth_vault_store=auth_vault_store,
+            callback_store=callback_store,
             req_logger=req_logger,
             active_ledger=active_ledger,
             active_provider=active_provider,
@@ -774,6 +787,9 @@ async def run_synapse_scan(
             notes_store=notes_store,
             todos_store=todos_store,
             coverage_store=coverage_store,
+            auth_vault_store=auth_vault_store,
+            callback_store=callback_store,
+            workspace_mounts=workspace_mounts,
             interactive=interactive,
             user_input_callback=effective_user_input_callback,
             operator_inbox=mission_handle.operator_inbox if mission_handle is not None else None,
@@ -831,6 +847,7 @@ async def run_synapse_scan(
                 mission_handle=mission_handle,
                 coordinator=coordinator,
                 owned_provider=owned_provider,
+                callback_store=callback_store,
             )
             close_agent_session(root_session)
 

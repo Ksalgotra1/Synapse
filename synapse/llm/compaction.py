@@ -694,6 +694,22 @@ def _format_anchor_coverage(coverage_store: Any) -> str | None:
     )
 
 
+def _format_anchor_principals(auth_vault_store: Any) -> str | None:
+    list_fn = getattr(auth_vault_store, "list_masked", None)
+    if not callable(list_fn):
+        return None
+    principals = list_fn()
+    if not principals:
+        return None
+    lines: list[str] = []
+    for p in principals[:15]:
+        meta = p.get("metadata") or {}
+        meta_bits = ", ".join(f"{k}={v}" for k, v in sorted(meta.items())[:4])
+        suffix = f" ({meta_bits})" if meta_bits else ""
+        lines.append(f"- {p.get('name')} [role={p.get('role_label')}]{suffix}")
+    return "Registered Principals (secrets masked):\n" + "\n".join(lines)
+
+
 def build_blackboard_anchor(
     *,
     role: str = "BREACH",
@@ -703,6 +719,7 @@ def build_blackboard_anchor(
     todos_store: Any = None,
     notes_store: Any = None,
     threat_model_store: Any = None,
+    auth_vault_store: Any = None,
     coordinator: Any = None,
     instruction: str | None = None,
     diff_scope: str | None = None,
@@ -717,6 +734,8 @@ def build_blackboard_anchor(
         sections.append(cov_block)
     if (notes_block := _format_anchor_notes(notes_store)) is not None:
         sections.append(notes_block)
+    if (principals_block := _format_anchor_principals(auth_vault_store)) is not None:
+        sections.append(principals_block)
     if threat_model_store is not None and (models := threat_model_store.all_models()):
         sections.append("Threat Models: " + ", ".join(sorted(models.keys())[:10]))
     if role == "CORE" and coordinator is not None:
