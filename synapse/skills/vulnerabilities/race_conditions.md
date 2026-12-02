@@ -133,14 +133,13 @@ Concurrency bugs enable duplicate state changes, quota bypass, financial abuse, 
 
 ## Testing Methodology
 
-1. **Derive exact commit endpoints from observed traffic/JS** - Extract concrete finalize, checkout, redemption, wallet, or quota mutation URLs and DTO schemas from client bundles and live authenticated session recordings before issuing bursts
-2. **Model invariants** - Conservation of value, uniqueness, maximums for each workflow
-3. **Identify reads/writes** - Where they occur (service, DB, cache)
-4. **Baseline** - Single requests to establish expected behavior
-5. **Concurrent requests** - Issue parallel requests (e.g., synchronized N=20 async bursts) with identical inputs; observe deltas
-6. **Scale and synchronize** - Ramp up parallelism, use HTTP/2, align timing (last-byte sync)
-7. **Cross-channel** - Test across web, API, GraphQL, WebSocket
-8. **Confirm durability** - Verify state changes persist and are reproducible
+1. **Model invariants** - Conservation of value, uniqueness, maximums for each workflow
+2. **Identify reads/writes** - Where they occur (service, DB, cache)
+3. **Baseline** - Single requests to establish expected behavior
+4. **Concurrent requests** - Issue parallel requests with identical inputs; observe deltas
+5. **Scale and synchronize** - Ramp up parallelism, use HTTP/2, align timing (last-byte sync)
+6. **Cross-channel** - Test across web, API, GraphQL, WebSocket
+7. **Confirm durability** - Verify state changes persist and are reproducible
 
 ## Validation
 

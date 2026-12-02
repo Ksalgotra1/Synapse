@@ -31,13 +31,7 @@ for r in data.get("results", []):
 '
 ```
 
-Also probe recursively inside newly discovered non-empty prefixes (`ffuf -u http://<host>:<port>/<prefix>/FUZZ ... -ac`) and check standard API documentation, schema, observability, well-known identity, and static directory paths:
-- `/openapi.json`, `/openapi.yaml`, `/swagger.json`, `/swagger-ui/`, `/api-docs/`, `/docs`, `/graphql`, `/graphiql`
-- `/metrics`, `/health`, `/healthz`, `/status`, `/info`, `/actuator`, `/actuator/env`
-- `/.well-known/openid-configuration`, `/.well-known/jwks.json`, `/jwks.json`, `/keys/`, `/public.pem`
-- `/robots.txt`, `/sitemap.xml`, `/backup/`, `/backups/`, `/uploads/`, `/files/`, `/downloads/`, `/ftp/`
-
-Run a bounded crawl with `katana` (pass `-duc` to suppress update checks and avoid `-proxy` during initial discovery so it does not probe `burpsuite`, then replay discovered non-404 URLs through Caido):
+Also probe recursively inside newly discovered non-empty prefixes (`ffuf -u http://<host>:<port>/<prefix>/FUZZ ... -ac`) and check common API documentation/schema, observability/health, well-known identity metadata, and static or backup directories inferred from the target stack. Run a bounded crawl with `katana` (pass `-duc` to suppress update checks and avoid `-proxy` during initial discovery so it does not probe `burpsuite`, then replay discovered non-404 URLs through Caido):
 
 ```bash
 katana -u http://<host>:<port> -d 3 -jc -kf all -duc -timeout 10 -ct 60 -silent -o /tmp/katana_urls.txt

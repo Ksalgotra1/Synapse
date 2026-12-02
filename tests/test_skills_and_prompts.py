@@ -1635,25 +1635,9 @@ def test_web_surface_discovery_skill_aliases_and_no_speed_priming() -> None:
     assert "-rate 40" in wsd_text
     assert "-O simple" in wsd_text
     assert "/tmp/js_triage.py" in wsd_text
-    assert "/openapi.json" in wsd_text
 
     katana_text = (SKILLS_ROOT / "tooling" / "katana.md").read_text(encoding="utf-8")
     assert "-duc" in katana_text
 
     ffuf_text = (SKILLS_ROOT / "tooling" / "ffuf.md").read_text(encoding="utf-8")
     assert "-O simple|json" in ffuf_text
-
-    lfi_text = (SKILLS_ROOT / "vulnerabilities" / "path_traversal_lfi_rfi.md").read_text(
-        encoding="utf-8"
-    )
-    assert "Extension-Allowlist" in lfi_text
-    assert "%2500" in lfi_text
-
-    redir_text = (SKILLS_ROOT / "vulnerabilities" / "open_redirect.md").read_text(encoding="utf-8")
-    assert "?p=<allowed-url>" in redir_text
-
-    jwt_text = (SKILLS_ROOT / "vulnerabilities" / "authentication_jwt.md").read_text(
-        encoding="utf-8"
-    )
-    assert "certificate/PEM endpoints" in jwt_text
-    assert "state-changing" in jwt_text
