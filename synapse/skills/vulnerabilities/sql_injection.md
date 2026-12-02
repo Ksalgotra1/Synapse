@@ -77,6 +77,12 @@ SQLi remains one of the most durable and impactful vulnerability classes. Modern
 - Error-based: `to_number`/`to_date` conversions, `XMLType`
 - File: `UTL_FILE` with directory objects (privileged)
 
+### SQLite
+
+- Version & schema metadata: `sqlite_version()`, `SELECT name, sql FROM sqlite_master WHERE type='table'` (always enumerate actual table names and column DDL via `sqlite_master` instead of guessing table or column names blindly)
+- UNION extraction: match column count cleanly with `NULL` placeholders and pull table schema or sensitive rows via `GROUP_CONCAT(col, ',')`, `LIMIT`, and `OFFSET`
+- Boolean / blind helpers: `substr(expr, pos, 1)`, `unicode(substr(...))`, `typeof(...)`, `hex(...)`, and `CASE WHEN (cond) THEN 1 ELSE (SELECT 1 UNION SELECT 2) END`
+
 ## Key Vulnerabilities
 
 ### UNION-Based Extraction
@@ -157,6 +163,7 @@ SQLi remains one of the most durable and impactful vulnerability classes. Modern
 3. Retrieve or modify a non-trivial target (table rows, role flag) within legal scope
 4. Provide reproducible requests that differ only in the injected fragment
 5. Where applicable, demonstrate defense-in-depth bypass (WAF on, still exploitable via variant)
+6. Enumerate DBMS schema metadata (`information_schema`, `pg_catalog`, `sqlite_master`) to test non-public tables once injection is confirmed. Never silently drop a confirmed server-side SQL injection (syntax error revealing raw SQL parsing, boolean predicate control, UNION projection, or time-based oracle) even if the benign query returns public data or cross-table extraction hits a blocker — file the confirmed injection with honest calibrated CVSS and clear `severity_change_conditions`.
 
 ## False Positives
 

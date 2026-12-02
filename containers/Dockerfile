@@ -42,13 +42,11 @@ RUN apt-get update && \
         libxml2-dev libcurl4-openssl-dev libssl-dev ca-certificates
 
 ARG HURL_VERSION=8.0.1
-ARG WEBSOCAT_VERSION=1.14.0
 RUN LIBCLANG_DIR="$(dirname "$(find /usr/lib -name 'libclang.so' -o -name 'libclang-*.so*' 2>/dev/null | head -n 1)")" && \
     export LIBCLANG_PATH="${LIBCLANG_DIR}" && \
     cargo install --locked --root /out hurl --version "${HURL_VERSION}" && \
     cargo install --locked --root /out hurlfmt --version "${HURL_VERSION}" && \
-    cargo install --locked --root /out websocat --version "${WEBSOCAT_VERSION}" && \
-    strip /out/bin/hurl /out/bin/hurlfmt /out/bin/websocat
+    strip /out/bin/hurl /out/bin/hurlfmt
 
 # ---------------------------------------------------------------------------
 # Runtime stage
@@ -124,13 +122,24 @@ RUN cp /app/certs/ca.crt /usr/local/share/ca-certificates/ca.crt && \
 
 RUN curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh
 
+ARG WEBSOCAT_VERSION=1.14.1
+RUN ARCH="$(dpkg --print-architecture)" && \
+    case "${ARCH}" in \
+        amd64) WS_ARCH="x86_64-unknown-linux-musl" ;; \
+        arm64) WS_ARCH="aarch64-unknown-linux-musl" ;; \
+        *) echo "Unsupported arch for websocat: ${ARCH}" >&2; exit 1 ;; \
+    esac && \
+    curl -fsSL "https://github.com/vi/websocat/releases/download/v${WEBSOCAT_VERSION}/websocat.${WS_ARCH}" \
+        -o /usr/local/bin/websocat && \
+    chmod 0755 /usr/local/bin/websocat && \
+    /usr/local/bin/websocat --version
+
 USER pentester
 WORKDIR /tmp
 
 COPY --from=gobuilder --chown=pentester:pentester /out/bin/ /home/pentester/go/bin/
 COPY --from=hurlbuilder /out/bin/hurl /usr/local/bin/hurl
 COPY --from=hurlbuilder /out/bin/hurlfmt /usr/local/bin/hurlfmt
-COPY --from=hurlbuilder /out/bin/websocat /usr/local/bin/websocat
 
 RUN nuclei -update-templates
 

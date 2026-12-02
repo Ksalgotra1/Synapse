@@ -17,6 +17,8 @@ import time
 import urllib.request
 import weakref
 import zlib
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import (
@@ -76,16 +78,6 @@ def _loop_lock_and_cache() -> tuple[asyncio.Lock, dict[str, Client]]:
         cache = {}
         _LOOP_CLIENTS[loop] = cache
     return lock, cache
-_REQ_FIELD_MAP: dict[SortBy, tuple[str, str]] = {
-    "timestamp": ("req", "created_at"),
-    "host": ("req", "host"),
-    "method": ("req", "method"),
-    "path": ("req", "path"),
-    "source": ("req", "source"),
-    "status_code": ("resp", "code"),
-    "response_time": ("resp", "roundtrip"),
-    "response_size": ("resp", "length"),
-}
 
 
 def caido_url() -> str:
@@ -275,10 +267,11 @@ def make_http_client(
 
 def make_async_http_client(
     *,
-    timeout: float = 15.0,
+    timeout: float | Any = 15.0,
     verify: str | bool | None = None,
     follow_redirects: bool = False,
     proxy_url: str | None = None,
+    limits: Any | None = None,
     **kwargs: Any,
 ) -> httpx.AsyncClient:
     """Return an async ``httpx.AsyncClient`` pinned to Caido (ignores ``NO_PROXY``)."""
@@ -298,11 +291,24 @@ def make_async_http_client(
         await _HOST_PACER.acquire_async(str(request.url), _env_max_rps())
 
     user_hooks["request"] = [_async_guardrail_request_hook, *request_hooks]
+    resolved_limits = limits or httpx_mod.Limits(
+        max_connections=32, max_keepalive_connections=16
+    )
+    resolved_timeout: Any = (
+        httpx_mod.Timeout(
+            float(timeout),
+            connect=min(10.0, float(timeout)),
+            pool=min(15.0, float(timeout)),
+        )
+        if isinstance(timeout, int | float)
+        else timeout
+    )
     return httpx_mod.AsyncClient(
         proxy=proxy_url or caido_url(),
         trust_env=False,
         verify=resolved_verify,
-        timeout=timeout,
+        timeout=resolved_timeout,
+        limits=resolved_limits,
         follow_redirects=follow_redirects,
         event_hooks=user_hooks,
         **kwargs,
@@ -348,6 +354,225 @@ async def close_client() -> None:
         await client.aclose()
 
 
+@dataclass(slots=True)
+class CaidoRequest:
+    """Lightweight representation of a Caido captured HTTP request."""
+
+    id: str
+    host: str
+    port: int
+    method: str
+    path: str
+    query: str
+    is_tls: bool
+    created_at: datetime
+    raw: bytes | None = None
+
+
+@dataclass(slots=True)
+class CaidoResponse:
+    """Lightweight representation of a Caido captured HTTP response."""
+
+    id: str
+    status_code: int
+    roundtrip_time: int | None
+    length: int
+    created_at: datetime
+    raw: bytes | None = None
+
+
+@dataclass(slots=True)
+class CaidoRequestEntry:
+    """Captured Caido request paired with its optional response."""
+
+    request: CaidoRequest
+    response: CaidoResponse | None = None
+
+    @property
+    def id(self) -> str:
+        """Convenience alias matching ``entry.request.id``."""
+        return self.request.id
+
+
+@dataclass(slots=True)
+class CaidoRequestEdge:
+    cursor: str
+    node: CaidoRequestEntry
+
+
+@dataclass(slots=True)
+class CaidoPageInfo:
+    has_next_page: bool
+    has_previous_page: bool
+    start_cursor: str | None = None
+    end_cursor: str | None = None
+
+
+@dataclass(slots=True)
+class CaidoRequestConnection:
+    edges: list[CaidoRequestEdge]
+    page_info: CaidoPageInfo
+
+
+_REQ_GQL_ORDER_BY: dict[SortBy, str] = {
+    "timestamp": "CREATED_AT",
+    "host": "HOST",
+    "method": "METHOD",
+    "path": "PATH",
+    "source": "SOURCE",
+    "status_code": "RESP_STATUS_CODE",
+    "response_time": "RESP_ROUNDTRIP_TIME",
+    "response_size": "RESP_LENGTH",
+}
+
+_LIST_REQUESTS_QUERY = """
+query ListRequests(
+    $first: Int,
+    $after: String,
+    $filter: HTTPQLInput,
+    $order: RequestResponseOrderInput,
+    $scopeId: ID,
+    $includeRequestRaw: Boolean!,
+    $includeResponseRaw: Boolean!
+) {
+    requests(
+        first: $first,
+        after: $after,
+        filter: $filter,
+        order: $order,
+        scopeId: $scopeId
+    ) {
+        edges {
+            cursor
+            node {
+                id
+                host
+                port
+                method
+                path
+                query
+                isTls
+                createdAt
+                raw @include(if: $includeRequestRaw)
+                response {
+                    id
+                    statusCode
+                    roundtripTime
+                    length
+                    createdAt
+                    raw @include(if: $includeResponseRaw)
+                }
+            }
+        }
+        pageInfo {
+            hasNextPage
+            hasPreviousPage
+            startCursor
+            endCursor
+        }
+    }
+}
+"""
+
+_GET_REQUEST_QUERY = """
+query GetRequest($id: ID!, $includeRequestRaw: Boolean!, $includeResponseRaw: Boolean!) {
+    request(id: $id) {
+        id
+        host
+        port
+        method
+        path
+        query
+        isTls
+        createdAt
+        raw @include(if: $includeRequestRaw)
+        response {
+            id
+            statusCode
+            roundtripTime
+            length
+            createdAt
+            raw @include(if: $includeResponseRaw)
+        }
+    }
+}
+"""
+
+
+def _parse_caido_timestamp(val: Any) -> datetime:
+    if isinstance(val, datetime):
+        return val.astimezone(UTC) if val.tzinfo is not None else val.replace(tzinfo=UTC)
+    if isinstance(val, int | float):
+        secs = float(val) / 1000.0 if abs(float(val)) > 1e11 else float(val)
+        return datetime.fromtimestamp(secs, tz=UTC)
+    if isinstance(val, str) and val.strip():
+        s = val.strip()
+        try:
+            num = float(s)
+            secs = num / 1000.0 if abs(num) > 1e11 else num
+            return datetime.fromtimestamp(secs, tz=UTC)
+        except ValueError:
+            pass
+        try:
+            dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+            return dt.astimezone(UTC) if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+        except ValueError:
+            pass
+    return datetime.fromtimestamp(0, tz=UTC)
+
+
+def _decode_caido_blob(raw_val: Any) -> bytes | None:
+    if raw_val is None or isinstance(raw_val, bytes | bytearray):
+        return bytes(raw_val) if raw_val is not None else None
+    text = raw_val if isinstance(raw_val, str) else str(raw_val)
+    if not text:
+        return b""
+    is_plain_http = text.startswith(
+        ("HTTP/", "GET ", "POST ", "PUT ", "PATCH ", "DELETE ", "OPTIONS ", "HEAD ")
+    ) or "\n" in text
+    if not is_plain_http:
+        try:
+            return base64.b64decode(text, validate=True)
+        except ValueError:
+            return text.encode("utf-8", errors="replace")
+    return text.encode("utf-8", errors="replace")
+
+
+def _map_gql_request(node: dict[str, Any]) -> CaidoRequest:
+    return CaidoRequest(
+        id=str(node.get("id") or ""),
+        host=str(node.get("host") or ""),
+        port=int(node.get("port") or 0),
+        method=str(node.get("method") or ""),
+        path=str(node.get("path") or ""),
+        query=str(node.get("query") or ""),
+        is_tls=bool(node.get("isTls")),
+        created_at=_parse_caido_timestamp(node.get("createdAt")),
+        raw=_decode_caido_blob(node.get("raw")),
+    )
+
+
+def _map_gql_response(node: dict[str, Any] | None) -> CaidoResponse | None:
+    if not isinstance(node, dict):
+        return None
+    rt_raw = node.get("roundtripTime")
+    return CaidoResponse(
+        id=str(node.get("id") or ""),
+        status_code=int(node.get("statusCode") or 0),
+        roundtrip_time=int(rt_raw) if rt_raw is not None else None,
+        length=int(node.get("length") or 0),
+        created_at=_parse_caido_timestamp(node.get("createdAt")),
+        raw=_decode_caido_blob(node.get("raw")),
+    )
+
+
+def _map_gql_entry(node: dict[str, Any]) -> CaidoRequestEntry:
+    return CaidoRequestEntry(
+        request=_map_gql_request(node),
+        response=_map_gql_response(node.get("response")),
+    )
+
+
 async def list_requests_with_client(
     client: CaidoClient,
     *,
@@ -358,19 +583,44 @@ async def list_requests_with_client(
     sort_order: SortOrder = "desc",
     scope_id: str | None = None,
     include_raw: bool = False,
-) -> Any:
-    builder = client.request.list().first(first)
-    if not include_raw and hasattr(builder, "include_raw"):
-        builder = builder.include_raw(False)  # noqa: FBT003
-    if httpql_filter:
-        builder = builder.filter(httpql_filter)
-    if after:
-        builder = builder.after(after)
-    if scope_id:
-        builder = builder.scope(scope_id)
-    target, field = _REQ_FIELD_MAP[sort_by]
-    builder = (builder.descending if sort_order == "desc" else builder.ascending)(target, field)
-    return await builder.execute()
+) -> CaidoRequestConnection:
+    order_field = _REQ_GQL_ORDER_BY[sort_by]
+    ordering = "DESC" if sort_order == "desc" else "ASC"
+    variables: dict[str, Any] = {
+        "first": first,
+        "after": after,
+        "filter": {"code": httpql_filter} if httpql_filter else None,
+        "order": {"by": order_field, "ordering": ordering},
+        "scopeId": scope_id,
+        "includeRequestRaw": bool(include_raw),
+        "includeResponseRaw": bool(include_raw),
+    }
+    raw = await client.graphql.query(_LIST_REQUESTS_QUERY, variables)
+    conn = (raw or {}).get("requests") or {}
+    raw_edges = conn.get("edges") or []
+    edges: list[CaidoRequestEdge] = []
+    for edge in raw_edges:
+        if not isinstance(edge, dict):
+            continue
+        node = edge.get("node")
+        if not isinstance(node, dict):
+            continue
+        edges.append(
+            CaidoRequestEdge(
+                cursor=str(edge.get("cursor") or ""),
+                node=_map_gql_entry(node),
+            )
+        )
+    pi_raw = conn.get("pageInfo") or {}
+    return CaidoRequestConnection(
+        edges=edges,
+        page_info=CaidoPageInfo(
+            has_next_page=bool(pi_raw.get("hasNextPage")),
+            has_previous_page=bool(pi_raw.get("hasPreviousPage")),
+            start_cursor=pi_raw.get("startCursor"),
+            end_cursor=pi_raw.get("endCursor"),
+        ),
+    )
 
 
 async def get_request_with_client(
@@ -378,14 +628,17 @@ async def get_request_with_client(
     request_id: str,
     *,
     part: RequestPart = "request",
-) -> Any:
-    from caido_sdk_client.types import RequestGetOptions
-
-    opts = RequestGetOptions(
-        request_raw=part in ("request", "both"),
-        response_raw=part in ("response", "both"),
-    )
-    return await client.request.get(request_id, opts)
+) -> CaidoRequestEntry | None:
+    variables = {
+        "id": request_id,
+        "includeRequestRaw": part in ("request", "both"),
+        "includeResponseRaw": part in ("response", "both"),
+    }
+    raw = await client.graphql.query(_GET_REQUEST_QUERY, variables)
+    node = (raw or {}).get("request")
+    if not isinstance(node, dict):
+        return None
+    return _map_gql_entry(node)
 
 
 _FRAMING_HEADERS = frozenset({"content-length", "transfer-encoding"})
@@ -883,6 +1136,8 @@ async def _poll_replay_session_entry(session: Any) -> Any:
                     return entry
         except Exception as exc:  # noqa: BLE001
             logger.debug("Caido replay entry poll retrying after transient error: %s", exc)
+            if "Transport is already connected" in str(exc):
+                await asyncio.sleep(0.5)
         await asyncio.sleep(_REPLAY_POLL_INTERVAL_SECONDS)
 
 
@@ -1352,6 +1607,12 @@ async def view_sitemap_entry(entry_id: str) -> dict[str, Any]:
 
 
 __all__ = [
+    "CaidoPageInfo",
+    "CaidoRequest",
+    "CaidoRequestConnection",
+    "CaidoRequestEdge",
+    "CaidoRequestEntry",
+    "CaidoResponse",
     "RequestPart",
     "ScopeAction",
     "SitemapDepth",

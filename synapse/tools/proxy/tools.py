@@ -4,15 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import dataclasses
 import functools
+import inspect
 import json
 import logging
 import re
 import time
 from collections.abc import Mapping
 from dataclasses import is_dataclass
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlsplit
 from weakref import WeakKeyDictionary
@@ -71,10 +73,32 @@ async def _ctx_client(ctx: RunContextWrapper[Any]) -> Client | None:
     return client
 
 
+async def _reset_caido_transport(client: Any) -> None:
+    gql_client = getattr(client, "graphql", None)
+    http_client = getattr(gql_client, "_http_client", None) or getattr(
+        gql_client, "_client", None
+    )
+    transport = getattr(http_client, "transport", None)
+    close_fn = getattr(transport, "close", None)
+    if callable(close_fn):
+        with contextlib.suppress(Exception):
+            res = close_fn()
+            if inspect.isawaitable(res):
+                await res
+
+
 async def serialized_caido_call[T](client: Client, fn: Callable[[Client], Awaitable[T]]) -> T:
     """Serialize any Caido GraphQL call over the running event loop lock."""
     async with _caido_call_lock():
-        return await fn(client)
+        try:
+            return await fn(client)
+        except Exception as exc:
+            if "Transport is already connected" not in str(exc):
+                raise
+            logger.debug("Caido GraphQL transport still connected; resetting and retrying once")
+            await _reset_caido_transport(client)
+            await asyncio.sleep(0.2)
+            return await fn(client)
 
 
 async def _call[T](client: Client, fn: Callable[[Client], Awaitable[T]]) -> T:
@@ -276,8 +300,10 @@ def _err(name: str, exc: Exception) -> str:
         logger.warning("%s failed", name, exc_info=True)
     else:
         logger.exception("%s failed", name)
+    detail = str(exc).strip()
+    err_txt = f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__
     return json.dumps(
-        {"success": False, "error": f"{name} failed: {exc}"},
+        {"success": False, "error": f"{name} failed: {err_txt}"},
         ensure_ascii=False,
         default=str,
     )
@@ -390,6 +416,34 @@ async def list_requests(
         return _err("list_requests", exc)
 
 
+def _extract_view_request_content(
+    result: Any,
+    *,
+    request_id: str,
+    part: RequestPart,
+) -> tuple[str, list[str]] | dict[str, Any]:
+    req_raw = result.request.raw if result.request is not None else None
+    resp_raw = result.response.raw if result.response is not None else None
+    if part == "request":
+        if req_raw is None:
+            return {"success": False, "error": f"No raw request for {request_id}"}
+        return req_raw.decode("utf-8", errors="replace"), []
+    if part == "response":
+        if resp_raw is None:
+            return {"success": False, "error": f"No raw response for {request_id}"}
+        return caido_api.decode_raw_http_response_text(resp_raw)
+    if req_raw is None and resp_raw is None:
+        return {"success": False, "error": f"No raw both for {request_id}"}
+    parts_out: list[str] = []
+    decoded_steps: list[str] = []
+    if req_raw is not None:
+        parts_out.append("=== REQUEST ===\n" + req_raw.decode("utf-8", errors="replace"))
+    if resp_raw is not None:
+        resp_text, decoded_steps = caido_api.decode_raw_http_response_text(resp_raw)
+        parts_out.append("=== RESPONSE ===\n" + resp_text)
+    return "\n\n".join(parts_out), decoded_steps
+
+
 @function_tool(timeout=60)
 async def view_request(
     ctx: RunContextWrapper[Any],
@@ -418,24 +472,10 @@ async def view_request(
                 default=str,
             )
 
-        raw_bytes = (
-            result.request.raw
-            if part == "request"
-            else (result.response.raw if result.response is not None else None)
-        )
-        if raw_bytes is None:
-            return json.dumps(
-                {
-                    "success": False,
-                    "error": f"No raw {part} for {request_id}",
-                },
-                ensure_ascii=False,
-                default=str,
-            )
-        if part == "response":
-            content, decoded_steps = caido_api.decode_raw_http_response_text(raw_bytes)
-        else:
-            content, decoded_steps = raw_bytes.decode("utf-8", errors="replace"), []
+        extracted = _extract_view_request_content(result, request_id=request_id, part=part)
+        if isinstance(extracted, dict):
+            return json.dumps(extracted, ensure_ascii=False, default=str)
+        content, decoded_steps = extracted
 
         if search_pattern:
             res = _format_search_hits(content, search_pattern)
@@ -815,33 +855,283 @@ async def scope_rules(
         return _err("scope_rules", exc)
 
 
+_VALID_HEADER_NAME_RE = re.compile(r"^[A-Za-z0-9!#$%&'*+\-.^_`|~]+$")
+_IDEMPOTENT_HTTP_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+
+
+def _escape_httpql(value: str) -> str:
+    return value.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def _validate_request_headers(headers: Mapping[str, Any] | None) -> str | None:
+    if not headers:
+        return None
+    for raw_k, raw_v in headers.items():
+        key = str(raw_k)
+        val = str(raw_v)
+        if not _VALID_HEADER_NAME_RE.fullmatch(key):
+            return f"Invalid HTTP header name: {key!r}"
+        if "\r" in val or "\n" in val or "\x00" in val:
+            return f"Header {key!r} contains illegal CR/LF/NUL control characters."
+        try:
+            val.encode("latin-1")
+        except UnicodeEncodeError:
+            return f"Header {key!r} contains non-latin-1 characters."
+    return None
+
+
 async def _lookup_recent_caido_request_id(
     ctx: RunContextWrapper[Any],
     *,
     method: str,
     target_path: str,
+    host: str = "",
+    target_query: str = "",
+    status_code: int | None = None,
+    started_at: datetime | None = None,
 ) -> str | None:
     client = await _ctx_client(ctx)
-    if client is None or not hasattr(client, "request"):
+    if client is None:
         return None
+    filters = [
+        f'req.method.eq:"{_escape_httpql(method.upper())}"',
+        f'req.path.eq:"{_escape_httpql(target_path)}"',
+    ]
+    if host:
+        filters.insert(1, f'req.host.eq:"{_escape_httpql(host)}"')
+    httpql_filter = " AND ".join(filters)
     try:
         conn = await _call(
             client,
             lambda c: caido_api.list_requests_with_client(
-                c, first=5, sort_by="timestamp", sort_order="desc"
+                c,
+                httpql_filter=httpql_filter,
+                first=10,
+                sort_by="timestamp",
+                sort_order="desc",
             ),
         )
-        for edge in getattr(conn, "edges", ()) or ():
-            node_req = getattr(getattr(edge, "node", None), "request", None)
-            if node_req is None:
-                continue
-            if (
-                str(getattr(node_req, "method", "")).upper() == method.upper()
-                and str(getattr(node_req, "path", "")) == target_path
-            ):
-                return str(node_req.id)
+        edges = getattr(conn, "edges", ()) or ()
     except Exception:  # noqa: BLE001
         return None
+    cutoff = (started_at - timedelta(seconds=3)) if started_at is not None else None
+    norm_q = target_query.lstrip("?")
+    fallback_match: str | None = None
+    for edge in edges:
+        node = getattr(edge, "node", None)
+        node_req = getattr(node, "request", None)
+        if node_req is None:
+            continue
+        if (
+            str(getattr(node_req, "method", "")).upper() != method.upper()
+            or str(getattr(node_req, "path", "")) != target_path
+        ):
+            continue
+        node_host = str(getattr(node_req, "host", "") or "")
+        if host and node_host and node_host.lower() != host.lower():
+            continue
+        created = getattr(node_req, "created_at", None)
+        if cutoff is not None and isinstance(created, datetime):
+            c_utc = created.astimezone(UTC) if created.tzinfo else created.replace(tzinfo=UTC)
+            if c_utc < cutoff:
+                continue
+        req_id = str(getattr(node_req, "id", "") or "")
+        if not req_id:
+            continue
+        node_q = str(getattr(node_req, "query", "") or "").lstrip("?")
+        node_resp = getattr(node, "response", None)
+        node_status = getattr(node_resp, "status_code", None) if node_resp else None
+        q_match = node_q == norm_q
+        s_match = status_code is None or node_status is None or int(node_status) == status_code
+        if q_match and s_match:
+            return req_id
+        if fallback_match is None and q_match:
+            fallback_match = req_id
+    return fallback_match
+
+
+def _acquire_send_client(
+    inner: dict[str, Any],
+    *,
+    transport: Any,
+    host_caido_url: str | None,
+    follow_redirects: bool,
+    timeout_seconds: float,
+) -> tuple[httpx_mod.AsyncClient, bool]:
+    """Return ``(async_client, is_pooled)`` for active HTTP probes."""
+    if transport is not None:
+        return (
+            httpx_mod.AsyncClient(
+                transport=transport,
+                timeout=timeout_seconds,
+                follow_redirects=follow_redirects,
+            ),
+            False,
+        )
+    use_caido = bool(host_caido_url) or inner.get("caido_client") is not None
+    session_bundle = inner.get("session_bundle")
+    if use_caido and isinstance(session_bundle, dict):
+        pool_map = session_bundle.setdefault("_http_clients", {})
+        pool_key = (host_caido_url or "", bool(follow_redirects))
+        pooled_client = pool_map.get(pool_key)
+        if pooled_client is not None and not getattr(pooled_client, "is_closed", False):
+            return pooled_client, True
+        created = caido_api.make_async_http_client(
+            timeout=timeout_seconds,
+            follow_redirects=follow_redirects,
+            proxy_url=host_caido_url,
+        )
+        pool_map[pool_key] = created
+        return created, True
+    if use_caido:
+        return (
+            caido_api.make_async_http_client(
+                timeout=timeout_seconds,
+                follow_redirects=follow_redirects,
+                proxy_url=host_caido_url,
+            ),
+            False,
+        )
+    return (
+        httpx_mod.AsyncClient(
+            trust_env=False,
+            timeout=timeout_seconds,
+            follow_redirects=follow_redirects,
+        ),
+        False,
+    )
+
+
+async def _dispatch_with_idempotent_retry(
+    async_client: httpx_mod.AsyncClient,
+    *,
+    method: str,
+    url: str,
+    req_kwargs: dict[str, Any],
+    timeout_seconds: float,
+) -> httpx_mod.Response:
+    max_attempts = 2 if method in _IDEMPOTENT_HTTP_METHODS else 1
+    for attempt in range(1, max_attempts + 1):
+        try:
+            return await async_client.request(
+                method, url, timeout=timeout_seconds, **req_kwargs
+            )
+        except (httpx_mod.TimeoutException, httpx_mod.ConnectError):
+            if attempt >= max_attempts:
+                raise
+            await asyncio.sleep(1.0)
+    raise RuntimeError("Unreachable HTTP retry exit")
+
+
+_MASKED_AUTH_HEADER_KEYS = frozenset(
+    {
+        "authorization",
+        "proxy-authorization",
+        "x-api-key",
+        "api-key",
+        "x-auth-token",
+        "x-csrf-token",
+        "cookie",
+    }
+)
+
+
+def _detect_masked_auth_header(headers: Mapping[str, Any] | None) -> str | None:
+    if not headers:
+        return None
+    for raw_k, raw_v in headers.items():
+        key_l = str(raw_k).strip().lower()
+        if not (
+            key_l in _MASKED_AUTH_HEADER_KEYS or "token" in key_l or "secret" in key_l
+        ):
+            continue
+        val_s = str(raw_v or "").strip()
+        if "..." in val_s or val_s == "***":
+            return (
+                f"Header {str(raw_k)!r} appears to contain a masked preview value from "
+                "list_principals(). Pass send_request(..., principal='<name>') instead of "
+                "copying masked token strings into headers."
+            )
+    return None
+
+
+def _merge_cookie_header(headers: dict[str, str], cookies: Mapping[str, Any]) -> None:
+    if not cookies:
+        return
+    cookie_map: dict[str, str] = {}
+    existing_key = next((k for k in headers if k.lower() == "cookie"), None)
+    if existing_key is not None:
+        for pair in headers.pop(existing_key).split(";"):
+            if "=" in pair:
+                ck, cv = pair.split("=", 1)
+                if ck.strip():
+                    cookie_map[ck.strip()] = cv.strip()
+    for ck, cv in cookies.items():
+        if str(ck).strip():
+            cookie_map[str(ck).strip()] = str(cv)
+    if cookie_map:
+        headers["Cookie"] = "; ".join(f"{ck}={cv}" for ck, cv in cookie_map.items())
+
+
+def _resolve_principal_headers(
+    ctx: RunContextWrapper[Any],
+    principal: str,
+    explicit_headers: Mapping[str, str] | None,
+) -> tuple[dict[str, str], str | None]:
+    from synapse.tools.auth_vault import _vault_store  # noqa: PLC0415
+
+    store = _vault_store(ctx)
+    entry = store.get_raw(principal)
+    if entry is None:
+        available = [str(p.get("name")) for p in store.list_masked() if p.get("name")]
+        return (
+            {},
+            f"Unknown principal {principal!r} in auth vault. Available principals: {available}.",
+        )
+    merged: dict[str, str] = {str(k): str(v) for k, v in (entry.get("headers") or {}).items()}
+    _merge_cookie_header(merged, entry.get("cookies") or {})
+    if explicit_headers:
+        for k, v in explicit_headers.items():
+            key_s = str(k)
+            for existing_k in [ek for ek in merged if ek.lower() == key_s.lower()]:
+                merged.pop(existing_k, None)
+            merged[key_s] = str(v)
+    return merged, None
+
+
+def _prepare_send_headers(
+    ctx: RunContextWrapper[Any],
+    headers: dict[str, str] | None,
+    principal: str | None,
+) -> tuple[dict[str, str], str | None]:
+    masked_err = _detect_masked_auth_header(headers)
+    if masked_err is not None:
+        return {}, masked_err
+    effective_headers: dict[str, str] = dict(headers or {})
+    clean_principal = clean_optional(principal)
+    if clean_principal is not None:
+        effective_headers, principal_err = _resolve_principal_headers(
+            ctx, clean_principal, headers
+        )
+        if principal_err is not None:
+            return {}, principal_err
+    hdr_err = _validate_request_headers(effective_headers)
+    if hdr_err is not None:
+        return {}, hdr_err
+    return effective_headers, None
+
+
+def _check_send_guardrails(
+    inner: dict[str, Any], norm_method: str, clean_url: str
+) -> str | None:
+    egress_policy: EgressPolicy | None = inner.get("egress_policy")
+    if egress_policy is not None:
+        allowed, reason = check_request_path(norm_method, clean_url, policy=egress_policy)
+        if not allowed:
+            return f"Blocked by mission policy: {reason}"
+    allowed_ex, ex_reason = caido_api.check_excluded_path(norm_method, clean_url)
+    if not allowed_ex:
+        return f"Blocked by excluded_paths: {ex_reason}"
     return None
 
 
@@ -849,14 +1139,16 @@ async def _lookup_recent_caido_request_id(
 async def send_request(
     ctx: RunContextWrapper[Any],
     url: str,
+    *,
     method: str = "GET",
     headers: dict[str, str] | None = None,
     body: str | None = None,
     json_body: dict[str, Any] | list[Any] | None = None,
     follow_redirects: bool = False,
     timeout_seconds: float = 20.0,
+    principal: str | None = None,
 ) -> str:
-    """Send an active HTTP probe through Caido (enforcing egress and excluded_paths guardrails)."""
+    """Send an active HTTP probe through Caido (optionally injecting an auth ``principal``)."""
     norm_method = str(method or "GET").strip().upper() or "GET"
     clean_url = str(url or "").strip()
     parsed = urlsplit(clean_url)
@@ -866,60 +1158,63 @@ async def send_request(
             ensure_ascii=False,
         )
 
-    inner: dict[str, Any] = ctx.context if isinstance(ctx.context, dict) else {}
-    egress_policy: EgressPolicy | None = inner.get("egress_policy")
-    if egress_policy is not None:
-        allowed, reason = check_request_path(norm_method, clean_url, policy=egress_policy)
-        if not allowed:
-            return json.dumps(
-                {"success": False, "error": f"Blocked by mission policy: {reason}"},
-                ensure_ascii=False,
-            )
-    allowed_ex, ex_reason = caido_api.check_excluded_path(norm_method, clean_url)
-    if not allowed_ex:
-        return json.dumps(
-            {"success": False, "error": f"Blocked by excluded_paths: {ex_reason}"},
-            ensure_ascii=False,
-        )
+    effective_headers, hdr_err = _prepare_send_headers(ctx, headers, principal)
+    if hdr_err is not None:
+        return json.dumps({"success": False, "error": hdr_err}, ensure_ascii=False)
 
-    req_kwargs: dict[str, Any] = {"headers": dict(headers or {})}
+    inner: dict[str, Any] = ctx.context if isinstance(ctx.context, dict) else {}
+    guardrail_err = _check_send_guardrails(inner, norm_method, clean_url)
+    if guardrail_err is not None:
+        return json.dumps({"success": False, "error": guardrail_err}, ensure_ascii=False)
+
+    req_kwargs: dict[str, Any] = {"headers": effective_headers}
     if json_body is not None:
         req_kwargs["json"] = json_body
     elif body is not None:
         req_kwargs["content"] = body
 
     transport = inner.get("http_transport")
-    host_caido_url = clean_optional(inner.get("host_caido_url"))
+    if transport is None and isinstance(inner.get("caido_client"), CaidoBootstrapHandle):
+        # Ensure Caido project + upstream egress proxy are configured (and deferred
+        # session_bundle["host_caido_url"] is populated) before routing traffic through it.
+        await _ctx_client(ctx)
+    session_bundle = inner.get("session_bundle")
+    host_caido_url = clean_optional(inner.get("host_caido_url")) or (
+        clean_optional(session_bundle.get("host_caido_url"))
+        if isinstance(session_bundle, dict)
+        else None
+    )
+    started_at = datetime.now(UTC)
+    async_client, is_pooled = _acquire_send_client(
+        inner,
+        transport=transport,
+        host_caido_url=host_caido_url,
+        follow_redirects=follow_redirects,
+        timeout_seconds=timeout_seconds,
+    )
     try:
-        if transport is not None:
-            async_client = httpx_mod.AsyncClient(
-                transport=transport,
-                timeout=timeout_seconds,
-                follow_redirects=follow_redirects,
-            )
-        elif host_caido_url or inner.get("caido_client") is not None:
-            async_client = caido_api.make_async_http_client(
-                timeout=timeout_seconds,
-                follow_redirects=follow_redirects,
-                proxy_url=host_caido_url,
-            )
-        else:
-            async_client = httpx_mod.AsyncClient(
-                trust_env=False,
-                timeout=timeout_seconds,
-                follow_redirects=follow_redirects,
-            )
-
-        async with async_client:
-            resp = await async_client.request(norm_method, clean_url, **req_kwargs)
+        resp = await _dispatch_with_idempotent_retry(
+            async_client,
+            method=norm_method,
+            url=clean_url,
+            req_kwargs=req_kwargs,
+            timeout_seconds=timeout_seconds,
+        )
     except Exception as exc:  # noqa: BLE001
         return _err("send_request", exc)
+    finally:
+        if not is_pooled:
+            await async_client.aclose()
 
     req_path = parsed.path or "/"
-    if parsed.query:
-        req_path = f"{req_path}?{parsed.query}"
     matched_id = await _lookup_recent_caido_request_id(
-        ctx, method=norm_method, target_path=req_path
+        ctx,
+        method=norm_method,
+        target_path=req_path,
+        host=parsed.hostname or "",
+        target_query=parsed.query,
+        status_code=resp.status_code,
+        started_at=started_at,
     )
     payload: dict[str, Any] = {
         "success": True,

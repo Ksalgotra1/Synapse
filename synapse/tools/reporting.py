@@ -241,6 +241,7 @@ def _apply_http_evidence_cap(
     is_non_http = (
         norm_target.startswith(_NON_HTTP_TARGET_PREFIXES)
         or norm_ep.startswith(_NON_HTTP_TARGET_PREFIXES)
+        or norm_method == "DOM"
         or (
             not norm_target.startswith(("http://", "https://"))
             and norm_method in _NON_HTTP_METHODS

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import math
+import re
 import threading
 from typing import TYPE_CHECKING, Any
 
@@ -290,6 +292,35 @@ def _hook_state(ctx_map: dict[str, Any]) -> dict[str, Any]:
     return state
 
 
+_WS_COLLAPSE_RE = re.compile(r"\s+")
+_DIGIT_NORM_RE = re.compile(r"\b\d+\b")
+_TOOL_ERROR_CIRCUIT_THRESHOLD = 3
+
+
+def _extract_tool_error_signature(tool_name: str, result: object) -> tuple[str, str] | None:
+    """Return ``(tool_name, normalized_error)`` when *result* is a hard tool error, else None."""
+    raw_obj = getattr(result, "output", result)
+    text = str(raw_obj or "").strip()
+    if not text:
+        return None
+    err_text: str | None = None
+    if text.startswith("{"):
+        try:
+            parsed = json.loads(text)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, dict) and parsed.get("success") is False:
+            err_text = str(parsed.get("error") or parsed.get("message") or "").strip()
+    if err_text is None and (
+        text.startswith(("Error:", "Error ", "ERROR:")) or f"{tool_name} failed:" in text
+    ):
+        err_text = text
+    if not err_text:
+        return None
+    norm = _WS_COLLAPSE_RE.sub(" ", _DIGIT_NORM_RE.sub("#", err_text)).strip()
+    return (tool_name, norm[:120])
+
+
 class UsageBudgetHooks(RunHooks[dict[str, Any]]):
     """Enforce pause/resume, shared USD budget caps, and soft turn warnings on LLM turns."""
 
@@ -324,14 +355,35 @@ class UsageBudgetHooks(RunHooks[dict[str, Any]]):
 
     async def on_tool_end(
         self,
-        context: RunContextWrapper[dict[str, Any]],  # noqa: ARG002
+        context: RunContextWrapper[dict[str, Any]],
         agent: Agent[dict[str, Any]],  # noqa: ARG002
-        tool: Tool,  # noqa: ARG002
-        result: object,  # noqa: ARG002
+        tool: Tool,
+        result: object,
     ) -> None:
-        """Decrement in-flight tool count cleanly after local tool completion."""
+        """Decrement in-flight tool count and track repeated identical tool-error streaks."""
+        ctx_map = context.context if isinstance(context.context, dict) else {}
+        tool_name = str(getattr(tool, "name", "") or "tool")
+        err_sig = _extract_tool_error_signature(tool_name, result)
         with self._tool_lock:
             self._active_tool_calls = max(0, self._active_tool_calls - 1)
+            state = _hook_state(ctx_map)
+            streaks: dict[str, tuple[str, int]] = state.setdefault("_tool_error_streaks", {})
+            if err_sig is None:
+                streaks.pop(tool_name, None)
+                return
+            _, norm_err = err_sig
+            prev_sig, prev_cnt = streaks.get(tool_name, ("", 0))
+            new_cnt = prev_cnt + 1 if prev_sig == norm_err else 1
+            streaks[tool_name] = (norm_err, new_cnt)
+            if new_cnt >= _TOOL_ERROR_CIRCUIT_THRESHOLD and (
+                new_cnt % _TOOL_ERROR_CIRCUIT_THRESHOLD == 0
+            ):
+                warnings: list[str] = state.setdefault("_pending_tool_circuit_warnings", [])
+                warnings.append(
+                    f"[Tool Circuit Breaker] `{tool_name}` failed {new_cnt}x consecutively "
+                    f"with the same error ({norm_err[:100]}). Do not retry the identical call "
+                    "again; switch approach/tool arguments or document the gap."
+                )
 
     def _check_budget_gates(self, ctx_map: dict[str, Any], *, before_call: bool) -> float:
         ctrl = self.controller or ctx_map.get("budget_controller")
@@ -495,6 +547,11 @@ class UsageBudgetHooks(RunHooks[dict[str, Any]]):
             raise MidRunCompactionInterruptError("Mid-run turn-boundary compaction needed.")
         self._inject_turn_warning_if_needed(ctx_map, input_items)
         self._inject_budget_warning_if_needed(ctx_map, input_items, cost=cost)
+        with self._tool_lock:
+            state = _hook_state(ctx_map)
+            warnings = state.pop("_pending_tool_circuit_warnings", None)
+        if isinstance(warnings, list) and warnings:
+            input_items.append({"role": "user", "content": "\n".join(warnings)})
 
     async def on_llm_end(
         self,

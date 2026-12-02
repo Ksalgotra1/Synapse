@@ -1638,7 +1638,7 @@ def test_web_surface_discovery_skill_aliases_and_no_speed_priming() -> None:
         encoding="utf-8"
     )
     assert "-duc" in wsd_text
-    assert "-rate 40" in wsd_text
+    assert "-rate 25" in wsd_text
     assert "-O simple" in wsd_text
     assert "/tmp/js_triage.py" in wsd_text
 
@@ -1720,3 +1720,47 @@ def test_phase3_core_readonly_proxy_catalog_triggers_and_js_snippet() -> None:
     ):
         text = rel_path.read_text(encoding="utf-8")
         assert not speed_re.findall(text), f"Speed word in {rel_path}: {speed_re.findall(text)}"
+
+
+def test_anti_suppression_sqlite_spa_and_safe_mutation_contracts() -> None:
+    sqli_text = (SKILLS_ROOT / "vulnerabilities" / "sql_injection.md").read_text(encoding="utf-8")
+    assert "### SQLite" in sqli_text
+    assert "sqlite_master" in sqli_text
+    assert "sqlite_version()" in sqli_text
+    assert "Never silently drop a confirmed server-side SQL injection" in sqli_text
+
+    browser_text = (SKILLS_ROOT / "tooling" / "agent_browser.md").read_text(encoding="utf-8")
+    assert "#fragment" in browser_text
+    assert 'method="DOM"' in browser_text
+
+    xss_text = (SKILLS_ROOT / "vulnerabilities" / "xss.md").read_text(encoding="utf-8")
+    assert "#fragment" in xss_text
+    assert 'method="DOM"' in xss_text
+
+    core_agent = build_synapse_agent(
+        name="CORE-RCA",
+        role="CORE",
+        extra_tools=build_mission_tools(role="CORE", single_agent=False, has_web_search=True),
+        has_web_target=True,
+        run_as=None,
+    )
+    assert "Safe Synthetic-Account Mutations" in core_agent.instructions
+
+    breach_agent = build_synapse_agent(
+        name="BREACH-RCA",
+        role="BREACH",
+        extra_tools=build_mission_tools(role="BREACH", has_web_search=True),
+        has_web_target=True,
+        run_as=None,
+    )
+    assert "Safe Synthetic-Account Mutations" in breach_agent.instructions
+    assert "File Confirmed Primitives, Never Drop" in breach_agent.instructions
+    assert 'principal="<name>"' in breach_agent.instructions
+
+    _, root_body = load_skill_content("coordination/root_agent", "CORE")
+    assert "Extraction & Reporting Follow-Up Hunter" in root_body
+    assert "non-destructive" in root_body
+
+    _, default_body = load_skill_content("scan_modes/default", "BREACH")
+    assert 'send_request(..., principal="<name>")' in default_body
+    assert "never silently discard a confirmed server-side injection" in default_body

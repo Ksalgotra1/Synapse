@@ -18,9 +18,10 @@ Never rely solely on visible hyperlinks or homepage navigation. Actively enumera
 
 ```bash
 # 1. Soft-404 auto-calibrated directory & file discovery across root and discovered prefixes
+# Keep concurrency bounded (-t 8 -rate 25) and avoid overlapping full dirsearch/ffuf sweeps simultaneously
 ffuf -u http://<host>:<port>/FUZZ \
   -w /home/pentester/tools/wordlists/dirb/common.txt \
-  -ac -noninteractive -t 10 -rate 40 -o /tmp/ffuf_root.json
+  -ac -noninteractive -t 8 -rate 25 -timeout 10 -o /tmp/ffuf_root.json
 
 # Inspect distinct non-404 status codes, lengths, and discovered prefixes
 /app/.venv/bin/python3 -c '
