@@ -100,6 +100,13 @@ Improper file path handling and dynamic inclusion enable sensitive file disclosu
 **Upstream vs Backend Decoding**
 - Proxies/CDNs decoding `%2f` differently; test double-decoding and encoded dots
 
+### Extension-Allowlist & File-Handler Filter Bypasses
+
+When a directory or download handler returns `200 OK` for permitted extensions (for example documentation, PDFs, text, or images) while rejecting sibling artifacts (`.bak`, `.yml`, `.json`, `.key`, `.conf`, archive/backup files) with `403` or `400`, audit validation consistency across middleware layers:
+- Compare single versus double URL decoding (`%00.<allowed_ext>` vs. `%2500.<allowed_ext>`) when extension checks run before decoding downstream path arguments,
+- Audit path-parameter/semicolon (`;.<allowed_ext>`), trailing dot/slash, and parser canonicalization mismatches between HTTP routers and file-system APIs,
+- Preserve exact raw paths during verification requests (`repeat_request` with `modifications={"path": ...}` or `curl --path-as-is`) so HTTP clients do not normalize or re-encode `%25` sequences before transmission.
+
 ### LFI Wrappers and Techniques
 
 **PHP Wrappers**

@@ -67,10 +67,12 @@ Open redirects enable phishing, OAuth/OIDC code and token theft, and allowlist b
 ### Allowlist Evasion
 
 **Common Mistakes**
-- Substring/regex contains checks: allows `trusted.com.evil.com`
+- Substring/regex contains checks: checks verifying only whether a trusted domain/URL string appears anywhere in the redirect target can be bypassed via query parameters (`?p=<allowed-url>`), URL fragments (`#<allowed-url>`), extra path segments (`/<allowed-url>`), subdomain concatenation (`<allowed-host>.external.example`), or userinfo (`<allowed-host>@external.example`)
 - Wildcards: `*.trusted.com` also matches `attacker.trusted.com.evil.net`
 - Missing scheme pinning: `data:`, `javascript:`, `file:`, `gopher:` accepted
 - Case/IDN drift between validator and browser
+
+Whenever a redirect endpoint returns `302` for one known allowed external URL and `400`/`403`/`406` for unrelated external origins, explicitly audit whether an external origin embedding that allowed URL in its query string or fragment bypasses naive substring/unanchored allowlist validation.
 
 **Robust Validation**
 - Canonicalize with a single modern URL parser (WHATWG URL)

@@ -553,7 +553,7 @@ async def run_synapse_scan(
     instruction: str | None = None,
     role: RoleType = "CORE",
     single_agent: bool = False,
-    scan_mode: str = "standard",
+    scan_mode: str = "default",
     skills: Sequence[str] = (),
     is_whitebox: bool = True,
     is_diff_scoped: bool = False,

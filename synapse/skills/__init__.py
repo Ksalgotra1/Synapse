@@ -90,8 +90,13 @@ _SKILL_NAME_ALIASES: dict[str, str] = {
     "cloud/aws_iam_s3": "cloud/aws",
     "dependency_audit": "custom/dependency_cve_scanning",
     "reconnaissance/dependency_audit": "custom/dependency_cve_scanning",
-    "endpoint_enumeration": "reconnaissance/asset_discovery",
-    "reconnaissance/endpoint_enumeration": "reconnaissance/asset_discovery",
+    "web_surface_discovery": "reconnaissance/web_surface_discovery",
+    "web_recon": "reconnaissance/web_surface_discovery",
+    "reconnaissance/web_recon": "reconnaissance/web_surface_discovery",
+    "surface_discovery": "reconnaissance/web_surface_discovery",
+    "reconnaissance/surface_discovery": "reconnaissance/web_surface_discovery",
+    "endpoint_enumeration": "reconnaissance/web_surface_discovery",
+    "reconnaissance/endpoint_enumeration": "reconnaissance/web_surface_discovery",
 }
 
 _EXTRA_SKILL_DIRS: list[Path] = []

@@ -31,7 +31,7 @@ Business logic flaws exploit intended functionality to violate domain invariants
 
 ### Workflow Mapping
 
-- Derive endpoints from the UI and proxy/network logs; map hidden/undocumented API calls, especially finalize/confirm endpoints
+- Derive exact state-transition, checkout/payment, coupon/redemption, order-finalization, and review endpoints plus their exact JSON request schemas directly from client JS bundles and captured authenticated browser session traffic (never assume a guessed path when a `404`/`500` occurs)
 - Identify tokens/flags: stepToken, paymentIntentId, orderStatus, reviewState, approvalId; test reuse across users/sessions
 - Document invariants: conservation of value (ledger balance), uniqueness (idempotency), monotonicity (non-decreasing counters), exclusivity (one active subscription)
 

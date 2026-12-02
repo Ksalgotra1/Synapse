@@ -146,6 +146,53 @@ def render_finding_markdown(finding: Mapping[str, Any]) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
+def _render_coverage_sections(coverage_entries: Sequence[Mapping[str, Any]]) -> list[str]:
+    if not coverage_entries:
+        return []
+    lines = [
+        "## Coverage Ledger",
+        "",
+        "| ID | Surface | Class | Outcome | Agent | Evidence |",
+        "| :--- | :--- | :--- | :--- | :--- | :--- |",
+    ]
+    safe_rows: list[Mapping[str, Any]] = []
+    for cov in coverage_entries:
+        ev_preview = str(cov.get("evidence") or "").replace("\n", " ")[:120]
+        cov_class = cov.get("category") or cov.get("vulnerability_class") or ""
+        outcome = str(cov.get("outcome") or "")
+        actor = cov.get("updated_by") or cov.get("created_by")
+        cov_agent = (
+            (actor.get("agent_name") if isinstance(actor, Mapping) else None)
+            or cov.get("agent_name")
+            or ""
+        )
+        lines.append(
+            f"| `{cov.get('coverage_id', '')}` | `{cov.get('surface', '')}` | "
+            f"`{cov_class}` | `{outcome}` | "
+            f"{cov_agent} | {ev_preview} |"
+        )
+        if outcome in ("ruled_out", "no_issue_found"):
+            safe_rows.append(cov)
+    lines.append("")
+    if safe_rows:
+        lines.extend(
+            [
+                "## Tested and Confirmed Safe",
+                "",
+                "| Vulnerability Class / Surface | Outcome | Controls & Negative Proof |",
+                "| :--- | :--- | :--- |",
+            ]
+        )
+        for cov in safe_rows:
+            ev_preview = str(cov.get("evidence") or "").replace("\n", " ")[:180]
+            surface_label = cov.get("surface") or cov.get("category") or ""
+            lines.append(
+                f"| `{surface_label}` | `{cov.get('outcome', '')}` | {ev_preview} |"
+            )
+        lines.append("")
+    return lines
+
+
 def render_executive_report(
     *,
     run_meta: Mapping[str, Any],
@@ -161,7 +208,7 @@ def render_executive_report(
         f"# SYNAPSE Security Assessment Report — `{run_id}`",
         "",
         f"- **Status:** `{run_meta.get('status', 'completed')}`",
-        f"- **Scan Mode:** `{run_meta.get('scan_mode', 'standard')}`",
+        f"- **Scan Mode:** `{run_meta.get('scan_mode', 'default')}`",
         f"- **Total Findings:** `{len(findings)}`",
         "",
         "## Executive Summary",
@@ -200,30 +247,7 @@ def render_executive_report(
                     lines.append(f"- **{author}**: {am.get('addendum', '')}")
                 lines.append("")
 
-    if coverage_entries:
-        lines.extend(
-            [
-                "## Coverage Ledger",
-                "",
-                "| ID | Surface | Class | Outcome | Agent | Evidence |",
-                "| :--- | :--- | :--- | :--- | :--- | :--- |",
-            ]
-        )
-        for cov in coverage_entries:
-            ev_preview = str(cov.get("evidence") or "").replace("\n", " ")[:120]
-            cov_class = cov.get("category") or cov.get("vulnerability_class") or ""
-            actor = cov.get("updated_by") or cov.get("created_by")
-            cov_agent = (
-                (actor.get("agent_name") if isinstance(actor, Mapping) else None)
-                or cov.get("agent_name")
-                or ""
-            )
-            lines.append(
-                f"| `{cov.get('coverage_id', '')}` | `{cov.get('surface', '')}` | "
-                f"`{cov_class}` | `{cov.get('outcome', '')}` | "
-                f"{cov_agent} | {ev_preview} |"
-            )
-        lines.append("")
+    lines.extend(_render_coverage_sections(coverage_entries))
 
     vuln_list = [f for f in findings if f.get("report_type") != "dependency"]
     dep_list = [f for f in findings if f.get("report_type") == "dependency"]

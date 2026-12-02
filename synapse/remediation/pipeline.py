@@ -38,7 +38,11 @@ from synapse.remediation.scratch import (
     resolve_workspace_subdir_for_finding,
     snapshot_attempt_patch,
 )
-from synapse.remediation.verifier import HarnessVerificationReport, run_harness_checks
+from synapse.remediation.verifier import (
+    HarnessVerificationReport,
+    is_test_file_path,
+    run_harness_checks,
+)
 from synapse.report.writer import atomic_write_json
 from synapse.runtime.egress_policy import offline_policy
 from synapse.runtime.egress_sidecar import SharedExclusiveGate
@@ -428,6 +432,7 @@ def _record_precheck_withhold(
     reviewer_id: str,
     reviewer_name: str,
     harness_report: HarnessVerificationReport | None = None,
+    withhold_category: str = "",
 ) -> tuple[RemediationAttempt, DiffCaptureResult, str, None]:
     report_state.record_gate_verdict(
         report_id,
@@ -449,6 +454,7 @@ def _record_precheck_withhold(
         scope=scope,
         untracked_files=capture.untracked_files,
         harness_report=harness_report,
+        withhold_category=withhold_category,
     )
     return attempt_rec, capture, mend_summary, None
 
@@ -461,12 +467,14 @@ async def _run_harness_for_attempt(
     skipped_checks: Sequence[Mapping[str, Any]] | None = None,
     pre_diff_sha256: str,
     egress_client: Any,
+    changed_test_files: Sequence[str] = (),
 ) -> HarnessVerificationReport:
     skipped_list = [
         {"kind": str(s.get("kind") or "test"), "reason": str(s.get("reason") or "")}
         for s in (skipped_checks or ())
         if isinstance(s, Mapping)
     ]
+    changed_tests_list = list(changed_test_files)
     if not declared_checks:
         return HarnessVerificationReport(
             declared_count=0,
@@ -476,6 +484,7 @@ async def _run_harness_for_attempt(
             post_diff_sha256=pre_diff_sha256,
             diff_unchanged=True,
             skipped_checks=skipped_list,
+            changed_test_files=changed_tests_list,
         )
 
     offline_checks = [
@@ -505,7 +514,18 @@ async def _run_harness_for_attempt(
                 skipped_checks=skipped_list,
             )
         if not poc_checks:
-            return offline_report
+            return HarnessVerificationReport(
+                declared_count=offline_report.declared_count,
+                executed_count=offline_report.executed_count,
+                all_passed=offline_report.all_passed,
+                pre_diff_sha256=offline_report.pre_diff_sha256,
+                post_diff_sha256=offline_report.post_diff_sha256,
+                diff_unchanged=offline_report.diff_unchanged,
+                results=list(offline_report.results),
+                skipped_checks=list(offline_report.skipped_checks),
+                diff_error=offline_report.diff_error,
+                changed_test_files=changed_tests_list,
+            )
         if not offline_report.all_passed:
             return HarnessVerificationReport(
                 declared_count=len(declared_checks),
@@ -517,6 +537,7 @@ async def _run_harness_for_attempt(
                 results=list(offline_report.results),
                 skipped_checks=skipped_list,
                 diff_error=offline_report.diff_error,
+                changed_test_files=changed_tests_list,
             )
 
     # Execute poc_replay under active scoped egress policy (still inside rw_gate.exclusive).
@@ -528,7 +549,18 @@ async def _run_harness_for_attempt(
         skipped_checks=skipped_list,
     )
     if offline_report is None:
-        return poc_report
+        return HarnessVerificationReport(
+            declared_count=poc_report.declared_count,
+            executed_count=poc_report.executed_count,
+            all_passed=poc_report.all_passed,
+            pre_diff_sha256=poc_report.pre_diff_sha256,
+            post_diff_sha256=poc_report.post_diff_sha256,
+            diff_unchanged=poc_report.diff_unchanged,
+            results=list(poc_report.results),
+            skipped_checks=list(poc_report.skipped_checks),
+            diff_error=poc_report.diff_error,
+            changed_test_files=changed_tests_list,
+        )
 
     merged_results = [*offline_report.results, *poc_report.results]
     diff_unchanged = offline_report.diff_unchanged and poc_report.diff_unchanged
@@ -542,6 +574,7 @@ async def _run_harness_for_attempt(
         results=merged_results,
         skipped_checks=skipped_list,
         diff_error=offline_report.diff_error or poc_report.diff_error,
+        changed_test_files=changed_tests_list,
     )
 
 
@@ -631,6 +664,68 @@ def _check_empty_or_untracked_precheck(
             scope="staged dependency symlink",
             reviewer_id=f"gate-precheck-{report_id}",
             reviewer_name="GATE Precheck",
+        )
+    return None
+
+
+def _evaluate_harness_prechecks(
+    *,
+    report_state: ReportState,
+    report_id: str,
+    attempt_num: int,
+    mend_id: str,
+    pre_capture: DiffCaptureResult,
+    mend_summary: str,
+    harness_report: HarnessVerificationReport,
+    changed_test_files: Sequence[str],
+    shared_deps_dir: str,
+) -> tuple[RemediationAttempt, DiffCaptureResult, str, None] | None:
+    if harness_report.declared_count > 0 and not harness_report.all_passed:
+        failing_bits = [
+            f"{r.kind} `{r.command}` (exit {r.exit_code})"
+            for r in harness_report.results
+            if not r.passed
+        ]
+        if harness_report.diff_error:
+            failing_bits.append(harness_report.diff_error)
+        harness_reason = "Harness verification checks failed: " + "; ".join(failing_bits)
+        return _record_precheck_withhold(
+            report_state=report_state,
+            report_id=report_id,
+            attempt_num=attempt_num,
+            mend_id=mend_id,
+            capture=pre_capture,
+            mend_summary=mend_summary,
+            reason=harness_reason,
+            scope="harness check pre-verification",
+            reviewer_id=f"gate-harness-{report_id}",
+            reviewer_name="GATE Harness Check",
+            harness_report=harness_report,
+        )
+
+    has_passing_test = any(r.kind == "test" and r.passed for r in harness_report.results)
+    if changed_test_files and not has_passing_test:
+        preview_tests = ", ".join(changed_test_files[:5])
+        test_reason = (
+            f"Patch modifies or adds test file(s) ({preview_tests}) without any passing "
+            "`kind='test'` execution in `record_mend_checks`. Hydrate container-native "
+            f"dependencies into `{shared_deps_dir}` (using "
+            "`npm_config_build_from_source=true` for native Node addons), run the edited "
+            "test file(s), and record the passing command under `kind='test'` before finishing."
+        )
+        return _record_precheck_withhold(
+            report_state=report_state,
+            report_id=report_id,
+            attempt_num=attempt_num,
+            mend_id=mend_id,
+            capture=pre_capture,
+            mend_summary=mend_summary,
+            reason=test_reason,
+            scope="untested test-file changes",
+            reviewer_id=f"gate-harness-{report_id}",
+            reviewer_name="GATE Harness Check",
+            harness_report=harness_report,
+            withhold_category="tests",
         )
     return None
 
@@ -792,6 +887,7 @@ async def _run_single_attempt(
         )
 
     egress_client = session_bundle.get("egress_client")
+    changed_test_files = [f for f in pre_capture.changed_files if is_test_file_path(f)]
     harness_report: HarnessVerificationReport
     async with rw_gate.exclusive():
         harness_report = await _run_harness_for_attempt(
@@ -801,30 +897,22 @@ async def _run_single_attempt(
             skipped_checks=skipped_checks,
             pre_diff_sha256=pre_capture.diff_sha256,
             egress_client=egress_client,
+            changed_test_files=changed_test_files,
         )
 
-        if harness_report.declared_count > 0 and not harness_report.all_passed:
-            failing_bits = [
-                f"{r.kind} `{r.command}` (exit {r.exit_code})"
-                for r in harness_report.results
-                if not r.passed
-            ]
-            if harness_report.diff_error:
-                failing_bits.append(harness_report.diff_error)
-            harness_reason = "Harness verification checks failed: " + "; ".join(failing_bits)
-            return _record_precheck_withhold(
-                report_state=report_state,
-                report_id=report_id,
-                attempt_num=attempt_num,
-                mend_id=mend_id,
-                capture=pre_capture,
-                mend_summary=mend_summary,
-                reason=harness_reason,
-                scope="harness check pre-verification",
-                reviewer_id=f"gate-harness-{report_id}",
-                reviewer_name="GATE Harness Check",
-                harness_report=harness_report,
-            )
+        harness_precheck = _evaluate_harness_prechecks(
+            report_state=report_state,
+            report_id=report_id,
+            attempt_num=attempt_num,
+            mend_id=mend_id,
+            pre_capture=pre_capture,
+            mend_summary=mend_summary,
+            harness_report=harness_report,
+            changed_test_files=changed_test_files,
+            shared_deps_dir=scratch_info.shared_deps_dir,
+        )
+        if harness_precheck is not None:
+            return harness_precheck
 
         gate_round = gate_round_alloc() if gate_round_alloc is not None else attempt_num
         gate_id, parsed_verdict, gate_res = await _run_gate_once(

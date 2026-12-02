@@ -9,7 +9,7 @@ template: jinja
 Inside every SYNAPSE sandbox container, `caido-cli` listens on `127.0.0.1:48080` backed by an auto-generated, system- and Chromium-trusted Root CA (`/app/certs/ca.crt`). Every HTTP/HTTPS verification exchange — whether fired by `curl`, `hurl`, Python (`requests`/`httpx`/`aiohttp`), `sqlmap`, `ffuf`, `nuclei`, or headless Chromium (`agent-browser`) — enters one unified Caido proxy ledger.
 
 All proxy `request_id` values serve two purposes:
-1. Enabling rapid attack-surface exploration, diffing, and multi-principal replay across captured traffic.
+1. Enabling thorough attack-surface exploration, diffing, and multi-principal replay across captured traffic.
 2. Providing **verifiable HTTP History evidence** (`http_exchange_ids`) required by {% if reporting_tools %}`create_vulnerability_report`{% else %}the finding report{% endif %}.
 
 ## Container Proxy Environment & Loopback `NO_PROXY` Trap
@@ -66,7 +66,7 @@ For external HTTPS domains, `HTTP_PROXY` / `HTTPS_PROXY` works out-of-the-box wi
 
 Because HTTP tools proxy through Caido, an unreachable upstream host, closed local port, DNS failure, or TLS scheme mismatch makes **Caido itself** answer with an HTML error page (~9 KB with `<title>Caido</title>`, status `500`/`502`), and `list_requests` records `response: null`.
 
-Quick diagnostic check whenever you see unexpected `502` HTML:
+Diagnostic check whenever you see unexpected `502` HTML:
 
 ```bash
 curl -sS -i http://target.internal/ | grep -A8 'c-title"'

@@ -26,7 +26,6 @@ from synapse.core.sessions import (
     sanitize_session_for_resume,
 )
 from synapse.report.writer import atomic_write_json
-from synapse.tools.blackboard import is_coarse_coverage_surface
 from synapse.tools.registry import build_mission_tools, has_web_search_credentials
 
 
@@ -171,7 +170,7 @@ class AgentCoordinator:
         request_logger: RequestLogger | None = None,
         targets: Sequence[Mapping[str, Any]] = (),
         workspace_mounts: Sequence[Mapping[str, Any]] = (),
-        scan_mode: str = "standard",
+        scan_mode: str = "default",
         is_whitebox: bool = True,
         is_diff_scoped: bool = False,
         has_web_target: bool | None = None,
@@ -248,6 +247,25 @@ class AgentCoordinator:
         self._last_activity_mono: dict[str, float] = {}
         self._root_id: str | None = None
         self._next_child_seq = 1
+
+    def _effective_child_max_turns(self) -> int:
+        child_cap = int(
+            getattr(self.settings.runtime, "child_max_turns", self.max_turns) or self.max_turns
+        )
+        return min(self.max_turns, max(1, child_cap))
+
+    def _snapshot_notes_index(self) -> list[dict[str, Any]]:
+        if self.notes_store is None:
+            return []
+        return [
+            {
+                "note_id": n.get("note_id"),
+                "category": n.get("category"),
+                "title": n.get("title"),
+            }
+            for n in self.notes_store.list_notes()
+            if n.get("note_id")
+        ]
 
     def _persist_locked(self) -> None:
         inboxes_payload = {
@@ -440,6 +458,11 @@ class AgentCoordinator:
                     inherited_context=False,
                     excluded_paths=self.settings.runtime.exclude_paths,
                     max_rps=self.settings.runtime.max_rps,
+                    skills=list(node.skills),
+                    max_turns=self._effective_child_max_turns(),
+                    is_whitebox=self.is_whitebox,
+                    is_hybrid_mode=self.is_hybrid_mode,
+                    available_notes=self._snapshot_notes_index(),
                 )
             if self.event_bus is not None:
                 self.event_bus.emit(
@@ -756,31 +779,11 @@ class AgentCoordinator:
             "not_applicable": 0,
             "needs_follow_up": 0,
         }
-        coarse_rows = 0
-        open_follow_ups: list[dict[str, Any]] = []
         for entry in entries:
             outcome = str(entry.get("outcome") or "")
             if outcome in counts:
                 counts[outcome] += 1
-            if outcome in (
-                "reported",
-                "no_issue_found",
-                "ruled_out",
-            ) and is_coarse_coverage_surface(str(entry.get("surface") or "")):
-                coarse_rows += 1
-            if outcome == "needs_follow_up" and len(open_follow_ups) < 6:
-                open_follow_ups.append(
-                    {
-                        "coverage_id": entry.get("coverage_id"),
-                        "surface": str(entry.get("surface") or "")[:90],
-                    }
-                )
-        return {
-            "total": len(entries),
-            **counts,
-            "coarse_rows": coarse_rows,
-            "open_follow_ups": open_follow_ups,
-        }
+        return {"total": len(entries), **counts}
 
     def _budget_telemetry(self) -> dict[str, Any] | None:
         ctrl = self.budget_controller
@@ -800,6 +803,38 @@ class AgentCoordinator:
             "pct_used": pct,
         }
 
+    def _collect_blackboard_telemetry(
+        self,
+        nodes: list[AgentNode],
+    ) -> dict[str, Any]:
+        extra: dict[str, Any] = {}
+        notes_index = self._snapshot_notes_index()
+        if notes_index:
+            extra["notes"] = notes_index[-12:]
+        completed_breach = [
+            n for n in nodes if n.role == "BREACH" and n.status == "completed"
+        ]
+        assessed_skills = sorted(
+            {
+                s
+                for n in completed_breach
+                for s in n.skills
+                if str(s).startswith("vulnerabilities/")
+            }
+        )
+        if assessed_skills:
+            extra["assessed_vuln_skills"] = assessed_skills
+        low_turn = [
+            f"{n.name} ({n.turns_used}/{n.max_turns})"
+            for n in completed_breach
+            if n.max_turns is not None
+            and n.max_turns >= 20
+            and 0 < n.turns_used < (n.max_turns * 0.25)
+        ]
+        if low_turn:
+            extra["low_turn_children"] = low_turn
+        return extra
+
     def mission_telemetry(self) -> dict[str, Any]:
         """Return compact mission headroom and coverage telemetry for orchestrator visibility."""
         with self._lock:
@@ -815,7 +850,8 @@ class AgentCoordinator:
                 "completed": completed,
                 "max_concurrency": self.max_concurrency,
             }
-        telemetry: dict[str, Any] = {"agents": agent_stats}
+            extra_telemetry = self._collect_blackboard_telemetry(nodes)
+        telemetry: dict[str, Any] = {"agents": agent_stats, **extra_telemetry}
         budget = self._budget_telemetry()
         if budget is not None:
             telemetry["budget"] = budget
@@ -1006,6 +1042,11 @@ class AgentCoordinator:
                 inherited_context=(cloned_count > 0),
                 excluded_paths=self.settings.runtime.exclude_paths,
                 max_rps=self.settings.runtime.max_rps,
+                skills=list(skills),
+                max_turns=self._effective_child_max_turns(),
+                is_whitebox=self.is_whitebox,
+                is_hybrid_mode=self.is_hybrid_mode,
+                available_notes=self._snapshot_notes_index(),
             )
             if self.event_bus is not None:
                 self.event_bus.emit(
@@ -1045,11 +1086,7 @@ class AgentCoordinator:
         summary_txt = ""
 
         try:
-            child_cap = int(
-                getattr(self.settings.runtime, "child_max_turns", self.max_turns)
-                or self.max_turns
-            )
-            effective_max_turns = min(self.max_turns, max(1, child_cap))
+            effective_max_turns = self._effective_child_max_turns()
             await self.acquire_slot(node.agent_id)
             with self._lock:
                 if node.status == "stopped":
@@ -1133,6 +1170,54 @@ class AgentCoordinator:
                 summary_txt=summary_txt,
             )
 
+    def _format_child_completion_message(
+        self,
+        *,
+        node: AgentNode,
+        summary_txt: str,
+        err_note: str | None,
+    ) -> str:
+        lines = [
+            (
+                f"Agent {node.name} ({node.agent_id}, role={node.role}) finished with "
+                f"status={node.status}."
+            )
+        ]
+        meta_bits: list[str] = []
+        if node.max_turns:
+            meta_bits.append(f"turns={node.turns_used}/{node.max_turns}")
+        elif node.turns_used:
+            meta_bits.append(f"turns={node.turns_used}")
+        if node.skills:
+            meta_bits.append(f"skills={list(node.skills)}")
+        if self.report_state is not None:
+            child_reports = [
+                str(f.get("report_id") or "")
+                for f in self.report_state.list_findings()
+                if isinstance(f.get("reported_by"), Mapping)
+                and f["reported_by"].get("agent_id") == node.agent_id
+                and f.get("report_id")
+            ]
+            if child_reports:
+                meta_bits.append(f"findings_filed={child_reports}")
+        if self.notes_store is not None:
+            child_notes = [
+                f"{n.get('note_id')}[{n.get('category') or 'general'}]"
+                for n in self.notes_store.list_notes()
+                if isinstance(n.get("created_by"), Mapping)
+                and n["created_by"].get("agent_id") == node.agent_id
+                and n.get("note_id")
+            ]
+            if child_notes:
+                meta_bits.append(f"notes_created={child_notes}")
+        if meta_bits:
+            lines.append("Metrics: " + " | ".join(meta_bits))
+        if summary_txt:
+            lines.append(f"Summary: {summary_txt}")
+        if err_note:
+            lines.append(f"Error: {err_note}")
+        return "\n".join(lines)
+
     def _finalize_child_locked(
         self,
         *,
@@ -1151,14 +1236,11 @@ class AgentCoordinator:
             self._persist_locked()
 
             if node.parent_id and node.parent_id in self._nodes:
-                body = (
-                    f"Agent {node.name} ({node.agent_id}, role={node.role}) finished with "
-                    f"status={node.status}."
+                body = self._format_child_completion_message(
+                    node=node,
+                    summary_txt=summary_txt,
+                    err_note=err_note,
                 )
-                if summary_txt:
-                    body += f"\nSummary: {summary_txt}"
-                if err_note:
-                    body += f"\nError: {err_note}"
                 self._inboxes.setdefault(node.parent_id, []).append(
                     InboxMessage(
                         message_id=f"msg-{uuid.uuid4().hex[:8]}",
@@ -1555,19 +1637,30 @@ class AgentCoordinator:
                 f"Coverage Ledger ({cov['total']}): "
                 f"reported={cov.get('reported', 0)}, "
                 f"ruled_out={cov.get('ruled_out', 0)}, "
-                f"no_issue_found={cov.get('no_issue_found', 0)}, "
-                f"needs_follow_up={cov.get('needs_follow_up', 0)}"
+                f"no_issue_found={cov.get('no_issue_found', 0)}"
             )
-            coarse = int(cov.get("coarse_rows") or 0)
-            if coarse > 0:
-                cov_line += f", coarse={coarse}"
             lines.append(cov_line)
-            open_rows = cov.get("open_follow_ups") or []
-            if open_rows:
-                sample = "; ".join(
-                    f"{r.get('coverage_id')} ({r.get('surface')})" for r in open_rows[:6]
-                )
-                lines.append(f"Open needs_follow_up sample: {sample}")
+        notes = telemetry.get("notes")
+        if isinstance(notes, list) and notes:
+            note_bits = [
+                f"[{n.get('category') or 'general'}] {n.get('note_id')} {n.get('title')}"
+                for n in notes
+                if isinstance(n, Mapping)
+            ]
+            if note_bits:
+                lines.append(f"Shared Notes ({len(note_bits)}): " + "; ".join(note_bits))
+        assessed_skills = telemetry.get("assessed_vuln_skills")
+        if isinstance(assessed_skills, list) and assessed_skills:
+            lines.append(
+                f"Vulnerability Skills Assessed ({len(assessed_skills)}): "
+                + ", ".join(str(s) for s in assessed_skills)
+            )
+        low_turn = telemetry.get("low_turn_children")
+        if isinstance(low_turn, list) and low_turn:
+            lines.append(
+                "Low-Turn Completed Children (<25% turns): "
+                + ", ".join(str(x) for x in low_turn)
+            )
         return lines
 
     @staticmethod
@@ -1625,10 +1718,12 @@ class AgentCoordinator:
             )
         else:
             lines.append(
-                "Decide next action: review findings and open `needs_follow_up` coverage rows, "
-                "spawn follow-up specialists to close remaining high-signal gaps while headroom "
-                "permits, or reconcile Threat Model / `list_reports()` / `list_coverage()` and "
-                "conclude with `finish_scan` / `agent_finish`."
+                "Decide next action: call `list_notes()` and `list_reports()` to inspect all "
+                "discovered routes/pivots/findings, check for untouched core vulnerability "
+                "families or low-turn exits to expand in Stage 3 while headroom permits, OR run "
+                "Stage 4 CORE QA & Documentation (deduplicate/calibrate reports, record "
+                "attack-class and tested-safe coverage rows, reconcile Threat Model) before "
+                "`finish_scan` / `agent_finish`."
             )
         return "\n".join(lines)
 

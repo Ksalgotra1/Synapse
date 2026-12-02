@@ -1,9 +1,11 @@
 ---
 name: asset-discovery
-description: "Subdomain/CT/ASN recon plus route, ffuf, and arjun endpoint discovery. Use for mapping; not JS bundles (js_analysis)."
+description: "Subdomain, CT, DNS, ASN perimeter recon. Use for external domains; for single-host web/API use web_surface_discovery."
 ---
 
-# Asset Discovery
+# Asset Discovery (Multi-Domain & Perimeter)
+
+> **Scope Routing:** Use `reconnaissance/asset_discovery` for multi-domain external perimeters, subdomain expansion, Certificate Transparency (CT), passive DNS, and ASN/IP ranges. For single-host web, SPA, and API application discovery (`ffuf`, JS bundles/chunks, 2-account seeding, authenticated browser exploration, parameters/methods), use **`reconnaissance/web_surface_discovery`** paired with `reconnaissance/js_analysis`.
 
 Most engagements start from a small seed (one domain, one org name) but the real attack surface is far larger: forgotten hosts, staging/internal-named services, acquisitions, and infrastructure that never appears in a wordlist. Build a broad, deduplicated inventory using passive intelligence — certificate transparency, TLS certificate metadata, passive DNS, and ASN/IP data — then collapse it into a probed, classified attack surface. The aim is coverage and pivoting: every certificate, DNS record, and IP is a lead to more assets.
 

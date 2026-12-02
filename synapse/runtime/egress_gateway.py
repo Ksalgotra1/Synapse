@@ -378,18 +378,39 @@ class EgressGatewayServer:
         message: str,
     ) -> None:
         label = "Forbidden" if status_code == 403 else "Bad Gateway"
+        egress_hdr = "blocked" if status_code == 403 else "upstream-error"
         body = message.encode("utf-8", errors="replace")
         head = (
             f"HTTP/1.1 {status_code} {label}\r\n"
             f"Content-Type: text/plain; charset=utf-8\r\n"
             f"Content-Length: {len(body)}\r\n"
-            f"X-Synapse-Egress: blocked\r\n"
+            f"X-Synapse-Egress: {egress_hdr}\r\n"
             f"Connection: close\r\n\r\n"
         ).encode("ascii")
         with contextlib.suppress(OSError):
             writer.write(head + body)
             await writer.drain()
             writer.close()
+
+    async def _dial_with_retry(
+        self,
+        ip_str: str,
+        port: int,
+        family: socket.AddressFamily,
+    ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        last_exc: OSError | TimeoutError | None = None
+        for attempt in range(2):
+            try:
+                return await asyncio.wait_for(
+                    asyncio.open_connection(ip_str, port, family=family),
+                    timeout=self.connect_timeout,
+                )
+            except (OSError, TimeoutError) as exc:
+                last_exc = exc
+                if attempt == 0:
+                    await asyncio.sleep(0.15)
+        assert last_exc is not None
+        raise last_exc
 
     async def _open_validated_upstream(
         self,
@@ -403,15 +424,13 @@ class EgressGatewayServer:
         try:
             fam, ip_str = await resolve_and_validate_ip(host, port, policy)
             await self._rate_limiter.acquire(host, port, policy.max_rps)
-            return await asyncio.wait_for(
-                asyncio.open_connection(ip_str, port, family=fam),
-                timeout=self.connect_timeout,
-            )
+            return await self._dial_with_retry(ip_str, port, fam)
         except EgressBlockedError as exc:
             self._record_blocked(method, exc)
             await self._send_http_error(writer, 403, f"SYNAPSE egress blocked: {exc.reason}")
         except (OSError, TimeoutError) as exc:
-            await self._send_http_error(writer, 502, f"upstream dial failed: {exc}")
+            detail = str(exc) or type(exc).__name__
+            await self._send_http_error(writer, 502, f"upstream dial failed: {detail}")
         return None
 
     async def _handle_connect_tunnel(

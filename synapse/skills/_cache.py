@@ -21,10 +21,12 @@ ALLOWED_RESOURCE_DIRS: frozenset[str] = frozenset({"references", "scripts"})
 
 DEFAULT_SKILL_TOOL_FLAGS: dict[str, bool] = {
     "threat_model_tools": True,
+    "threat_model_write_tools": True,
     "agent_graph_tools": True,
     "reporting_tools": True,
     "report_read_tools": True,
     "report_update_tools": True,
+    "report_delete_tools": True,
     "dependency_reporting_tools": True,
     "notes_tools": True,
     "web_search_tools": True,

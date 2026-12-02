@@ -6,7 +6,7 @@ template: jinja
 
 # `agent-browser` Browser Automation & DOM Proof Guide
 
-Fast headless Chromium CLI via CDP (no Playwright/Puppeteer dependency). Accessibility-tree snapshots (`@eN` refs) keep page inspection compact (~200-400 tokens). Always invoke via `exec_command` with your own `--session <agent-name>` so concurrent agents never collide.
+Headless Chromium CLI via CDP (no Playwright/Puppeteer dependency). Accessibility-tree snapshots (`@eN` refs) keep page inspection compact (~200-400 tokens). Always invoke via `exec_command` with your own `--session <agent-name>` so concurrent agents never collide.
 
 ## Caido Proxy & Loopback Routing (`target.local`)
 

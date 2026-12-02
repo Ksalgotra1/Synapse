@@ -1,6 +1,6 @@
 ---
 name: naabu
-description: "Naabu fast SYN/CONNECT port scanning and top-ports sweeps. Use when enumerating non-HTTP TCP services."
+description: "Naabu SYN/CONNECT port scanning and top-ports sweeps. Use when enumerating non-HTTP TCP services."
 ---
 
 # Naabu CLI Playbook
@@ -39,7 +39,7 @@ Common patterns:
   `naabu -list hosts.txt -top-ports 100 -scan-type c -rate 300 -c 25 -timeout 1000 -retries 1 -verify -silent -o naabu.txt`
 - Focused web-ports sweep:
   `naabu -list hosts.txt -p 80,443,8080,8443 -scan-type c -rate 300 -c 25 -timeout 1000 -retries 1 -verify -silent`
-- Single-host quick check:
+- Single-host targeted port check:
   `naabu -host target.tld -p 22,80,443 -scan-type c -rate 300 -c 25 -timeout 1000 -retries 1 -verify`
 - Root SYN mode (if available):
   `sudo naabu -list hosts.txt -top-ports 100 -scan-type syn -rate 500 -c 25 -timeout 1000 -retries 1 -verify -silent`

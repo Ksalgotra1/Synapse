@@ -6,8 +6,9 @@ import asyncio
 import json
 from enum import Enum
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, Self
+from typing import Any, Self
 
+import pytest
 from agents import RunContextWrapper
 from agents.tool_context import ToolContext
 from caido_sdk_client.types import ConnectionInfoInput
@@ -22,10 +23,6 @@ from synapse.tools.output_store import (
 )
 from synapse.tools.proxy import caido_api
 from synapse.tools.proxy import tools as proxy_tools
-
-
-if TYPE_CHECKING:
-    import pytest
 
 
 def test_nullish_helpers() -> None:
@@ -525,3 +522,128 @@ def test_caido_api_per_loop_client_and_excluded_path_normalization(
     ):
         assert caido_api.check_excluded_path("GET", bypass, ["/admin"])[0] is False, bypass
     assert caido_api.check_excluded_path("GET", "/public/admin-docs", ["/admin"])[0] is True
+
+
+async def test_caido_modifications_query_path_headers_body_and_repeat_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    parsed_spaces = caido_api.parse_raw_request(
+        "GET /rest/search?q=apple%20juice&blank= HTTP/1.1\r\n"
+        "Host: target.local\r\n"
+        "Authorization: Bearer old-tok\r\n"
+        "X-Drop: bye\r\n\r\n"
+    )
+    assert parsed_spaces["url_path"] == "/rest/search?q=apple%20juice&blank="
+
+    orig = SimpleNamespace(host="target.local", is_tls=False)
+    # 1. query dict alias preserves blank values and encodes spaces as %20 (not '+').
+    full_url = caido_api.full_url_from_components(orig, parsed_spaces, {})
+    mod_query = caido_api.apply_modifications(
+        parsed_spaces,
+        {
+            "query": {"q": "a b"},
+            "headers": {"authorization": "Bearer new-tok", "X-Drop": None},
+        },
+        full_url,
+    )
+    assert mod_query["url"] == "http://target.local/rest/search?q=a%20b&blank="
+    assert mod_query["headers"]["authorization"] == "Bearer new-tok"
+    assert "Authorization" not in mod_query["headers"]
+    assert "X-Drop" not in mod_query["headers"]
+
+    # 2. path modification and raw_query preserve percent-encoded sequences verbatim.
+    path_mods = {"path": "/files/report%2500.md"}
+    path_url = caido_api.full_url_from_components(orig, parsed_spaces, path_mods)
+    mod_path = caido_api.apply_modifications(parsed_spaces, path_mods, path_url)
+    assert mod_path["url"] == "http://target.local/files/report%2500.md"
+
+    raw_q_mods = {"raw_query": "q=raw%20%27"}
+    mod_raw_q = caido_api.apply_modifications(parsed_spaces, raw_q_mods, full_url)
+    assert mod_raw_q["url"] == "http://target.local/rest/search?q=raw%20%27"
+
+    # 3. dict JSON body auto-serializes and sets Content-Type when absent.
+    mod_json = caido_api.apply_modifications(
+        parsed_spaces,
+        {"method": "POST", "body": {"role": "customer"}},
+        full_url,
+    )
+    assert mod_json["body"] == '{"role": "customer"}'
+    assert mod_json["headers"]["Content-Type"] == "application/json"
+
+    # 4. Unknown keys raise ValueError instead of silently replaying unmodified requests.
+    with pytest.raises(ValueError, match="Unsupported modifications key"):
+        caido_api.apply_modifications(parsed_spaces, {"querystring": {"q": "x"}}, full_url)
+
+    # 5. repeat_request returns effective_method & effective_url on replay success.
+    captured_raw: list[bytes] = []
+
+    async def _fake_replay_send_raw(_client: Any, *, raw: bytes, connection: Any) -> dict[str, Any]:
+        del connection
+        captured_raw.append(raw)
+        return {
+            "status": "DONE",
+            "session_id": "s-1",
+            "elapsed_ms": 5,
+            "request_id": "req-2",
+            "response_raw": b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+        }
+
+    monkeypatch.setattr(caido_api, "replay_send_raw", _fake_replay_send_raw)
+    raw_req = b"GET /rest/search?q=orig HTTP/1.1\r\nHost: target.local\r\n\r\n"
+    fake_client = SimpleNamespace(request=_FakeRequestManager(raw_req, b""))
+    rep_args = json.dumps({"request_id": "req-1", "modifications": {"query": {"q": "new val"}}})
+    rep_ctx = ToolContext(
+        context={"caido_client": fake_client},
+        tool_name="repeat_request",
+        tool_call_id="call-rep-1",
+        tool_arguments=rep_args,
+    )
+    rep_payload = json.loads(await proxy_tools.repeat_request.on_invoke_tool(rep_ctx, rep_args))
+    assert rep_payload["success"] is True
+    assert rep_payload["effective_method"] == "GET"
+    assert rep_payload["effective_url"] == "http://target.local/rest/search?q=new%20val"
+    assert b"GET /rest/search?q=new%20val HTTP/1.1" in captured_raw[0]
+
+
+async def test_replay_send_raw_retries_transport_already_connected() -> None:
+    assert caido_api._REPLAY_POLL_INITIAL_DELAY_SECONDS >= 2.0
+
+    class _StatusEnum(Enum):
+        DONE = "DONE"
+
+    send_calls = 0
+
+    class _SessionObj:
+        id = "sess-retry"
+
+    class _FakeSessions:
+        async def create(self) -> Any:
+            return _SessionObj()
+
+    class _FlakyTransportReplay:
+        sessions = _FakeSessions()
+
+        async def send(self, _session_id: object, _opts: object) -> Any:
+            nonlocal send_calls
+            send_calls += 1
+            if send_calls == 1:
+                raise RuntimeError("Transport is already connected")
+            return SimpleNamespace(
+                status=_StatusEnum.DONE,
+                error=None,
+                entry=SimpleNamespace(
+                    request=SimpleNamespace(id="777"),
+                    response=SimpleNamespace(raw=b"HTTP/1.1 200 OK\r\n\r\nretried"),
+                ),
+            )
+
+    conn = ConnectionInfoInput(host="127.0.0.1", port=18088, is_tls=False)
+    recovered = await caido_api.replay_send_raw(
+        SimpleNamespace(replay=_FlakyTransportReplay()),  # type: ignore[arg-type]
+        raw=b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        connection=conn,
+    )
+    assert send_calls == 2
+    assert recovered["status"] == "DONE"
+    assert recovered["request_id"] == "777"
+    assert recovered["response_raw"] == b"HTTP/1.1 200 OK\r\n\r\nretried"

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Literal
 
 from agents import ModelSettings
@@ -20,7 +21,7 @@ from synapse.config.models import (
 
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Sequence
 
     from synapse.config.settings import Settings
     from synapse.skills import RoleType
@@ -155,7 +156,7 @@ def build_initial_task_input(
     targets: Sequence[Mapping[str, Any]],
     workspace_mounts: Sequence[Mapping[str, Any]] = (),
     instruction: str | None = None,
-    scan_mode: str = "standard",
+    scan_mode: str = "default",
     role: RoleType = "BREACH",
     diff_scope: str | None = None,
     mcp_connections: Sequence[Mapping[str, Any]] = (),
@@ -174,6 +175,51 @@ def build_initial_task_input(
     )
 
 
+def _assessment_mode_label(is_whitebox: bool | None, is_hybrid_mode: bool) -> str | None:
+    if is_hybrid_mode:
+        return "hybrid (mounted source + live target)"
+    if is_whitebox is True:
+        return "white-box (source mounted)"
+    if is_whitebox is False:
+        return "black-box (live target only)"
+    return None
+
+
+def _format_target_lines(targets: Sequence[Mapping[str, Any]]) -> list[str]:
+    lines: list[str] = []
+    for item in targets:
+        summary = (
+            item.get("original")
+            or item.get("target")
+            or item.get("value")
+            or item.get("url")
+            or item.get("path")
+        )
+        if not summary:
+            continue
+        t_type = str(item.get("type") or "").strip()
+        subdir = str(item.get("workspace_subdir") or "").strip()
+        prefix = f"[{t_type}] " if t_type else ""
+        suffix = f" (workspace: /workspace/{subdir})" if subdir else ""
+        lines.append(f"  - {prefix}{summary}{suffix}")
+    return lines
+
+
+def _format_mount_lines(workspace_mounts: Sequence[Mapping[str, Any]]) -> list[str]:
+    lines: list[str] = []
+    for mount in workspace_mounts:
+        subdir = str(mount.get("workspace_subdir") or "").strip()
+        container_path = (
+            mount.get("container_path")
+            or mount.get("target")
+            or (f"/workspace/{subdir}" if subdir else None)
+        )
+        if container_path:
+            ro = " (read-only)" if mount.get("read_only") else ""
+            lines.append(f"  - {container_path}{ro}")
+    return lines
+
+
 def build_child_task_input(
     *,
     task: str,
@@ -185,37 +231,17 @@ def build_child_task_input(
     inherited_context: bool = False,
     excluded_paths: Sequence[str] = (),
     max_rps: float | None = None,
+    skills: Sequence[str] = (),
+    max_turns: int | None = None,
+    is_whitebox: bool | None = None,
+    is_hybrid_mode: bool = False,
+    available_notes: Sequence[Mapping[str, Any]] = (),
 ) -> str:
-    """Render a compact, structured delegated task packet for a child subagent."""
-    target_lines: list[str] = []
-    for item in targets:
-        summary = (
-            item.get("original")
-            or item.get("target")
-            or item.get("value")
-            or item.get("url")
-            or item.get("path")
-        )
-        if summary:
-            t_type = str(item.get("type") or "").strip()
-            subdir = str(item.get("workspace_subdir") or "").strip()
-            prefix = f"[{t_type}] " if t_type else ""
-            suffix = f" (workspace: /workspace/{subdir})" if subdir else ""
-            target_lines.append(f"  - {prefix}{summary}{suffix}")
-
-    mount_lines: list[str] = []
-    for mount in workspace_mounts:
-        subdir = str(mount.get("workspace_subdir") or "").strip()
-        container_path = (
-            mount.get("container_path")
-            or mount.get("target")
-            or (f"/workspace/{subdir}" if subdir else None)
-        )
-        if container_path:
-            ro = " (read-only)" if mount.get("read_only") else ""
-            mount_lines.append(f"  - {container_path}{ro}")
-
+    """Render a structured delegated task packet with runtime and blackboard context."""
+    target_lines = _format_target_lines(targets)
+    mount_lines = _format_mount_lines(workspace_mounts)
     clean_excludes = [str(p).strip() for p in excluded_paths if str(p).strip()]
+    clean_skills = [str(s).strip() for s in skills if str(s).strip()]
 
     parts = [
         "<delegated_task>",
@@ -223,6 +249,16 @@ def build_child_task_input(
         f"Assigned Role: {role}",
         f"Context Inherited: {'yes' if inherited_context else 'no (isolated fresh session)'}",
     ]
+    mode_label = _assessment_mode_label(is_whitebox, is_hybrid_mode)
+    if mode_label:
+        parts.append(f"Assessment Mode: {mode_label}")
+    if isinstance(max_turns, int) and max_turns > 0:
+        parts.append(
+            f"Turn Budget: {max_turns} turns (test deeply and exhaustively; do not conclude "
+            "after a single probe or first finding while uncovered vectors or escalations remain)"
+        )
+    if clean_skills:
+        parts.append("Assigned Specialist Skills: " + ", ".join(clean_skills))
     if report_id:
         parts.append(f"Target Report ID: {report_id}")
     if target_lines:
@@ -236,6 +272,16 @@ def build_child_task_input(
         )
     if max_rps is not None and max_rps > 0:
         parts.append(f"Max Request Rate: {max_rps:g} req/s per host")
+    note_lines = [
+        f"  - {n.get('note_id')} [{n.get('category') or 'general'}] {n.get('title')}"
+        for n in list(available_notes)[-15:]
+        if isinstance(n, Mapping) and n.get("note_id")
+    ]
+    if note_lines:
+        parts.append(
+            "Existing Shared Notes (inspect full content via list_notes()/get_note()):\n"
+            + "\n".join(note_lines)
+        )
     parts.append("</delegated_task>")
     parts.append("")
     parts.append(task.strip())

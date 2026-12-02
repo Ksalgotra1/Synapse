@@ -15,7 +15,7 @@ import urllib.request
 import weakref
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
-from urllib.parse import parse_qs, unquote, urlencode, urlparse, urlsplit, urlunparse
+from urllib.parse import parse_qs, quote, unquote, urlencode, urlparse, urlsplit, urlunparse
 
 
 if TYPE_CHECKING:
@@ -413,15 +413,32 @@ def parse_raw_response(raw_bytes: bytes | None) -> dict[str, Any] | None:
         return None
 
 
+_SUPPORTED_MODIFICATION_KEYS = frozenset(
+    {"method", "url", "path", "params", "query", "raw_query", "headers", "body", "cookies"}
+)
+
+
+def _validate_modification_keys(modifications: dict[str, Any]) -> None:
+    unknown = sorted(set(modifications) - _SUPPORTED_MODIFICATION_KEYS)
+    if unknown:
+        supported = ", ".join(sorted(_SUPPORTED_MODIFICATION_KEYS))
+        raise ValueError(
+            f"Unsupported modifications key(s): {', '.join(unknown)}. Supported keys: {supported}"
+        )
+
+
 def parse_raw_request(raw_content: str) -> dict[str, Any]:
     """Parse raw HTTP/1.x request text into method, url_path, headers, and body."""
     lines = raw_content.splitlines()
     if not lines:
         raise ValueError("Empty raw request")
-    request_line = lines[0].strip().split(" ")
-    if len(request_line) < 2:
+    first = lines[0].strip()
+    if " " not in first:
         raise ValueError("Invalid request line format")
-    method, url_path = request_line[0], request_line[1]
+    method, rest = first.split(" ", 1)
+    url_path = rest.rsplit(" HTTP/", 1)[0] if " HTTP/" in rest else rest.split(" ", 1)[0]
+    if not method or not url_path:
+        raise ValueError("Invalid request line format")
 
     parsed_headers: dict[str, str] = {}
     body_start = len(lines)
@@ -442,12 +459,76 @@ def full_url_from_components(
     components: dict[str, Any],
     modifications: dict[str, Any],
 ) -> str:
+    _validate_modification_keys(modifications)
     if "url" in modifications:
         return str(modifications["url"])
     headers = components["headers"]
     host_header = headers.get("Host") or headers.get("host") or original.host
     scheme = "https" if original.is_tls else "http"
+    if "path" in modifications:
+        raw_path = str(modifications["path"])
+        if not raw_path.startswith("/"):
+            raw_path = f"/{raw_path}"
+        return f"{scheme}://{host_header}{raw_path}"
     return f"{scheme}://{host_header}{components['url_path']}"
+
+
+def _apply_query_modifications(final_url: str, modifications: dict[str, Any]) -> str:
+    if "raw_query" in modifications:
+        raw_q = str(modifications["raw_query"]).lstrip("?")
+        return urlunparse(urlparse(final_url)._replace(query=raw_q))
+    query_override = modifications.get("query")
+    if isinstance(query_override, str):
+        return urlunparse(urlparse(final_url)._replace(query=query_override.lstrip("?")))
+
+    merged_updates: dict[str, Any] = {}
+    if isinstance(modifications.get("params"), dict):
+        merged_updates.update(modifications["params"])
+    if isinstance(query_override, dict):
+        merged_updates.update(query_override)
+    if not merged_updates:
+        return final_url
+
+    parsed = urlparse(final_url)
+    existing = {
+        k: v[0] if v else ""
+        for k, v in parse_qs(parsed.query, keep_blank_values=True).items()
+    }
+    for key, val in merged_updates.items():
+        if val is None:
+            existing.pop(key, None)
+        else:
+            existing[key] = str(val)
+    return urlunparse(parsed._replace(query=urlencode(existing, quote_via=quote)))
+
+
+def _apply_header_modifications(headers: dict[str, str], updates: dict[str, Any]) -> None:
+    for key, val in updates.items():
+        key_lower = str(key).lower()
+        for existing_key in [k for k in headers if k.lower() == key_lower]:
+            headers.pop(existing_key, None)
+        if val is not None:
+            headers[str(key)] = str(val)
+
+
+def _apply_cookie_modifications(headers: dict[str, str], updates: dict[str, Any]) -> None:
+    cookies: dict[str, str] = {}
+    existing_cookie = headers.get("Cookie") or headers.get("cookie")
+    if existing_cookie:
+        for cookie in existing_cookie.split(";"):
+            if "=" in cookie:
+                k, v = cookie.split("=", 1)
+                cookies[k.strip()] = v.strip()
+    for key, val in updates.items():
+        if val is None:
+            cookies.pop(key, None)
+        else:
+            cookies[key] = str(val)
+    headers.pop("cookie", None)
+    if cookies:
+        headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in cookies.items())
+    else:
+        headers.pop("Cookie", None)
 
 
 def apply_modifications(
@@ -455,31 +536,24 @@ def apply_modifications(
     modifications: dict[str, Any],
     full_url: str,
 ) -> dict[str, Any]:
-    """Overlay url, query params, headers, body, and cookies onto a parsed request."""
+    """Overlay url, path, query/params, raw_query, headers, body, and cookies onto a request."""
+    _validate_modification_keys(modifications)
     headers = dict(components["headers"])
     body = components["body"]
-    final_url = full_url
+    final_url = _apply_query_modifications(full_url, modifications)
 
-    if "params" in modifications:
-        parsed = urlparse(final_url)
-        existing = {k: v[0] if v else "" for k, v in parse_qs(parsed.query).items()}
-        existing.update(modifications["params"])
-        final_url = urlunparse(parsed._replace(query=urlencode(existing)))
-    if "headers" in modifications:
-        headers.update(modifications["headers"])
+    if isinstance(modifications.get("headers"), dict):
+        _apply_header_modifications(headers, modifications["headers"])
     if "body" in modifications:
-        body = modifications["body"]
-    if "cookies" in modifications:
-        cookies: dict[str, str] = {}
-        existing_cookie = headers.get("Cookie") or headers.get("cookie")
-        if existing_cookie:
-            for cookie in existing_cookie.split(";"):
-                if "=" in cookie:
-                    k, v = cookie.split("=", 1)
-                    cookies[k.strip()] = v.strip()
-        cookies.update(modifications["cookies"])
-        headers.pop("cookie", None)
-        headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in cookies.items())
+        raw_body = modifications["body"]
+        if isinstance(raw_body, dict | list):
+            body = json.dumps(raw_body, ensure_ascii=False)
+            if not any(k.lower() == "content-type" for k in headers):
+                headers["Content-Type"] = "application/json"
+        else:
+            body = str(raw_body)
+    if isinstance(modifications.get("cookies"), dict):
+        _apply_cookie_modifications(headers, modifications["cookies"])
 
     return {
         "method": str(modifications.get("method") or components["method"]),
@@ -492,8 +566,8 @@ def apply_modifications(
 logger = logging.getLogger(__name__)
 
 _REPLAY_SEND_TIMEOUT_SECONDS = 30.0
-_REPLAY_POLL_INITIAL_DELAY_SECONDS = 0.15
-_REPLAY_POLL_INTERVAL_SECONDS = 0.20
+_REPLAY_POLL_INITIAL_DELAY_SECONDS = 3.0
+_REPLAY_POLL_INTERVAL_SECONDS = 0.50
 
 
 def _normalize_replay_status(status: Any) -> str:
@@ -541,6 +615,21 @@ def _replay_result_from_entry(session_id: str, entry: Any, started: float) -> di
     }
 
 
+def _replay_result_from_send(session_id: str, result: Any, started: float) -> dict[str, Any]:
+    elapsed_ms = int((time.time() - started) * 1000)
+    entry = getattr(result, "entry", None)
+    response = getattr(entry, "response", None) if entry is not None else None
+    response_raw = getattr(response, "raw", None) if response is not None else None
+    return {
+        "session_id": session_id,
+        "request_id": _extract_entry_request_id(entry),
+        "status": _normalize_replay_status(result.status),
+        "error": result.error,
+        "elapsed_ms": elapsed_ms,
+        "response_raw": response_raw,
+    }
+
+
 async def replay_send_raw(
     client: CaidoClient,
     *,
@@ -553,9 +642,8 @@ async def replay_send_raw(
     started = time.time()
     session = await client.replay.sessions.create()
     session_id = str(session.id)
-    send_task: asyncio.Task[Any] = asyncio.create_task(
-        client.replay.send(session.id, ReplaySendOptions(raw=raw, connection=connection))
-    )
+    opts = ReplaySendOptions(raw=raw, connection=connection)
+    send_task: asyncio.Task[Any] = asyncio.create_task(client.replay.send(session.id, opts))
     tasks: list[asyncio.Task[Any]] = [send_task]
     poll_task: asyncio.Task[Any] | None = None
     if callable(getattr(session, "entries", None)):
@@ -582,19 +670,17 @@ async def replay_send_raw(
                 "response_raw": None,
             }
         if send_task in done:
-            result = send_task.result()
-            elapsed_ms = int((time.time() - started) * 1000)
-            entry = getattr(result, "entry", None)
-            response = getattr(entry, "response", None) if entry is not None else None
-            response_raw = getattr(response, "raw", None) if response is not None else None
-            return {
-                "session_id": session_id,
-                "request_id": _extract_entry_request_id(entry),
-                "status": _normalize_replay_status(result.status),
-                "error": result.error,
-                "elapsed_ms": elapsed_ms,
-                "response_raw": response_raw,
-            }
+            try:
+                result = send_task.result()
+            except Exception as exc:
+                if "Transport is already connected" not in str(exc):
+                    raise
+                if poll_task is not None and not poll_task.done():
+                    poll_task.cancel()
+                    await asyncio.gather(poll_task, return_exceptions=True)
+                await asyncio.sleep(0.25)
+                result = await client.replay.send(session.id, opts)
+            return _replay_result_from_send(session_id, result, started)
         assert poll_task is not None
         return _replay_result_from_entry(session_id, poll_task.result(), started)
     finally:

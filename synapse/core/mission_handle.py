@@ -142,7 +142,7 @@ class LiveMissionHandle:
     event_bus: MissionEventBus
     ledger: TokenCostLedger
     status: str = "queued"
-    scan_mode: str = "standard"
+    scan_mode: str = "default"
     role: RoleType = "CORE"
     model_name: str | None = None
     started_at: float = field(default_factory=time.monotonic)

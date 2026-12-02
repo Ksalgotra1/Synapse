@@ -368,7 +368,18 @@ async def repeat_request(
     request_id: str,
     modifications: dict[str, Any] | None = None,
 ) -> str:
-    """Replay a captured Caido request with optional field modifications."""
+    """Replay a captured Caido request with optional field modifications.
+
+    Supported ``modifications`` keys:
+      - ``method``: HTTP verb string
+      - ``url``: full replacement URL
+      - ``path``: replacement raw relative path and optional query (preserved verbatim)
+      - ``params`` / ``query``: query param dict overlay (``None`` removes a key) or raw query str
+      - ``raw_query``: verbatim pre-encoded query string without re-encoding
+      - ``headers``: case-insensitive header dict updates (``None`` removes a header)
+      - ``body``: replacement body string or JSON dict/list
+      - ``cookies``: cookie dict overlay (``None`` removes a cookie)
+    """
     client = await _ctx_client(ctx)
     if client is None:
         return _no_client()
@@ -406,7 +417,11 @@ async def repeat_request(
             headers=modified["headers"],
             body=modified["body"],
         )
-        return await caido_api.replay_send_raw(client, raw=raw, connection=connection)
+        replay = await caido_api.replay_send_raw(client, raw=raw, connection=connection)
+        if isinstance(replay, dict):
+            replay["effective_method"] = modified["method"]
+            replay["effective_url"] = modified["url"]
+        return replay
 
     try:
         replay = await _call(client, _do)
@@ -430,6 +445,10 @@ def _format_replay_tool_result(replay: dict[str, Any]) -> str:
         "elapsed_ms": replay["elapsed_ms"],
         "response": response,
     }
+    if replay.get("effective_method"):
+        payload["effective_method"] = replay["effective_method"]
+    if replay.get("effective_url"):
+        payload["effective_url"] = replay["effective_url"]
     if replay.get("request_id"):
         payload["request_id"] = replay["request_id"]
     if replay.get("error"):

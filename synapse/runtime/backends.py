@@ -28,7 +28,8 @@ async def _docker_backend(
     container_name: str | None = None,
     network_aliases: list[str] | None = None,
     enable_raw_sockets: bool = False,
-    pids_limit: int = 512,
+    pids_limit: int = 2048,
+    shm_size: str = "512m",
 ) -> tuple[Any, Any]:
     """Bring up a session backed by the local Docker daemon."""
     from agents.sandbox.sandboxes.docker import DockerSandboxClientOptions
@@ -44,6 +45,7 @@ async def _docker_backend(
     client.synapse_network_aliases = list(network_aliases) if network_aliases else None
     client.synapse_enable_raw_sockets = enable_raw_sockets
     client.synapse_pids_limit = pids_limit
+    client.synapse_shm_size = shm_size
     options = DockerSandboxClientOptions(image=image, exposed_ports=exposed_ports)
     session = await client.create(options=options, manifest=manifest)
     await session.start()

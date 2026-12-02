@@ -72,6 +72,7 @@ class ToolCapabilityFlags:
     has_proxy: bool = True
     has_agent_graph: bool = False
     has_threat_model: bool = False
+    has_threat_model_write: bool = False
     has_coverage: bool = False
     has_reporting: bool = False
     has_report_read: bool = False
@@ -88,10 +89,12 @@ class ToolCapabilityFlags:
         return {
             "coverage_tools": self.has_coverage,
             "threat_model_tools": self.has_threat_model,
+            "threat_model_write_tools": self.has_threat_model_write,
             "agent_graph_tools": self.has_agent_graph,
             "reporting_tools": self.has_reporting,
             "report_read_tools": self.has_report_read,
             "report_update_tools": self.has_report_update,
+            "report_delete_tools": self.has_report_delete,
             "dependency_reporting_tools": self.has_dependency_reporting,
             "notes_tools": self.has_notes,
             "web_search_tools": self.has_web_search,
@@ -117,6 +120,7 @@ def resolve_tool_flags(
             has_filesystem=False,
             has_view_image=role in ("CORE", "BREACH"),
             has_proxy=True,
+            has_threat_model_write=(role == "CORE"),
             has_coverage=bool(coverage_tools) if coverage_tools is not None else False,
         )
 
@@ -128,6 +132,7 @@ def resolve_tool_flags(
         has_proxy=bool(tool_set & _PROXY_TOOL_NAMES),
         has_agent_graph=bool(tool_set & _AGENT_GRAPH_TOOL_NAMES),
         has_threat_model=bool(tool_set & _THREAT_MODEL_TOOL_NAMES),
+        has_threat_model_write=bool(tool_set & {"save_threat_model", "amend_threat_model"}),
         has_coverage=(
             bool(coverage_tools)
             if coverage_tools is not None
@@ -197,16 +202,13 @@ def _default_shared_skill_names(
     is_diff_scoped: bool,
     has_web_target: bool = False,
 ) -> list[str]:
-    """Return ordered baseline shared skills preloaded before ``<cache_point>``."""
-    normalized_mode = (scan_mode or "standard").strip().lower()
-    if normalized_mode not in ("quick", "standard", "deep"):
-        normalized_mode = "standard"
-
+    """Return ordered lean baseline shared skills preloaded before ``<cache_point>``."""
+    _ = scan_mode, has_web_target
     names: list[str] = []
     if role == "CORE":
         names.extend(
             [
-                f"scan_modes/{normalized_mode}",
+                "scan_modes/default",
                 "coordination/root_agent",
                 "analysis/severity_calibration",
             ]
@@ -216,20 +218,11 @@ def _default_shared_skill_names(
         if is_whitebox:
             names.append("coordination/source_aware_whitebox")
     elif role == "BREACH":
-        names.extend(
-            [
-                f"scan_modes/{normalized_mode}",
-                "tooling/python",
-                "analysis/counterevidence",
-                "analysis/severity_calibration",
-            ]
-        )
+        names.append("scan_modes/default")
         if is_diff_scoped:
             names.append("scan_modes/diff")
         if is_whitebox:
             names.append("coordination/source_aware_whitebox")
-        if has_web_target:
-            names.append("tooling/agent_browser")
     elif role == "MEND":
         names.extend(
             [
@@ -252,7 +245,7 @@ def resolve_preloaded_skill_names(
     role: RoleType,
     *,
     requested_skills: Sequence[str] | None = None,
-    scan_mode: str = "standard",
+    scan_mode: str = "default",
     is_whitebox: bool = True,
     is_diff_scoped: bool = False,
     has_web_target: bool = False,
@@ -287,7 +280,7 @@ def resolve_preloaded_skills(
     role: RoleType,
     *,
     requested_skills: Sequence[str] | None = None,
-    scan_mode: str = "standard",
+    scan_mode: str = "default",
     is_whitebox: bool = True,
     is_diff_scoped: bool = False,
     has_web_target: bool = False,
@@ -337,7 +330,7 @@ def render_system_prompt(
     agent_name: str,
     role: RoleType = "BREACH",
     skills: Sequence[str] | None = None,
-    scan_mode: str = "standard",
+    scan_mode: str = "default",
     is_whitebox: bool = True,
     is_diff_scoped: bool = False,
     has_web_target: bool = False,
@@ -438,7 +431,7 @@ def render_scope_prompt(
     targets: Sequence[Mapping[str, Any]],
     workspace_mounts: Sequence[Mapping[str, Any]] = (),
     instruction: str | None = None,
-    scan_mode: str = "standard",
+    scan_mode: str = "default",
     role: RoleType = "BREACH",
     diff_scope: str | None = None,
     mcp_connections: Sequence[Mapping[str, Any]] = (),

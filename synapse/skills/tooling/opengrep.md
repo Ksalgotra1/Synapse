@@ -33,7 +33,7 @@ High-signal flags:
 - `--exclude-rule <rule_id>` suppress specific rule
 - `--baseline-commit <sha>` only report findings introduced after baseline
 
-Agent-safe bounded baseline for automation (with fast non-taint fallback if `--taint-intrafile` stalls):
+Agent-safe bounded baseline for automation (with pattern-only fallback if `--taint-intrafile` stalls):
 `timeout 120s opengrep scan --config /opt/opengrep-rules/<lang> --taint-intrafile --timeout 5 --timeout-threshold 1 --max-memory 2048 --jobs 4 --quiet --exclude 'node_modules' --exclude 'dist' --exclude 'build' --exclude 'test' --exclude 'tests' --json --output opengrep.json /workspace || timeout 90s opengrep scan --config /opt/opengrep-rules/<lang> --timeout 3 --timeout-threshold 1 --max-memory 2048 --jobs 4 --quiet --exclude 'node_modules' --exclude 'dist' --exclude 'build' --exclude 'test' --exclude 'tests' --json --output opengrep.json /workspace`
 
 Common patterns:

@@ -303,10 +303,11 @@ async def test_prepare_scratch_handles_ro_git_dirty_tree_worktree_and_nongit(
         assert (scratch_root / "vuln-0001" / "notes.tmp").read_text() == "existing local edit\n"
         assert not (scratch_root / "vuln-0001" / "old_unused.py").exists()
         nm_scratch = scratch_root / "vuln-0001" / "node_modules"
-        assert nm_scratch.is_symlink()
-        assert nm_scratch.resolve() == (repo_a / "node_modules").resolve()
-        assert "node_modules" in info_a.linked_dep_dirs
-        assert (nm_scratch / "heavy" / "index.js").read_text() == "ignored()\n"
+        # Host /workspace deps must NEVER be symlinked across OS/bind mounts;
+        # only container-native /tmp/synapse-deps dirs are linked (checked below).
+        assert not nm_scratch.exists()
+        assert "node_modules" not in info_a.linked_dep_dirs
+        assert (scratch_root / "vuln-0001" / ".git" / "info" / "exclude").is_file()
 
         cap_a = await capture_scratch_diff(sandbox, info_a)
         assert cap_a.diff_bytes == b""
@@ -2873,3 +2874,136 @@ async def test_mend_prompts_ai_disclosure_and_pr_only_retry_budget(tmp_path: Pat
     assert res.approved is True
     assert len(res.attempts) == 3
     assert [a.withhold_category for a in res.attempts] == ["code", "pr_only", ""]
+
+
+@pytest.mark.asyncio
+async def test_verifier_rejects_trivial_test_commands_and_enforces_test_file_execution(
+    tmp_path: Path,
+) -> None:
+    from synapse.remediation.pipeline import _evaluate_harness_prechecks
+    from synapse.remediation.scratch import capture_scratch_diff
+    from synapse.remediation.verifier import (
+        CheckExecutionResult,
+        HarnessVerificationReport,
+        is_test_file_path,
+        record_mend_checks,
+    )
+
+    assert is_test_file_path("test/api/user.test.ts") is True
+    assert is_test_file_path("tests/test_auth.py") is True
+    assert is_test_file_path("pkg/auth/handler_test.go") is True
+    assert is_test_file_path("src/server.ts") is False
+
+    # 1. Trivial hygiene/noop commands cannot be declared as kind='test' or kind='poc_replay'.
+    chk_ctx: ToolContext[Any] = ToolContext(
+        context={"role": "MEND"},
+        tool_name="record_mend_checks",
+        tool_call_id="mc-trivial",
+        tool_arguments="{}",
+    )
+    for bad_kind in ("test", "poc_replay"):
+        for bad_cmd in ("git diff --check", "echo ok", "true"):
+            res = json.loads(
+                await record_mend_checks.on_invoke_tool(
+                    chk_ctx,
+                    json.dumps({"checks": [{"kind": bad_kind, "command": bad_cmd}]}),
+                )
+            )
+            assert res["success"] is False, f"Expected reject for {bad_kind}: {bad_cmd}"
+            assert bad_kind in res["error"]
+
+    # `git diff --check` IS valid under kind='lint'.
+    lint_ok = json.loads(
+        await record_mend_checks.on_invoke_tool(
+            chk_ctx,
+            json.dumps({"checks": [{"kind": "lint", "command": "git diff --check"}]}),
+        )
+    )
+    assert lint_ok["success"] is True
+
+    # 2. Modifying a test file without a passing kind='test' triggers withhold_category='tests'.
+    ws_root = tmp_path / "ws_tgate"
+    scratch_root = tmp_path / "sc_tgate"
+    repo = ws_root / "app"
+    _init_sample_git_repo(repo)
+    sandbox = _LocalFsSandboxSession(ws_root, scratch_root)
+    info = await prepare_scratch_workspace(sandbox, report_id="vuln-0001", workspace_subdir="app")
+    cap = await capture_scratch_diff(sandbox, info)
+    state = _seed_finding(tmp_path / "run_tgate", repo)
+
+    lint_only_report = HarnessVerificationReport(
+        declared_count=1,
+        executed_count=1,
+        all_passed=True,
+        pre_diff_sha256=cap.diff_sha256,
+        post_diff_sha256=cap.diff_sha256,
+        diff_unchanged=True,
+        changed_test_files=["tests/test_auth.py"],
+        results=[
+            CheckExecutionResult(
+                kind="lint",
+                command="git diff --check",
+                description="diff hygiene",
+                exit_code=0,
+                passed=True,
+                duration_ms=5,
+                stdout_tail="",
+                stderr_tail="",
+            )
+        ],
+    )
+    assert "Changed Test Files: tests/test_auth.py" in lint_only_report.format_for_gate()
+    assert "Passing Test Commands: 0" in lint_only_report.format_for_gate()
+
+    bounced = _evaluate_harness_prechecks(
+        report_state=state,
+        report_id="vuln-0001",
+        attempt_num=1,
+        mend_id="mend-vuln-0001",
+        pre_capture=cap,
+        mend_summary="summary",
+        harness_report=lint_only_report,
+        changed_test_files=["tests/test_auth.py"],
+        shared_deps_dir="/tmp/synapse-deps/app",
+    )
+    assert bounced is not None
+    rec, _, _, _ = bounced
+    assert rec.decision == "withhold"
+    assert rec.withhold_category == "tests"
+    assert "tests/test_auth.py" in rec.reason
+
+    with_test_pass = HarnessVerificationReport(
+        declared_count=1,
+        executed_count=1,
+        all_passed=True,
+        pre_diff_sha256=cap.diff_sha256,
+        post_diff_sha256=cap.diff_sha256,
+        diff_unchanged=True,
+        changed_test_files=["tests/test_auth.py"],
+        results=[
+            CheckExecutionResult(
+                kind="test",
+                command="pytest -q tests/test_auth.py",
+                description="focused regression suite",
+                exit_code=0,
+                passed=True,
+                duration_ms=120,
+                stdout_tail="3 passed",
+                stderr_tail="",
+            )
+        ],
+    )
+    assert (
+        _evaluate_harness_prechecks(
+            report_state=state,
+            report_id="vuln-0001",
+            attempt_num=2,
+            mend_id="mend-vuln-0001",
+            pre_capture=cap,
+            mend_summary="summary",
+            harness_report=with_test_pass,
+            changed_test_files=["tests/test_auth.py"],
+            shared_deps_dir="/tmp/synapse-deps/app",
+        )
+        is None
+    )

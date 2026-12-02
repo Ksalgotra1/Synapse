@@ -34,7 +34,7 @@ For specialized depth on demand, load the Level-3 resources or pair with `techno
 3. **Compare Outcome & State, Not Just Status:** Confirm concrete access/mutation via Caido baseline + exploit HTTP History `request_id` pairs (`view_request`), using `scripts/caido_diff_replay.py` for automated multi-principal replay checks.
 4. **Prevent Duplicate Causes:** File one report per smallest shared root cause, keep unguarded sibling endpoints separate when their guards differ (`source_aware_discovery`), and calibrate impact strictly via `counterevidence` and `severity_calibration`.
 
-## Stack-to-Skill Quick Router
+## Stack-to-Skill Routing Matrix
 
 | Observed Component | Batch-Load via `load_skill` | Priority High-Signal Checks |
 |---|---|---|

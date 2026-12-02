@@ -313,7 +313,7 @@ def build_synapse_agent(
     name: str,
     role: RoleType = "BREACH",
     skills: Sequence[str] | None = None,
-    scan_mode: str = "standard",
+    scan_mode: str = "default",
     is_whitebox: bool = True,
     is_diff_scoped: bool = False,
     has_web_target: bool = False,

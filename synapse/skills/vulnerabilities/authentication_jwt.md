@@ -110,10 +110,10 @@ JWT/OIDC failures often enable token forgery, token confusion, cross-service acc
 ## Testing Methodology
 
 1. **Inventory issuers/consumers** - Identity providers, API gateways, services, mobile/web clients
-2. **Capture tokens** - Access and ID tokens for multiple roles; note header, claims, signature
-3. **Map verification endpoints** - `/.well-known`, `/jwks.json`
-4. **Build matrix** - Token Type × Audience × Service; attempt cross-use
-5. **Mutate components** - Headers (alg, kid, jku/x5u/jwk), claims (iss/aud/azp/sub/exp), signatures
+2. **Capture tokens & hunt public keys** - Capture access/ID tokens for multiple roles; whenever asymmetric signatures (`RS256`, `ES256`, `PS256`) appear, systematically check `/.well-known/openid-configuration`, `/.well-known/jwks.json`, `/jwks.json`, `/keys/`, certificate/PEM endpoints, client bundles, and static/file-disclosure pivots for exposed public keys
+3. **Map verification & algorithm pinning** - Test both missing-signature acceptance (`alg=none`) and asymmetric-to-symmetric confusion (`RS256` -> `HS256` verified with raw public key material, testing PEM line-ending normalization variants)
+4. **Build matrix** - Token Type × Audience × Service; verify tampered tokens across both **read (`GET`) and privileged/state-changing (`POST`/`PUT`/`PATCH`/`DELETE`) endpoints** rather than stopping at read checks
+5. **Mutate components** - Headers (alg, kid, jku/x5u/jwk), claims (iss/aud/azp/sub/exp/role), signatures
 6. **Verify enforcement** - What is actually checked vs assumed
 
 ## Validation

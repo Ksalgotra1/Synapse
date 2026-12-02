@@ -233,7 +233,8 @@ class SynapseDockerSandboxClient(DockerSandboxClient):
     synapse_container_name: str | None = None
     synapse_network_aliases: list[str] | None = None
     synapse_enable_raw_sockets: bool = False
-    synapse_pids_limit: int = 512
+    synapse_pids_limit: int = 2048
+    synapse_shm_size: str = "512m"
 
     def _apply_security_and_network(self, create_kwargs: dict[str, Any]) -> None:
         raw_sockets = (
@@ -249,6 +250,7 @@ class SynapseDockerSandboxClient(DockerSandboxClient):
             sec_opts.append("no-new-privileges:true")
         create_kwargs["security_opt"] = sec_opts
         create_kwargs.setdefault("pids_limit", self.synapse_pids_limit)
+        create_kwargs.setdefault("shm_size", self.synapse_shm_size)
         if sys.platform == "linux" and os.getuid() != 1000:
             create_kwargs["user"] = f"{os.getuid()}:{os.getgid()}"
             create_kwargs["group_add"] = ["0"]

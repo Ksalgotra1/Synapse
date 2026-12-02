@@ -42,18 +42,18 @@ High-signal flags:
 - `-noi, -no-incognito` disable incognito in headless mode
 - `-cdd, -chrome-data-dir <dir>` persist browser profile/session
 - `-xhr, -xhr-extraction` include XHR endpoints in JSONL output
-- `-silent`, `-j, -jsonl`, `-o <file>` output controls
+- `-silent`, `-duc, -disable-update-check`, `-j, -jsonl`, `-o <file>` output and check controls
 
 Agent-safe baseline for automation:
-`mkdir -p crawl && katana -u https://target.tld -d 3 -ct 10m -mdp 2000 -fsu -jc -kf robotstxt -c 10 -p 10 -rl 50 -timeout 10 -retry 1 -ef png,jpg,jpeg,gif,svg,css,woff,woff2,ttf,eot,map -silent -j -o crawl/katana.jsonl`
+`mkdir -p crawl && katana -u https://target.tld -d 3 -ct 10m -mdp 2000 -fsu -jc -kf robotstxt -duc -c 10 -p 10 -rl 50 -timeout 10 -retry 1 -ef png,jpg,jpeg,gif,svg,css,woff,woff2,ttf,eot,map -silent -j -o crawl/katana.jsonl`
 
 Common patterns:
-- Fast crawl baseline:
-  `katana -u https://target.tld -d 3 -jc -silent`
+- Standard crawl baseline:
+  `katana -u https://target.tld -d 3 -jc -duc -silent`
 - Deeper JS-aware crawl (narrowed target; keep it time-bounded):
-  `katana -u https://target.tld -d 5 -ct 15m -jc -jsl -kf all -c 10 -p 10 -rl 50 -o katana_urls.txt`
+  `katana -u https://target.tld -d 5 -ct 15m -jc -jsl -kf all -duc -c 10 -p 10 -rl 50 -o katana_urls.txt`
 - Multi-target run with JSONL output:
-  `katana -list urls.txt -d 3 -jc -silent -j -o katana.jsonl`
+  `katana -list urls.txt -d 3 -jc -duc -silent -j -o katana.jsonl`
 - Headless crawl with local Chrome:
   `katana -u https://target.tld -hl -sc -nos -xhr -j -o crawl/katana_headless.jsonl`
 - Headless crawl through proxy:
@@ -77,7 +77,7 @@ Keeping output small (katana has NO default page cap, so plan for volume):
 Usage rules:
 - Keep `-d`, `-c`, `-p`, and `-rl` explicit for reproducible runs.
 - Use `-ef` early to reduce static-file noise before fuzzing.
-- Prefer `-proxy` over environment proxy variables when proxying only Katana traffic.
+- Prefer `-proxy` only when specifically capturing proxied crawl traffic (note `-proxy` makes Katana run an initial `http://burpsuite/` reachability probe; otherwise crawl cleanly with `-duc` and replay interesting live hits through Caido).
 - Use `-hc` only for one-time diagnostics, not routine crawling loops.
 - Do not use `-h`/`--help` for routine runs unless absolutely necessary.
 
@@ -97,6 +97,6 @@ Complementary crawlers / JS endpoint extractors in the sandbox:
 - `~/tools/JS-Snooper/js_snooper.sh <domain>` and
   `~/tools/jsniper.sh/jsniper.sh <domain>` — both take a bare domain and
   run their own JS-file discovery internally (jsniper drives httpx +
-  katana + nuclei file templates). Reach for them when you want a quick
+  katana + nuclei file templates). Reach for them when you want an automated
   "find endpoints/keys/secrets in any JS this domain serves" sweep
   without wiring it up yourself.

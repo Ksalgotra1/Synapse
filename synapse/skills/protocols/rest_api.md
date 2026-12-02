@@ -157,7 +157,7 @@ Complete these extra checks cleanly on REST services before closing coverage:
 3. **Unbounded Field Selection & Relation Traversal:**
    Probe GraphQL-like REST params (`?fields=*,owner.apiKey`, `?include=organization.billingSecret`, `?sort=owner.passwordHash`) — ORMs (`Strapi`, `Prisma`, `Django-Filter`, `Sequelize`) often permit sorting or filtering across private joined relations leaking secrets via ordering side channels even when serialization omits those fields!
 
-## Quick REST BOLA & Property Injection Fuzz Loop
+## Automated REST BOLA & Property Injection Fuzz Loop
 
 ```python
 import httpx

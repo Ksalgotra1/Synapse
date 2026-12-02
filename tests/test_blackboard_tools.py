@@ -801,9 +801,14 @@ async def test_web_search_and_wait_for_user_and_agent_graph_guardrails(
 
 def test_build_mission_tools_role_and_flag_composition() -> None:
     core_names = {t.name for t in build_mission_tools(role="CORE")}
-    assert "create_agent" in core_names
-    assert "save_threat_model" in core_names
-    assert "list_reports" in core_names
+    assert {
+        "create_agent",
+        "save_threat_model",
+        "record_coverage",
+        "list_reports",
+        "update_vulnerability_report",
+        "delete_vulnerability_report",
+    } <= core_names
     assert "create_vulnerability_report" not in core_names
     assert "wait_for_user" not in core_names
 
@@ -817,9 +822,19 @@ def test_build_mission_tools_role_and_flag_composition() -> None:
     assert {
         "create_vulnerability_report",
         "create_dependency_report",
-        "record_coverage",
+        "get_threat_model",
+        "create_note",
         "web_search",
     } <= breach_names
+    assert "record_coverage" not in breach_names
+    assert "update_coverage" not in breach_names
+    assert "list_coverage" not in breach_names
+    assert "create_todo" not in breach_names
+    assert "save_threat_model" not in breach_names
+    assert "amend_threat_model" not in breach_names
+
+    breach_single = {t.name for t in build_mission_tools(role="BREACH", single_agent=True)}
+    assert {"record_coverage", "save_threat_model", "amend_threat_model"} <= breach_single
 
     mend_names = {t.name for t in build_mission_tools(role="MEND")}
     assert {"get_report", "update_vulnerability_report", "create_agent"} <= mend_names
@@ -1017,6 +1032,15 @@ async def test_coverage_attack_classes_coarse_warnings_and_whitebox_sca_advisory
         def remaining_agent_slots() -> int:
             return 5
 
+        @staticmethod
+        def graph_snapshot() -> dict[str, Any]:
+            return {
+                "agents": [
+                    {"role": "BREACH", "name": "recon", "status": "completed", "skills": []},
+                    {"role": "BREACH", "name": "sqli", "status": "completed", "skills": []},
+                ]
+            }
+
     core_ctx = _tool_ctx(
         {
             "run_dir": str(tmp_path),
@@ -1035,4 +1059,66 @@ async def test_coverage_attack_classes_coarse_warnings_and_whitebox_sca_advisory
     advisory = json.loads(advisory_raw)
     assert advisory["advisory"] is True
     assert advisory["sca_gap"] is True
-    assert advisory["coarse_coverage_count"] == 2
+    assert advisory["recon_only_gap"] is False
+
+    # Verify recon_only_gap triggers when <= 1 BREACH child ran, even with non-whitebox.
+    class _ReconOnlyCoord(_DummyCoord):
+        is_whitebox = False
+
+        @staticmethod
+        def graph_snapshot() -> dict[str, Any]:
+            return {
+                "agents": [
+                    {"role": "BREACH", "name": "recon", "status": "completed", "skills": []},
+                ]
+            }
+
+    recon_ctx = _tool_ctx(
+        {
+            "run_dir": str(tmp_path),
+            "agent_id": "core-root",
+            "agent_name": "CORE",
+            "role": "CORE",
+            "coordinator": _ReconOnlyCoord(),
+            "coverage_store": cov_store,
+            "report_state": rep_state,
+        }
+    )
+    recon_raw = _check_open_coverage_advisory(
+        dict(recon_ctx.context), recon_ctx, _ReconOnlyCoord()  # type: ignore[arg-type]
+    )
+    assert recon_raw is not None
+    assert json.loads(recon_raw)["recon_only_gap"] is True
+
+
+def test_build_child_task_input_enriches_context_and_preserves_defaults() -> None:
+    from synapse.core.inputs import build_child_task_input
+
+    minimal = build_child_task_input(
+        task="Probe SQLi",
+        parent_name="SYNAPSE Core",
+        role="BREACH",
+    )
+    assert "<delegated_task>" in minimal
+    assert "Probe SQLi" in minimal
+
+    enriched = build_child_task_input(
+        task="Exhaust IDOR endpoints",
+        parent_name="SYNAPSE Core",
+        role="BREACH",
+        skills=["vulnerabilities/idor", "protocols/rest_api"],
+        max_turns=100,
+        is_whitebox=False,
+        is_hybrid_mode=False,
+        available_notes=[
+            {
+                "note_id": "note-abc123",
+                "category": "environment",
+                "title": "Attack-Surface Map",
+            }
+        ],
+    )
+    assert "Assessment Mode: black-box (live target only)" in enriched
+    assert "Turn Budget: 100 turns" in enriched
+    assert "Assigned Specialist Skills: vulnerabilities/idor, protocols/rest_api" in enriched
+    assert "note-abc123 [environment] Attack-Surface Map" in enriched

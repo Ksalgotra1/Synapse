@@ -355,12 +355,13 @@ class RuntimeSettings(BaseSettings):
         alias="SYNAPSE_DOCKER_SANDBOX_NETWORK",
     )
     mcp_config: str | None = Field(default=None, alias="SYNAPSE_MCP_CONFIG")
-    pids_limit: int = Field(default=512, ge=64, alias="SYNAPSE_SANDBOX_PIDS_LIMIT")
+    pids_limit: int = Field(default=2048, ge=64, alias="SYNAPSE_SANDBOX_PIDS_LIMIT")
+    shm_size: str = Field(default="512m", alias="SYNAPSE_SANDBOX_SHM_SIZE")
     max_context_images: int = Field(default=3, ge=0, alias="SYNAPSE_MAX_CONTEXT_IMAGES")
-    max_agents: int = Field(default=25, ge=1, le=200, alias="SYNAPSE_MAX_AGENTS")
+    max_agents: int = Field(default=35, ge=1, le=200, alias="SYNAPSE_MAX_AGENTS")
     max_concurrency: int = Field(default=6, ge=1, le=32, alias="SYNAPSE_MAX_CONCURRENCY")
     max_agent_depth: int = Field(default=2, ge=1, le=10, alias="SYNAPSE_MAX_AGENT_DEPTH")
-    child_max_turns: int = Field(default=80, ge=5, le=500, alias="SYNAPSE_CHILD_MAX_TURNS")
+    child_max_turns: int = Field(default=100, ge=5, le=500, alias="SYNAPSE_CHILD_MAX_TURNS")
 
     @field_validator("network_policy", mode="before")
     @classmethod

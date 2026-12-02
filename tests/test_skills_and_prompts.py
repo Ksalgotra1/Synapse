@@ -55,7 +55,7 @@ if TYPE_CHECKING:
 def test_skill_catalog_triggers_length_and_internal_hiding() -> None:
     clear_skill_caches()
     catalog = discover_skills()
-    assert len(catalog) == 99
+    assert len(catalog) == 98
     assert "root/README" not in catalog
 
     selectable_count = 0
@@ -75,11 +75,11 @@ def test_skill_catalog_triggers_length_and_internal_hiding() -> None:
                 f"Skill {canonical} missing explicit 'Use when/for' trigger: {meta.description}"
             )
 
-    assert selectable_count == 93
+    assert selectable_count == 94
 
     breach_xml = render_skills_catalog_xml("BREACH")
     assert len(breach_xml) < 16500, f"BREACH Level-1 XML unexpectedly large: {len(breach_xml)}"
-    assert 'count="93"' in breach_xml
+    assert 'count="94"' in breach_xml
     assert "scan_modes/" not in breach_xml
     assert "coordination/" not in breach_xml
 
@@ -428,7 +428,10 @@ def test_external_skill_override_and_env_dirs(
 def test_role_skill_category_restrictions() -> None:
     core_skills = get_available_skills("CORE")
     assert "coordination/root_agent" in core_skills
-    assert "scan_modes/standard" in core_skills
+    assert "scan_modes/default" in core_skills
+    assert "scan_modes/quick" not in core_skills
+    assert "scan_modes/standard" not in core_skills
+    assert "scan_modes/deep" not in core_skills
     assert "analysis/severity_calibration" in core_skills
     assert "vulnerabilities/sql_injection" not in core_skills
     assert "tooling/python" not in core_skills
@@ -485,7 +488,10 @@ async def test_load_skill_batch_deduplication_resources_and_role_enforcement() -
     )
     preloaded = set(get_agent_preloaded_skills(agent))
     assert "vulnerabilities/csrf" in preloaded
-    assert "tooling/python" in preloaded
+    assert "scan_modes/default" in preloaded
+    assert "tooling/python" not in preloaded
+    assert "analysis/counterevidence" not in preloaded
+    assert "analysis/severity_calibration" not in preloaded
 
     shared_ctx: dict[str, object] = {"role": "BREACH", "preloaded_skills": preloaded}
 
@@ -670,10 +676,10 @@ async def test_load_skill_batch_deduplication_resources_and_role_enforcement() -
 
 def test_render_system_and_scope_prompts_for_all_roles() -> None:
     role_ceilings = {
-        "CORE": 48_000,
-        "BREACH": 54_000,
-        "MEND": 44_000,
-        "GATE": 36_000,
+        "CORE": 65_000,
+        "BREACH": 65_000,
+        "MEND": 48_000,
+        "GATE": 40_000,
     }
     moved_level2_skills = (
         "tooling/agent_browser",
@@ -690,13 +696,13 @@ def test_render_system_and_scope_prompts_for_all_roles() -> None:
         sys_prompt = render_system_prompt(
             agent_name=f"{role}-1",
             role=role_typed,
-            scan_mode="standard",
+            scan_mode="default",
             is_whitebox=True,
             is_diff_scoped=False,
         )
         assert f'<role_directive role="{role}">' in sys_prompt
         assert CACHE_POINT_MARKER in sys_prompt
-        assert len(sys_prompt.splitlines()) > 220
+        assert len(sys_prompt.splitlines()) > 160
         assert len(sys_prompt) < max_chars, (
             f"{role} white-box prompt exceeded ceiling: {len(sys_prompt)} >= {max_chars}"
         )
@@ -711,14 +717,14 @@ def test_render_system_and_scope_prompts_for_all_roles() -> None:
                 assert f'name="{moved}"' in sys_prompt
 
     breach_deep_diff = render_system_prompt(
-        agent_name="BREACH-DeepDiff",
+        agent_name="BREACH-DefaultDiff",
         role="BREACH",
         scan_mode="deep",
         is_whitebox=True,
         is_diff_scoped=True,
     )
-    assert len(breach_deep_diff) < 60_000
-    assert 'name="scan_modes/deep"' in breach_deep_diff
+    assert len(breach_deep_diff) < 55_000
+    assert 'name="scan_modes/default"' in breach_deep_diff
     assert 'name="scan_modes/diff"' in breach_deep_diff
 
     breach_with_requested = render_system_prompt(
@@ -1082,10 +1088,10 @@ def test_namespace_and_sandbox_path_hygiene() -> None:
 
 def test_full_mission_tools_match_prompt_listed_tools_across_all_roles() -> None:
     max_chars_by_role = {
-        "CORE": 48_000,
-        "BREACH": 54_000,
-        "MEND": 44_000,
-        "GATE": 34_000,
+        "CORE": 65_000,
+        "BREACH": 65_000,
+        "MEND": 48_000,
+        "GATE": 40_000,
     }
     for role in ("CORE", "BREACH", "MEND", "GATE"):
         role_typed: RoleType = role  # type: ignore[assignment]
@@ -1275,9 +1281,9 @@ def test_stage1_mece_and_loopback_caido_directives_are_target_agnostic() -> None
         run_as=None,
     )
     assert "Stage 1" in core_agent.instructions
-    assert "MECE" in core_agent.instructions
-    assert "list_coverage()" in core_agent.instructions
-    assert "positive route" in core_agent.instructions.lower()
+    assert "per-vulnerability-class" in core_agent.instructions
+    assert "<delegatable_skills>" in core_agent.instructions
+    assert "Sink-Indexed" in core_agent.instructions
 
     breach_agent = build_synapse_agent(
         name="BREACH-RCA",
@@ -1421,12 +1427,12 @@ def test_mend_gate_isolation_and_secret_redaction_rules() -> None:
         extra_tools=build_mission_tools(role="CORE", has_web_search=True),
         run_as=None,
     )
-    assert len(core_deep.instructions) < 48_000, (
+    assert len(core_deep.instructions) < 65_000, (
         f"CORE deep full-mission prompt too large: {len(core_deep.instructions)}"
     )
     _, root_body = load_skill_content("coordination/root_agent", "CORE")
-    assert "iterative waves" in root_body
-    assert "risk-clustered" in root_body
+    assert "Four-Stage Dynamic Vulnerability-Class Swarm" in root_body
+    assert "Sink-Indexed Attack-Surface Map" in root_body
 
     breach_prompt = render_system_prompt(
         agent_name="BREACH-skill-routing",
@@ -1467,9 +1473,24 @@ def test_core_delegatable_catalog_aliases_and_browser_hybrid_preloads() -> None:
         is_hybrid_mode=True,
         run_as=None,
     )
-    assert "tooling/agent_browser" in get_agent_preloaded_skills(breach_web)
+    breach_preloaded = get_agent_preloaded_skills(breach_web)
+    assert "scan_modes/default" in breach_preloaded
+    assert "tooling/agent_browser" not in breach_preloaded
+    assert "analysis/counterevidence" not in breach_preloaded
+    assert "analysis/severity_calibration" not in breach_preloaded
     assert "Combined Mode" in breach_web.instructions
     assert "target.local" in breach_web.instructions
+
+    breach_browser_explicit = build_synapse_agent(
+        name="BREACH-xss-browser",
+        role="BREACH",
+        skills=["vulnerabilities/xss", "tooling/agent_browser"],
+        is_whitebox=True,
+        has_web_target=True,
+        is_hybrid_mode=True,
+        run_as=None,
+    )
+    assert "tooling/agent_browser" in get_agent_preloaded_skills(breach_browser_explicit)
 
     scope_hybrid = render_scope_prompt(
         targets=[
@@ -1505,7 +1526,134 @@ def test_skill_aliases_and_chromium_offline_hardening() -> None:
     )
     assert policy_doc["BackgroundModeEnabled"] is False
     assert policy_doc["SpellCheckServiceEnabled"] is False
+    assert policy_doc["PasswordLeakDetectionEnabled"] is False
+    assert policy_doc["PasswordManagerEnabled"] is False
 
     dockerfile_text = (repo_root / "containers" / "Dockerfile").read_text(encoding="utf-8")
     assert "--disable-component-update" in dockerfile_text
+    assert "--disable-dev-shm-usage" in dockerfile_text
+    assert "PasswordLeakDetection" in dockerfile_text
     assert "OptimizationHints" in dockerfile_text
+    # Offline C++ Node native addon build toolchain & smoke test
+    for token in (
+        "g++",
+        "make",
+        "pkg-config",
+        "libnode-dev",
+        "node-gyp@latest",
+        "/usr/local/bin/python3-gyp",
+        "npm_config_nodedir=/usr",
+        "node-gyp rebuild --nodedir=/usr --python=/usr/local/bin/python3-gyp",
+    ):
+        assert token in dockerfile_text, (
+            f"Missing native addon toolchain token in Dockerfile: {token}"
+        )
+
+
+def test_web_surface_discovery_skill_aliases_and_no_speed_priming() -> None:
+    breach_skills = get_available_skills("BREACH")
+    core_skills = get_available_skills("CORE")
+    assert "reconnaissance/web_surface_discovery" in breach_skills
+    assert "reconnaissance/web_surface_discovery" not in core_skills
+
+    for alias in (
+        "web_surface_discovery",
+        "web_recon",
+        "surface_discovery",
+        "endpoint_enumeration",
+    ):
+        assert resolve_skill_name(alias) == "reconnaissance/web_surface_discovery"
+
+    _, with_notes = load_skill_content(
+        "reconnaissance/web_surface_discovery",
+        "BREACH",
+        tool_flags={"notes_tools": True},
+    )
+    assert "create_note" in with_notes
+    _, without_notes = load_skill_content(
+        "reconnaissance/web_surface_discovery",
+        "BREACH",
+        tool_flags={"notes_tools": False},
+    )
+    assert "create_note" not in without_notes
+
+    core_agent = build_synapse_agent(
+        name="CORE-contract",
+        role="CORE",
+        extra_tools=build_mission_tools(role="CORE", single_agent=False, has_web_search=True),
+        has_web_target=True,
+        run_as=None,
+    )
+    assert "`reconnaissance/web_surface_discovery`:" in core_agent.instructions
+    assert "Stage 1 Acceptance Gate" in core_agent.instructions
+    assert "4-Part Delegation Contract" in core_agent.instructions
+    assert "Pivot-to-Escalation" in core_agent.instructions
+
+    breach_agent = build_synapse_agent(
+        name="BREACH-contract",
+        role="BREACH",
+        extra_tools=build_mission_tools(role="BREACH", has_web_search=True),
+        has_web_target=True,
+        run_as=None,
+    )
+    for marker in (
+        "<persistence_and_escalation>",
+        "<error_and_blocker_recovery>",
+        "<pre_finish_self_audit>",
+    ):
+        assert marker in breach_agent.instructions
+
+    forbidden_speed_phrases = (
+        "fast recon",
+        "fast surface",
+        "rapid surface",
+        "rapid black-box",
+        "quick scan",
+        "terse debrief",
+    )
+    files_to_check = (
+        PROMPTS_DIR / "system_prompt.jinja",
+        PROMPTS_DIR / "scope.jinja",
+        SKILLS_ROOT / "coordination" / "root_agent.md",
+        SKILLS_ROOT / "coordination" / "source_aware_whitebox.md",
+        SKILLS_ROOT / "scan_modes" / "default.md",
+        SKILLS_ROOT / "reconnaissance" / "web_surface_discovery.md",
+    )
+    for file_path in files_to_check:
+        lowered = file_path.read_text(encoding="utf-8").lower()
+        for phrase in forbidden_speed_phrases:
+            assert phrase not in lowered, f"Speed-priming phrase {phrase!r} in {file_path}"
+
+    js_text = (SKILLS_ROOT / "reconnaissance" / "js_analysis.md").read_text(encoding="utf-8")
+    assert "chunk_ref_re" in js_text
+    assert 're.compile(r\'["\\\']((?:/api|/admin|/internal|/v[0-9]+|/graphql)' not in js_text
+
+    wsd_text = (SKILLS_ROOT / "reconnaissance" / "web_surface_discovery.md").read_text(
+        encoding="utf-8"
+    )
+    assert "-duc" in wsd_text
+    assert "-rate 40" in wsd_text
+    assert "-O simple" in wsd_text
+    assert "/tmp/js_triage.py" in wsd_text
+    assert "/openapi.json" in wsd_text
+
+    katana_text = (SKILLS_ROOT / "tooling" / "katana.md").read_text(encoding="utf-8")
+    assert "-duc" in katana_text
+
+    ffuf_text = (SKILLS_ROOT / "tooling" / "ffuf.md").read_text(encoding="utf-8")
+    assert "-O simple|json" in ffuf_text
+
+    lfi_text = (SKILLS_ROOT / "vulnerabilities" / "path_traversal_lfi_rfi.md").read_text(
+        encoding="utf-8"
+    )
+    assert "Extension-Allowlist" in lfi_text
+    assert "%2500" in lfi_text
+
+    redir_text = (SKILLS_ROOT / "vulnerabilities" / "open_redirect.md").read_text(encoding="utf-8")
+    assert "?p=<allowed-url>" in redir_text
+
+    jwt_text = (SKILLS_ROOT / "vulnerabilities" / "authentication_jwt.md").read_text(
+        encoding="utf-8"
+    )
+    assert "certificate/PEM endpoints" in jwt_text
+    assert "state-changing" in jwt_text

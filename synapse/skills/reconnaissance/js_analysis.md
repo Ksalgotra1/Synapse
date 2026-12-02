@@ -45,6 +45,32 @@ async def collect_js_bundles() -> None:
         await close_client()
 
 
+    fname_seen = set()
+    # Second pass: fetch dynamically referenced lazy-loaded JS chunks (chunk-*.js, webpack/vite chunks)
+    import re
+    chunk_ref_re = re.compile(r'["\']([./a-zA-Z0-9_-]*(?:chunk|bundle|vendor|main|app)[a-zA-Z0-9_.-]*\.m?js(?:\?[^"\']*)?)["\']')
+    base_origins = {u.rsplit("/", 1)[0] for u in seen}
+    candidate_chunks: set[str] = set()
+    for f in raw_dir.glob("*.js"):
+        txt = f.read_text(encoding="utf-8", errors="replace")
+        for m in chunk_ref_re.findall(txt):
+            clean = m.lstrip("./")
+            for origin_root in {u.split("/", 3)[:3] for u in seen if "://" in u}:
+                root_url = "/".join(origin_root)
+                candidate_chunks.add(f"{root_url}/{clean}")
+    from caido_api import make_http_client
+    with make_http_client() as client:
+        for curl in sorted(candidate_chunks - seen)[:40]:
+            try:
+                resp = client.get(curl, timeout=10)
+                if resp.status_code == 200 and resp.text:
+                    cpath = raw_dir / f"chunk_{Path(curl.split('?')[0]).name}"
+                    cpath.write_text(resp.text, encoding="utf-8", errors="replace")
+                    print("Saved chunk:", cpath, len(resp.text))
+            except Exception:
+                pass
+
+
 asyncio.run(collect_js_bundles())
 ```
 
@@ -91,10 +117,10 @@ trufflehog filesystem --no-update --json /tmp/js_clean > /tmp/js_secrets.json
 
 ## Step 3: Extract Hidden Endpoints, Client-Only Gates & Leaked Config
 
-Search beautified bundles cleanly for internal paths, API routes, roles, and public build env leakage:
+Search beautified bundles cleanly across any frontend framework (React, Angular, Vue, Svelte, Next, vanilla JS) for backend endpoints, HTTP verbs, client routes, roles, DTO fields, and public build env leakage:
 
 ```bash
-rg -n '(/api/v[0-9]|/admin|/internal|/graphql|fetch\(|axios\.|\.post\(|\.put\(|\.patch\(|\.delete\(|new WebSocket|isAdmin|role\s*===|permissions|featureFlag|NEXT_PUBLIC_|VITE_|REACT_APP_)' /tmp/js_clean
+rg -n '(["'\'']/[a-zA-Z0-9_.-]+/[a-zA-Z0-9_{}:/?=&.-]+["'\'']|fetch\(|axios\.|\.get\(|\.post\(|\.put\(|\.patch\(|\.delete\(|new WebSocket|canActivate|isAdmin|role\s*===|permissions|featureFlag|NEXT_PUBLIC_|VITE_|REACT_APP_)' /tmp/js_clean
 ```
 
 Focus immediately on four high-impact patterns:
@@ -152,28 +178,38 @@ Test live `postMessage` DOM sinks via `agent-browser --session <name>` cleanly: 
 
 ## Complete Bundle Deobfuscation & Hidden Endpoint Audit Script (`/tmp/js_triage.py`)
 
-Automate endpoint, sourceMapURL, secret candidate, and sink extraction cleanly across downloaded JS bundles without flooding stdout:
+Automate endpoint, HTTP verb call, router path, JSON field, sourceMapURL, secret candidate, and sink extraction cleanly across downloaded JS bundles without flooding stdout:
 
 ```python
 import re
 from pathlib import Path
 
 root = Path("/tmp/js_clean")
-endpoint_re = re.compile(r'["\']((?:/api|/admin|/internal|/v[0-9]+|/graphql)[a-zA-Z0-9_/?=&{}.-]*)["\']')
-sink_re = re.compile(r'\b(dangerouslySetInnerHTML|innerHTML|outerHTML|eval|insertAdjacentHTML|sourceMappingURL)\b')
+static_exts = (".png", ".jpg", ".jpeg", ".gif", ".svg", ".css", ".woff", ".woff2", ".ttf", ".ico", ".eot")
+endpoint_re = re.compile(r'["\'](/[a-zA-Z0-9_.-]+(?:/[a-zA-Z0-9_{}:/?=&.,*-]*)+)["\']')
+http_call_re = re.compile(r'(?:fetch|axios|http|\$http|request)\s*(?:\.\s*(?:get|post|put|patch|delete|head|options))?\s*\(\s*["\'`]([^"\'`]{2,140})["\'`]')
+sink_re = re.compile(r'\b(dangerouslySetInnerHTML|bypassSecurityTrust\w*|innerHTML|outerHTML|document\.write|eval|insertAdjacentHTML|sourceMappingURL)\b')
 
 endpoints: set[str] = set()
+http_calls: set[str] = set()
 sinks: list[tuple[str, int, str]] = []
 for f in sorted(root.glob("*.js")):
     for idx, line in enumerate(f.read_text(errors="replace").splitlines(), start=1):
         for m in endpoint_re.findall(line):
-            endpoints.add(m)
+            base = m.split("?")[0].lower()
+            if not base.endswith(static_exts) and len(m) <= 140:
+                endpoints.add(m)
+        for m in http_call_re.findall(line):
+            http_calls.add(m)
         if sink_re.search(line):
             sinks.append((f.name, idx, line.strip()[:120]))
 
-print("Discovered candidate JS endpoints:", sorted(endpoints)[:50])
+print("Discovered candidate JS paths:", len(endpoints))
+for ep in sorted(endpoints)[:100]:
+    print(" ", ep)
+print("HTTP client call targets:", sorted(http_calls)[:60])
 print("Matched DOM/sourcemap sinks:", len(sinks))
-for row in sinks[:25]:
+for row in sinks[:30]:
     print(" ", row)
 ```
 

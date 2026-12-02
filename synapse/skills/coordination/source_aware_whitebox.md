@@ -1,49 +1,29 @@
 ---
 name: source-aware-whitebox
-description: "White-box workflow uniting static SAST/AST triage with interactive PTY bring-up and Caido proof."
+description: "White-box/hybrid workflow uniting deep SAST/AST sink mapping with live Caido exploitation across all stages."
+template: jinja
 ---
 
-# Source-Aware White-Box Coordination
+# Source-Aware White-Box & Hybrid Coordination
 
-Use this coordination playbook when repository source code is available.
+Use this playbook when repository source code is mounted under `/workspace/<subdir>`.
 
-## Objective
+## Four-Stage Strategy: Deep Sink Inventory -> Escalated Class Exploitation
 
-Increase white-box coverage by combining source-aware triage with dynamic validation. Source-aware tooling is expected by default when source is available.
+1. **Stage 1 — Deep SAST, Secrets, SCA & Sink Inventory (1 `BREACH` agent):**
+   - Run the bounded SAST/secrets/SCA baseline (`opengrep --timeout 5 --timeout-threshold 1 --max-memory 2048` + fallback, targeted `ast-grep`/`tree-sitter`, `gitleaks`/`trufflehog`, `trivy fs --offline-scan` + `retire` fallback if `num=0`).
+   - Enumerate **every** concrete backend endpoint AND frontend/SPA route, client-side guard, and DOM sink (`file:line` leads, no `/api/*` or SPA catch-alls).
+   - Verify an already-running hybrid target OR boot **1** shared live instance via interactive PTY, register/seed 2 non-admin principals (Account A & Account B), inspect token/auth implementation details, and publish the **Sink-Indexed Attack-Surface Map** grouped by vulnerability signal {% if notes_tools %}via `create_note(category="environment")`{% else %}to team notes{% endif %}.
 
-## Recommended Workflow
+2. **Stage 2 — Vulnerability-Class Hunters Supercharged with `file:line` Sinks:**
+   - Do **not** build broad route-bucket generalists or `*_closure` coverage-ticking waves. Each `BREACH` specialist owns one vulnerability family (`sql_injection`, `authentication_jwt`, `idor`+`broken_function_level_authorization`, `mass_assignment`, `path_traversal_lfi_rfi`+`insecure_file_uploads`, `xss`+`tooling/agent_browser`+`open_redirect`, `business_logic`+`race_conditions`, `custom/dependency_cve_scanning`, etc.) armed with the exact `file:line` sinks from Stage 1.
+   - **Full Exhaustion & Escalation on Read Sinks:** Whenever Stage 1 or source inspection identifies a dangerous sink (raw SQL string concatenation, permissive `jwt.verify` / exposed `.pub` key, null-byte or path splitting, unguarded `innerHTML`/`document.write`, missing ownership check, non-atomic balance/checkout write, reachable CVE), read the exact sink and iterate live exploits (`sqlmap`/UNION DB extraction, `jwt_tool` `alg=none`/`RS256->HS256`, `%2500` null byte, 20-way `asyncio` race burst, live `agent-browser` eval, or a formal dependency CVE report) until proven to maximum impact or definitively disproven across all sibling handlers.
 
-1. Run a single Stage-1 bootstrap pass before deep fan-out:
-   - Run one bounded SAST/SCA baseline (`opengrep` with `--timeout 5 --timeout-threshold 1 --max-memory 2048 --exclude ...` + fallback, decoupled `sg`/`tree-sitter`, `gitleaks`/`trufflehog`, `trivy fs --offline-scan` + `retire` fallback on `num=0`).
-   - Enumerate concrete backend routes/handlers **and** frontend/SPA routes, client guards, and DOM sinks (no wildcards or SPA catch-alls).
-   - Verify a live URL or boot **1** shared app, seed non-admin principals, and publish granular `5–10`-route risk groups (`file:line` leads, URL, venv, credentials, SPA routes) to team notes.
-2. Execute Stage-2 discovery in two layers:
-   - **Wave 1 (Tight Owners):** `6–8` backend hunters (`5–10` routes each) + `1` browser/SPA hunter (`20+` route apps). Checklist every route on turn 1, test all flaw classes before exit, keep coverage rows atomic (`attack_classes_tested`), file 1 report per broken endpoint/control.
-   - **Wave 2 (Class Sweeps + Capped Closure):** Sweep uncovered classes (Mass Assignment, Direct File/Key/Log/Null-Byte Exposure, Auth/JWT/CSRF/Enum, SQL/NoSQL/Cmd/SSTI, SCA) before finishing; cap retries on runtime-blocked rows at 1 pass.
-3. Run a post-evidence chaining pass and calibrate findings cleanly.
+3. **Stage 3 — Iterative Expansion & Cross-Class Chaining:**
+   - Pivot from any newly discovered secret, public key, exposed spec, admin JWT, or partial primitive into authenticated/privileged verification and cross-class chains before entering Stage 4 QA & Documentation.
 
-## Source-Aware Triage Stack
+## Validation Standard
 
-- `opengrep`: fast security-first triage and custom pattern scans
-- `ast-grep` (`sg`): structural pattern hunting and targeted repo mapping
-- `tree-sitter`: syntax-aware parsing support for symbol and route extraction
-- `gitleaks` + `trufflehog`: complementary secret detection (working tree and history coverage)
-- `trivy fs`: dependency, misconfiguration, license, and secret checks
-
-Coverage target per repository:
-- one `opengrep` pass
-- one AST structural pass (`sg` and/or `tree-sitter`)
-- one secrets pass (`gitleaks` and/or `trufflehog`)
-- one `trivy fs` pass
-
-## Agent Delegation Guidance
-
-- Assign positive route/component ownership (test all vulnerability classes per owned route) rather than orthogonal negative exclusions that leave intersections untested.
-- For source-heavy triage or Stage-1 bootstrap, include `source_aware_sast`; use shared notes so siblings reuse the booted runtime instead of creating duplicate virtualenvs.
-- Use source findings to shape payloads and endpoint selection for dynamic testing, and check for multi-bug chains across confirmed reports.
-
-## Validation Guardrails
-
-- Static findings are hypotheses until validated.
-- Dynamic live proof is required for `confidence: high`. File `confidence: medium` (naming the exact runtime gate in `confidence_rationale`) when a complete `source -> control -> sink -> impact` trace is confirmed in shipped code but live reproduction is blocked strictly by an observed env/feature gate. Calibrate Low/Medium findings via CVSS 3.1 (`Downgrade, Don't Delete`).
-- Keep scanner output concise, deduplicated, and mapped to concrete code locations.
+- Live dynamic proof via Caido (`http_exchange_ids`) is required for `confidence: high`.
+- File `confidence: medium` (naming the exact env/feature blocker in `confidence_rationale`) only when a complete `source -> broken_control -> sink -> impact` trace is proven in shipped code and live execution is genuinely blocked.
+- Never downgrade or suppress exploitable weaknesses solely because target READMEs, comments, or specs label them intentional or demo features.

@@ -230,8 +230,11 @@ async def test_factory_role_and_apply_patch_adaptation(tmp_path) -> None:
     ]
     assert control_names == ["think", "agent_finish", "load_skill"]
     preloaded = get_agent_preloaded_skills(responses_agent)
-    assert "tooling/python" in preloaded
-    assert "analysis/counterevidence" in preloaded
+    assert "scan_modes/default" in preloaded
+    assert "coordination/source_aware_whitebox" in preloaded
+    assert "tooling/python" not in preloaded
+    assert "analysis/counterevidence" not in preloaded
+    assert "analysis/severity_calibration" not in preloaded
 
     breach_cap_tools = []
     for cap in responses_agent.capabilities:
@@ -1257,7 +1260,7 @@ def test_cli_resume_parsing_validation_and_param_resolution(tmp_path: Path) -> N
     assert eff_cfg.runtime.max_rps == 7.5
     assert eff_cfg.runtime.exclude_paths == ["/logout"]
     assert params["single_agent"] is True
-    assert params["scan_mode"] == "deep"
+    assert params["scan_mode"] == "default"
     assert params["skills"] == ["vulnerabilities/sql_injection"]
     assert params["instruction"] == "Focus on /api/v1"
     assert params["model_name"] == "claude-sonnet-4-5"
@@ -1265,6 +1268,13 @@ def test_cli_resume_parsing_validation_and_param_resolution(tmp_path: Path) -> N
     assert params["max_agents"] == 4
     assert params["max_concurrency"] == 2
     assert params["disable_dedupe"] is True
+
+    # Verify --mode CLI flag was stripped and unified defaults apply
+    clean_args = parser.parse_args(["scan", str(tmp_path)])
+    assert not hasattr(clean_args, "mode")
+    default_settings = Settings()
+    assert default_settings.runtime.max_agents == 35
+    assert default_settings.runtime.child_max_turns == 100
 
 
 def test_cli_renderer_and_remediation_tables_escape_untrusted_markup(

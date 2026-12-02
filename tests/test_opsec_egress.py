@@ -878,3 +878,84 @@ def test_default_registry_domains_includes_polyglot_registries() -> None:
     ):
         assert expected in DEFAULT_REGISTRY_DOMAINS
     assert "github.com" not in DEFAULT_REGISTRY_DOMAINS
+
+
+async def test_egress_gateway_dial_retry_and_timeout_diagnostic(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    policy = EgressPolicy(
+        mode="scoped",
+        allowed_domains=[],
+        allowed_host_ports=["target.local:18081"],
+        allowed_cidrs=["127.0.0.1/32"],
+    )
+    gw = EgressGatewayServer(
+        policy=policy,
+        internal_host="127.0.0.1",
+        bridge_host="127.0.0.1",
+        proxy_port=0,
+        control_port=0,
+        caido_port=0,
+        control_token="tok",
+    )
+
+    async def _fake_resolve(
+        host: str, port: int, _policy: EgressPolicy
+    ) -> tuple[socket.AddressFamily, str]:
+        del host, port
+        return socket.AF_INET, "127.0.0.1"
+
+    monkeypatch.setattr(egress_gateway, "resolve_and_validate_ip", _fake_resolve)
+
+    # 1. Transient first failure succeeds on second dial attempt.
+    attempts = 0
+    fake_reader = asyncio.StreamReader()
+    fake_writer = object()
+    c_in, c_out = socket.socketpair()
+    _cr, cw = await asyncio.open_connection(sock=c_in)
+    _, sw = await asyncio.open_connection(sock=c_out)
+
+    c_in2, c_out2 = socket.socketpair()
+    cr2, cw2 = await asyncio.open_connection(sock=c_in2)
+    _, sw2 = await asyncio.open_connection(sock=c_out2)
+
+    async def _flaky_open_connection(_ip: str, _port: int, *, family: int = 0) -> tuple[Any, Any]:
+        nonlocal attempts
+        del family
+        attempts += 1
+        if attempts == 1:
+            raise TimeoutError
+        return fake_reader, fake_writer
+
+    monkeypatch.setattr(asyncio, "open_connection", _flaky_open_connection)
+    got = await gw._open_validated_upstream(
+        method="GET",
+        host="target.local",
+        port=18081,
+        policy=policy,
+        writer=sw,
+    )
+    assert got == (fake_reader, fake_writer)
+    assert attempts == 2
+    cw.close()
+    sw.close()
+
+    # 2. Persistent TimeoutError() produces 502 with non-empty exception class name.
+    async def _always_timeout(_ip: str, _port: int, *, family: int = 0) -> tuple[Any, Any]:
+        del family
+        raise TimeoutError
+
+    monkeypatch.setattr(asyncio, "open_connection", _always_timeout)
+    res2 = await gw._open_validated_upstream(
+        method="GET",
+        host="target.local",
+        port=18081,
+        policy=policy,
+        writer=sw2,
+    )
+    assert res2 is None
+    resp = await asyncio.wait_for(cr2.read(), timeout=3.0)
+    cw2.close()
+    assert b"502 Bad Gateway" in resp
+    assert b"X-Synapse-Egress: upstream-error" in resp
+    assert b"upstream dial failed: TimeoutError" in resp

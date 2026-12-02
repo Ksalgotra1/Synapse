@@ -20,12 +20,12 @@ Verify available native `.so` grammars inside `/home/pentester/.cache/tree-sitte
 - **Bash / Shell** (`.sh`, `.bash`)
 - **JSON & YAML** (`.json`, `.yml`, `.yaml`)
 
-## Fast Concrete Syntax Tree (CST) Inspection
+## Concrete Syntax Tree (CST) Inspection
 
 When inspecting an unfamiliar framework file, run `tree-sitter parse` on one sample file first to verify node grammar names, byte offsets, and decorator nesting:
 
 ```bash
-# Quick parse health & stats check
+# Parse health & stats check
 tree-sitter parse --quiet --stat /workspace/<repo>/app/routes.py
 
 # Inspect exact syntax node labels across top 60 lines
@@ -142,7 +142,7 @@ Extend basic route extraction to spot **authorization guards, file sinks, DOM XS
 
 ### FastAPI / Flask Decorator + Route Parameter Correlator Script
 
-Run a fast Python helper combining `tree-sitter query` across mounted files to catch endpoints missing security dependencies (`Depends(get_current_user)` or `@login_required`) compared to siblings in the same router:
+Run a Python helper combining `tree-sitter query` across mounted files to catch endpoints missing security dependencies (`Depends(get_current_user)` or `@login_required`) compared to siblings in the same router:
 
 ```python
 import subprocess

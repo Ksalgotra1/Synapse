@@ -233,8 +233,26 @@ async def test_hierarchical_core_to_two_breach_mission_and_artifacts(tmp_path: P
             return _tool_response_events(
                 "core_4",
                 [
-                    ("list_coverage", {"outcome": "needs_follow_up"}),
+                    ("list_reports", {}),
                     ("get_threat_model", {"target": "ws://app"}),
+                    (
+                        "record_coverage",
+                        {
+                            "surface": "GET /api/orders/{id}",
+                            "outcome": "reported",
+                            "evidence": "IDOR confirmed by BREACH IDOR",
+                            "category": "idor",
+                        },
+                    ),
+                    (
+                        "record_coverage",
+                        {
+                            "surface": "XSS",
+                            "outcome": "no_issue_found",
+                            "evidence": "Output properly encoded",
+                            "category": "xss",
+                        },
+                    ),
                     (
                         "save_threat_model",
                         {
@@ -284,10 +302,11 @@ async def test_hierarchical_core_to_two_breach_mission_and_artifacts(tmp_path: P
                 "idor_1",
                 [
                     (
-                        "amend_threat_model",
+                        "create_note",
                         {
-                            "target": "ws://app",
-                            "addendum": "Verified /api/orders/{id} accepts cross-tenant token.",
+                            "category": "pivot",
+                            "title": "Tenant A/B Token Pivot",
+                            "content": "Verified /api/orders/{id} accepts cross-tenant token.",
                         },
                     ),
                     (
@@ -317,15 +336,6 @@ async def test_hierarchical_core_to_two_breach_mission_and_artifacts(tmp_path: P
                             "severity_change_conditions": "Escalates if PUT exists.",
                             "endpoint": "/api/orders/{id}",
                             "code_locations": [{"file": "src/orders.py", "start_line": 22}],
-                        },
-                    ),
-                    (
-                        "record_coverage",
-                        {
-                            "surface": "GET /api/orders/{id}",
-                            "outcome": "reported",
-                            "evidence": "Confirmed IDOR via tenant A vs tenant B",
-                            "category": "idor",
                         },
                     ),
                 ],
@@ -362,15 +372,6 @@ async def test_hierarchical_core_to_two_breach_mission_and_artifacts(tmp_path: P
                         ),
                         "endpoint": "/api/search",
                         "code_locations": [{"file": "src/search.py", "start_line": 14}],
-                    },
-                ),
-                (
-                    "record_coverage",
-                    {
-                        "surface": "GET /api/search",
-                        "outcome": "reported",
-                        "evidence": "Confirmed SQLi on query param",
-                        "category": "sqli",
                     },
                 ),
             ],
@@ -1502,19 +1503,28 @@ async def test_spawn_child_rollback_on_failure_and_telemetry_coarse_rows(
         role="BREACH",
     )
     telem_clean = coord.mission_telemetry()
-    assert telem_clean["coverage"]["coarse_rows"] == 0
+    assert telem_clean["coverage"] == {
+        "total": 1,
+        "reported": 1,
+        "ruled_out": 0,
+        "no_issue_found": 0,
+        "not_applicable": 0,
+        "needs_follow_up": 0,
+    }
     assert telem_clean["dependency_reports"] == 0
     assert "coarse=" not in "\n".join(AgentCoordinator._format_telemetry_lines(telem_clean))
 
     cov.record(
-        surface="/api/a, /api/b, /api/c, /api/d",
-        category="misc",
+        surface="XSS",
+        category="xss",
         outcome="no_issue_found",
-        evidence="packed",
-        agent_id="b1",
-        agent_name="BREACH",
-        role="BREACH",
+        evidence="clean",
+        agent_id="core-root",
+        agent_name="SYNAPSE Core",
+        role="CORE",
     )
-    telem_coarse = coord.mission_telemetry()
-    assert telem_coarse["coverage"]["coarse_rows"] == 1
-    assert "coarse=1" in "\n".join(AgentCoordinator._format_telemetry_lines(telem_coarse))
+    telem_safe = coord.mission_telemetry()
+    assert telem_safe["coverage"]["no_issue_found"] == 1
+    assert "Coverage Ledger (2): reported=1, ruled_out=0, no_issue_found=1" in "\n".join(
+        AgentCoordinator._format_telemetry_lines(telem_safe)
+    )

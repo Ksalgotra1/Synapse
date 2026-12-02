@@ -9,7 +9,7 @@ Audit every `.github/workflows/*.yml`, `.github/workflows/*.yaml`, and `.github/
 
 Pair this skill with `tooling/opengrep` (`/opt/opengrep-rules/synapse/github-owned-action-not-pinned-to-commit-sha.yaml`) and `custom/dependency_cve_scanning`.
 
-## Fast CI Surface Enumeration
+## Systematic CI Surface Enumeration
 
 ```bash
 find /workspace/<repo>/.github -type f \( -name '*.yml' -o -name '*.yaml' \) 2>/dev/null

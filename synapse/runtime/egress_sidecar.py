@@ -245,7 +245,7 @@ def _create_and_start_sidecar_sync(
             security_opt=["no-new-privileges:true"],
             read_only=True,
             tmpfs={"/tmp": "rw,noexec,nosuid,size=64m"},  # noqa: S108  # nosec B108
-            pids_limit=128,
+            pids_limit=256,
             labels={"synapse-run-id": scan_id, "synapse-role": "egress-sidecar"},
         )
         internal_net.connect(sidecar, aliases=["synapse-egress"])

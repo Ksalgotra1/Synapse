@@ -199,6 +199,13 @@ def _sanitize_resume_config(raw: Mapping[str, Any] | None) -> dict[str, Any]:
     return cleaned
 
 
+def _normalize_scan_mode(raw: Any) -> str:
+    mode = str(raw or "default").strip().lower()
+    if mode in ("", "quick", "standard", "deep", "default"):
+        return "default"
+    return mode
+
+
 class ReportState:
     """Thread-safe artifact manager for findings, GATE verdicts, PRs, and reports."""
 
@@ -210,7 +217,7 @@ class ReportState:
         event_bus: MissionEventBus | None = None,
         targets: Sequence[Mapping[str, Any]] = (),
         workspace_mounts: Sequence[Mapping[str, Any]] = (),
-        scan_mode: str = "standard",
+        scan_mode: str = "default",
         resume_config: Mapping[str, Any] | None = None,
     ) -> None:
         self.run_dir = Path(run_dir)
@@ -218,7 +225,7 @@ class ReportState:
         self.event_bus = event_bus
         self.targets = [dict(t) for t in targets]
         self.workspace_mounts = sanitize_workspace_mounts(workspace_mounts)
-        self.scan_mode = scan_mode
+        self.scan_mode = _normalize_scan_mode(scan_mode)
 
         self.vulns_dir = self.run_dir / "vulnerabilities"
         self.vulns_json_path = self.run_dir / "vulnerabilities.json"
@@ -328,7 +335,7 @@ class ReportState:
             event_bus=event_bus,
             targets=targets_seq,
             workspace_mounts=mounts_seq,
-            scan_mode=str(meta.get("scan_mode") or "standard"),
+            scan_mode=_normalize_scan_mode(meta.get("scan_mode")),
             resume_config=meta.get("resume_config"),
         )
 

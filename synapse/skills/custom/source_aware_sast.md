@@ -8,7 +8,7 @@ template: jinja
 
 Use this skill for source-heavy analysis where static and structural signals should guide dynamic testing.
 
-## Fast Start
+## Structured SAST Baseline
 
 Run tools from repo root and store outputs in a dedicated artifact directory:
 
@@ -25,7 +25,7 @@ ART=/workspace/.source-aware
 mkdir -p "$ART"
 
 # Always scope opengrep to detected stack languages + generic/secrets with bounded timeouts/exclusions
-# so TS/JS/monorepo taint analysis never hangs Stage 1; fall back automatically to fast pattern-only pass.
+# so TS/JS/monorepo taint analysis never hangs Stage 1; fall back automatically to pattern-only pass.
 timeout 120s opengrep scan \
   --config /opt/opengrep-rules/<detected_lang> --config /opt/opengrep-rules/generic/secrets \
   --taint-intrafile --timeout 5 --timeout-threshold 1 --max-memory 2048 --jobs 4 --quiet \

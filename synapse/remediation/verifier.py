@@ -38,6 +38,23 @@ _NON_COMMAND_PROSE_RE = re.compile(
     r"^\s*(?:not\s+run\b|n/?a\b|none\b|skipped?\b|unavailable\b|not\s+configured\b)",
     re.IGNORECASE,
 )
+_TRIVIAL_NON_TEST_RE = re.compile(
+    r"^\s*(?:git(?:\s+-C\s+\S+)?\s+(?:diff(?:\s+\S+)*\s+--check|status)\b"
+    r"|true\b|:\s*$|echo\b|printf\b|ls\b|pwd\b|cat\b|wc\b)",
+    re.IGNORECASE,
+)
+_TEST_FILE_PATH_RE = re.compile(
+    r"(?:(?:^|/)tests?(?:/|$)|(?:^|/)__tests__(?:/|$)|(?:^|/)specs?(?:/|$)"
+    r"|\.(?:test|spec)\.[^/]+$|(?:^|/)test_[^/]+\.py$|_test\.(?:py|go|rs|rb)$"
+    r"|(?:Test|Spec)\.(?:java|kt|scala|cs|php)$)",
+    re.IGNORECASE,
+)
+
+
+def is_test_file_path(path: str) -> bool:
+    """Return True when *path* matches standard repository test-file naming conventions."""
+    normalized = str(path or "").strip().replace("\\", "/").lstrip("./")
+    return bool(normalized and _TEST_FILE_PATH_RE.search(normalized))
 
 
 class DeclaredCheckInput(BaseModel):
@@ -98,6 +115,7 @@ class HarnessVerificationReport:
     results: list[CheckExecutionResult] = field(default_factory=list)
     skipped_checks: list[dict[str, str]] = field(default_factory=list)
     diff_error: str | None = None
+    changed_test_files: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize full verification report for ``patches/<report_id>.json``."""
@@ -109,6 +127,7 @@ class HarnessVerificationReport:
             "post_diff_sha256": self.post_diff_sha256,
             "diff_unchanged": self.diff_unchanged,
             "diff_error": self.diff_error,
+            "changed_test_files": list(self.changed_test_files),
             "results": [item.to_dict() for item in self.results],
             "skipped_checks": [dict(item) for item in self.skipped_checks],
         }
@@ -132,9 +151,19 @@ class HarnessVerificationReport:
                 ],
             ]
             return "\n".join(skipped_lines)
+        passing_tests = sum(1 for r in self.results if r.kind == "test" and r.passed)
+        passing_replays = sum(1 for r in self.results if r.kind == "poc_replay" and r.passed)
         lines = [
             f"Declared Checks Executed by Harness: {self.executed_count}/{self.declared_count}",
             f"All Declared Checks Passed: {'YES' if self.all_passed else 'NO'}",
+            (
+                f"Passing Test Commands: {passing_tests} | "
+                f"Passing PoC Replay Commands: {passing_replays}"
+            ),
+            (
+                "Changed Test Files: "
+                + (", ".join(self.changed_test_files) if self.changed_test_files else "none")
+            ),
             (
                 "Scratch Diff Immutable During Checks: "
                 f"{'YES' if self.diff_unchanged else 'NO'} "
@@ -185,10 +214,9 @@ def _normalize_declared_checks(
     if not checks:
         return [], (
             "checks cannot be empty: provide at least one runnable verification command. "
-            "When full runtime or test-suite dependencies are unavailable offline, declare "
-            "a concrete offline check against the patched files (such as `git diff --check`, "
-            "a native syntax/parse check, or a standalone unit test) in `checks` and list "
-            "unexecuted repo suites in `skipped_checks=[{kind, reason}]`."
+            "Record real test-runner commands under `kind='test'` and offline hygiene/syntax "
+            "checks (such as `git diff --check`) under `kind='lint'`, listing any genuinely "
+            "unexecutable suites in `skipped_checks=[{kind, reason}]`."
         )
     if len(checks) > _MAX_DECLARED_CHECKS:
         return [], f"At most {_MAX_DECLARED_CHECKS} verification checks may be recorded."
@@ -202,6 +230,13 @@ def _normalize_declared_checks(
                 f"Check command {cmd!r} looks like prose or multi-line text, not a "
                 "runnable single-line shell command. Move unconfigured/unrun categories "
                 "to `skipped_checks=[{kind, reason}]` instead."
+            )
+        if item.kind in ("test", "poc_replay") and _TRIVIAL_NON_TEST_RE.match(cmd):
+            return [], (
+                f"Command {cmd!r} cannot be declared as `kind={item.kind!r}`. Declare an "
+                "actual repository test runner under `kind='test'` (or live PoC request replay "
+                "under `kind='poc_replay'`), keep hygiene checks like `git diff --check` under "
+                "`kind='lint'`, and report genuine blockers in `skipped_checks`."
             )
         normalized.append(
             {
@@ -413,6 +448,7 @@ __all__ = [
     "DeclaredCheckInput",
     "HarnessVerificationReport",
     "SkippedCheckInput",
+    "is_test_file_path",
     "record_mend_checks",
     "run_harness_checks",
 ]

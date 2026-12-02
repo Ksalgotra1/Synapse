@@ -120,7 +120,7 @@ Pair the exact code `file:line` fallback expression alongside both Caido `reques
 
 Expand discovery beyond `.env` and root code files into build config, CI logs, dotfiles, and SQL/dump fixtures:
 
-| Target Artifact / Path | Common Leaked Credential Material | Targeted Quick Command |
+| Target Artifact / Path | Common Leaked Credential Material | Targeted Inspection Command |
 |---|---|---|
 | **Dockerfiles / Compose** | `ARG NPM_TOKEN`, `ENV DB_PASSWORD=...`, unignored `.env` bundled via `COPY .` | `rg -n '(PASSWORD\|SECRET\|TOKEN\|KEY)=' Dockerfile* *compose*.yml` |
 | **Package Manager Configs** | `.npmrc` (`_authToken`), `pip.conf` (`extra-index-url` basic auth), `.pypirc`, `.netrc`, `~/.docker/config.json` | `find /workspace/<repo> -maxdepth 4 \( -name '.npmrc' -o -name '.pypirc' -o -name '.netrc' -o -name 'pip.conf' \)` |
@@ -128,7 +128,7 @@ Expand discovery beyond `.env` and root code files into build config, CI logs, d
 | **URL Query Parameters / Configs** | Embedded basic auth URLs (`https://user:pass@host`), signed presigned S3 links, Slack/Discord webhooks | `rg -n 'https?://[^/\s:@]+:[^/\s@]+@\|hooks\.slack\.com\|discord\.com/api/webhooks' /workspace/<repo>` |
 | **Cloud & Kube Manifests** | `kubeconfig`, `terraform.tfstate` (contains plaintext outputs & DB passwords!), Ansible vaults unencrypted | `find /workspace/<repo> -maxdepth 4 \( -name '*tfstate*' -o -name '*kubeconfig*' \)` |
 
-## Quick JWT & Base64 Payload Decoder Helper
+## JWT & Base64 Payload Decoder Helper
 
 When triage encounters opaque token strings (`eyJ...`) in configs, scripts, or logs:
 

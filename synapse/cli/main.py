@@ -86,7 +86,6 @@ def _add_scan_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -
         default=None,
         help="Resume an interrupted SYNAPSE scan from a run ID or run directory",
     )
-    scan.add_argument("--mode", choices=["quick", "standard", "deep"], default="standard")
     scan.add_argument("--model", default=None, help="LLM model identifier override")
     scan.add_argument(
         "--role",
@@ -438,7 +437,7 @@ def _resolve_resume_launch_params(
             if args.single_agent
             else bool(rcfg.get("single_agent", False))
         ),
-        "scan_mode": str(prior.scan_mode or args.mode or "standard"),
+        "scan_mode": "default",
         "skills": resolved_skills,
         "instruction": (
             args.instruction if args.instruction is not None else rcfg.get("instruction")
@@ -586,7 +585,7 @@ async def _run_scan(args: argparse.Namespace, console: Console) -> int:
         run_dir = args.run_dir or (Path.cwd() / "synapse_runs" / run_id)
         params = {
             "single_agent": bool(args.single_agent),
-            "scan_mode": args.mode,
+            "scan_mode": "default",
             "skills": validated_skills,
             "instruction": args.instruction,
             "model_name": args.model,
@@ -791,7 +790,7 @@ def _run_scan_tui(args: argparse.Namespace) -> int:
             run_id=run_id,
             role=role,
             single_agent=bool(args.single_agent),
-            scan_mode=args.mode,
+            scan_mode="default",
             skills=validated_skills,
             instruction=args.instruction,
             model=args.model,

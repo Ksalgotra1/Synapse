@@ -345,6 +345,7 @@ def _build_backend_kwargs(
                 "network_aliases": ["synapse-kali"] if gw_state else None,
                 "enable_raw_sockets": cfg.runtime.enable_raw_sockets,
                 "pids_limit": cfg.runtime.pids_limit,
+                "shm_size": cfg.runtime.shm_size,
             }
         )
     return backend_kwargs

@@ -42,7 +42,7 @@ Agent-safe baseline for automation:
 `httpx -l hosts.txt -sc -title -server -td -fr -timeout 10 -retries 1 -rl 50 -t 25 -silent -j -o httpx.jsonl`
 
 Common patterns:
-- Quick live+fingerprint check:
+- Live host + fingerprint check:
   `httpx -l hosts.txt -sc -title -server -td -silent -o httpx.txt`
 - Probe known admin paths:
   `httpx -l hosts.txt -path /,/login,/admin -sc -title -silent -j -o httpx_paths.jsonl`

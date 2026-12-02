@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 
 from agents import RunContextWrapper, function_tool
 
-from synapse.tools.blackboard import is_coarse_coverage_surface
 from synapse.tools.nullish import clean_optional
 
 
@@ -580,9 +579,20 @@ def agent_finish(
     return json.dumps(payload, ensure_ascii=False)
 
 
-_OPEN_COVERAGE_ADVISORY_MIN_ROWS = 2
 _OPEN_COVERAGE_ADVISORY_MAX_BUDGET_FRAC = 0.70
 _SCA_TOKENS = ("sca", "dependency", "trivy", "retire", "cve")
+_CORE_WEB_VULN_FAMILIES: tuple[str, ...] = (
+    "sql_injection",
+    "authentication_jwt",
+    "idor",
+    "broken_function_level_authorization",
+    "mass_assignment",
+    "path_traversal_lfi_rfi",
+    "information_disclosure",
+    "xss",
+    "business_logic",
+    "race_conditions",
+)
 
 
 def _advisory_budget_note(
@@ -606,21 +616,37 @@ def _advisory_budget_note(
     return True, f", budget ${spent:.2f}/${limit:.2f} ({pct:.1f}% used)"
 
 
+def _coordinator_breach_children(coordinator: AgentCoordinator) -> list[dict[str, Any]]:
+    snap_fn = getattr(coordinator, "graph_snapshot", None)
+    if not callable(snap_fn):
+        return []
+    snap = snap_fn()
+    agents = snap.get("agents") if isinstance(snap, dict) else None
+    if not isinstance(agents, list):
+        return []
+    return [
+        a
+        for a in agents
+        if isinstance(a, dict) and str(a.get("role") or "").upper() == "BREACH"
+    ]
+
+
 def _has_whitebox_sca_gap(
     *,
     inner: dict[str, Any],
     coordinator: AgentCoordinator,
     all_entries: list[dict[str, Any]],
+    breach_children: list[dict[str, Any]],
 ) -> bool:
-    if not bool(getattr(coordinator, "is_whitebox", False)) or len(all_entries) < 3:
+    if not bool(getattr(coordinator, "is_whitebox", False)):
         return False
     report_state = inner.get("report_state")
-    if report_state is None:
+    findings = report_state.list_findings() if report_state is not None else []
+    if not findings and len(breach_children) < 2 and len(all_entries) < 3:
         return False
-    findings = report_state.list_findings()
     if any(str(f.get("report_type") or "") == "dependency" for f in findings):
         return False
-    return not any(
+    cov_has_sca = any(
         any(
             tok in str(row.get(k) or "").lower()
             for k in ("category", "surface")
@@ -628,6 +654,167 @@ def _has_whitebox_sca_gap(
         )
         for row in all_entries
     )
+    child_has_sca = any(
+        "dependency_cve_scanning" in " ".join(str(s) for s in (c.get("skills") or ())).lower()
+        or any(tok in str(c.get("name") or "").lower() for tok in _SCA_TOKENS)
+        for c in breach_children
+    )
+    return not (cov_has_sca or child_has_sca)
+
+
+def _check_web_depth_headroom_gap(
+    *,
+    coordinator: AgentCoordinator,
+    breach_children: list[dict[str, Any]],
+    remaining_slots: int,
+    completed_breach: int,
+    recon_only_gap: bool,
+) -> tuple[bool, list[str], list[str]]:
+    if (
+        recon_only_gap
+        or remaining_slots < 12
+        or not (2 <= completed_breach <= 8)
+        or not bool(getattr(coordinator, "has_web_target", False))
+    ):
+        return False, [], []
+
+    completed_nodes = [
+        c for c in breach_children if str(c.get("status") or "").lower() == "completed"
+    ]
+    covered_families: set[str] = set()
+    low_turn_children: list[str] = []
+    for child in completed_nodes:
+        for raw_skill in child.get("skills") or ():
+            slug = str(raw_skill).strip().removeprefix("vulnerabilities/")
+            if slug:
+                covered_families.add(slug)
+        turns_used = child.get("turns_used")
+        max_turns = child.get("max_turns")
+        if (
+            isinstance(turns_used, int)
+            and isinstance(max_turns, int)
+            and max_turns >= 20
+            and 0 < turns_used < (max_turns * 0.25)
+        ):
+            name = str(child.get("name") or child.get("agent_id") or "child")
+            low_turn_children.append(f"{name} ({turns_used}/{max_turns})")
+
+    missing_families = [
+        fam for fam in _CORE_WEB_VULN_FAMILIES if fam not in covered_families
+    ]
+    should_advise = len(missing_families) >= 2 or (
+        len(missing_families) >= 1 and len(low_turn_children) >= 2
+    )
+    return should_advise, missing_families, low_turn_children
+
+
+def _check_unread_notes_before_finish(
+    inner: dict[str, Any],
+    ctx: RunContextWrapper[Any],
+    caller_id: str,
+) -> str | None:
+    notes_store = inner.get("notes_store")
+    if notes_store is None or inner.get("_finish_unread_notes_rejected_once"):
+        return None
+    child_notes = [
+        n
+        for n in notes_store.list_notes()
+        if str((n.get("created_by") or {}).get("agent_id") or "") != caller_id
+        and n.get("note_id")
+    ]
+    if not child_notes:
+        return None
+    seen = {str(x) for x in (inner.get("_last_notes_seen_ids") or ()) if x}
+    unread = [n for n in child_notes if str(n.get("note_id") or "") not in seen]
+    if not unread:
+        return None
+    if isinstance(ctx.context, dict):
+        ctx.context["_finish_unread_notes_rejected_once"] = True
+    unread_meta = [
+        {
+            "note_id": n.get("note_id"),
+            "category": n.get("category"),
+            "title": n.get("title"),
+        }
+        for n in unread
+    ]
+    labels = ", ".join(
+        f"{item['note_id']} ({item['title']})" for item in unread_meta[:8]
+    )
+    return json.dumps(
+        {
+            "success": False,
+            "unread_notes": unread_meta,
+            "error": (
+                f"Unread sibling notes exist since your last list_notes() call ({labels}). "
+                "Call list_notes() / get_note() to review newly discovered attack-surface routes, "
+                "tokens, and pivots before deciding whether to dispatch Stage-3 follow-ups or "
+                "call finish_scan."
+            ),
+        },
+        ensure_ascii=False,
+    )
+
+
+def _check_open_gaps_with_headroom(
+    *,
+    all_entries: list[dict[str, Any]],
+    remaining_slots: int,
+    recon_only_gap: bool,
+) -> tuple[bool, list[str]]:
+    if recon_only_gap or remaining_slots < 12:
+        return False, []
+    open_surfaces = [
+        str(row.get("surface") or "").strip()
+        for row in all_entries
+        if str(row.get("outcome") or "").strip().lower() == "needs_follow_up"
+        and str(row.get("surface") or "").strip()
+    ]
+    return len(open_surfaces) >= 2, open_surfaces
+
+
+def _build_open_coverage_advisory_bits(
+    *,
+    completed_breach: int,
+    recon_only_gap: bool,
+    sca_gap: bool,
+    depth_headroom_gap: bool,
+    missing_core: list[str],
+    low_turn_children: list[str],
+    open_gaps_with_headroom: bool,
+    open_follow_up_surfaces: list[str],
+) -> list[str]:
+    advisory_bits: list[str] = []
+    if recon_only_gap:
+        advisory_bits.append(
+            f"only {completed_breach} BREACH child completed so far without Stage-2 "
+            "per-vulnerability-class specialists"
+        )
+    if sca_gap:
+        advisory_bits.append(
+            "no dependency/SCA specialist or `create_dependency_report` pass was recorded "
+            "on this white-box scan"
+        )
+    if depth_headroom_gap:
+        depth_msg = (
+            f"untouched core web classes remain ({', '.join(missing_core[:6])})"
+            if missing_core
+            else ""
+        )
+        if low_turn_children:
+            prefix = f"{depth_msg}; " if depth_msg else ""
+            depth_msg = (
+                f"{prefix}children exited below 25% turn budget: "
+                + ", ".join(low_turn_children)
+            )
+        advisory_bits.append(depth_msg)
+    if open_gaps_with_headroom:
+        sample = ", ".join(open_follow_up_surfaces[:5])
+        advisory_bits.append(
+            f"{len(open_follow_up_surfaces)} open `needs_follow_up` coverage surface(s) "
+            f"remain unclosed ({sample})"
+        )
+    return advisory_bits
 
 
 def _check_open_coverage_advisory(
@@ -635,82 +822,142 @@ def _check_open_coverage_advisory(
     ctx: RunContextWrapper[Any],
     coordinator: AgentCoordinator | None,
 ) -> str | None:
-    coverage_store = inner.get("coverage_store")
     remaining_fn = getattr(coordinator, "remaining_agent_slots", None)
     if (
         coordinator is None
         or inner.get("_finish_open_coverage_advised_once")
-        or coverage_store is None
         or not callable(remaining_fn)
     ):
         return None
     remaining_slots = int(remaining_fn())
-    if remaining_slots < 1:
+    if remaining_slots < 3:
         return None
     within_budget, budget_note = _advisory_budget_note(inner, coordinator)
     if not within_budget:
         return None
 
-    all_entries = coverage_store.list_entries()
-    open_rows = [r for r in all_entries if r.get("outcome") == "needs_follow_up"]
-    coarse_rows = (
-        [
-            r
-            for r in all_entries
-            if r.get("outcome") in ("reported", "no_issue_found", "ruled_out")
-            and is_coarse_coverage_surface(str(r.get("surface") or ""))
-        ]
-        if remaining_slots >= 3
-        else []
+    coverage_store = inner.get("coverage_store")
+    all_entries = coverage_store.list_entries() if coverage_store is not None else []
+    breach_children = _coordinator_breach_children(coordinator)
+    completed_breach = sum(
+        1 for c in breach_children if str(c.get("status") or "").lower() == "completed"
     )
-    sca_gap = remaining_slots >= 3 and _has_whitebox_sca_gap(
-        inner=inner, coordinator=coordinator, all_entries=all_entries
+    recon_only_gap = (
+        len(breach_children) > 0 and completed_breach <= 1 and remaining_slots >= 3
     )
-    if len(open_rows) < _OPEN_COVERAGE_ADVISORY_MIN_ROWS and len(coarse_rows) < 2 and not sca_gap:
+    sca_gap = _has_whitebox_sca_gap(
+        inner=inner,
+        coordinator=coordinator,
+        all_entries=all_entries,
+        breach_children=breach_children,
+    )
+    depth_headroom_gap, missing_core, low_turn_children = _check_web_depth_headroom_gap(
+        coordinator=coordinator,
+        breach_children=breach_children,
+        remaining_slots=remaining_slots,
+        completed_breach=completed_breach,
+        recon_only_gap=recon_only_gap,
+    )
+    open_gaps_with_headroom, open_follow_up_surfaces = _check_open_gaps_with_headroom(
+        all_entries=all_entries,
+        remaining_slots=remaining_slots,
+        recon_only_gap=recon_only_gap,
+    )
+    if (
+        not recon_only_gap
+        and not sca_gap
+        and not depth_headroom_gap
+        and not open_gaps_with_headroom
+    ):
         return None
 
     if isinstance(ctx.context, dict):
         ctx.context["_finish_open_coverage_advised_once"] = True
 
-    advisory_bits: list[str] = []
-    if len(open_rows) >= _OPEN_COVERAGE_ADVISORY_MIN_ROWS:
-        preview = [
-            f"{r.get('coverage_id')}: {str(r.get('surface') or '')[:80]}" for r in open_rows[:8]
-        ]
-        advisory_bits.append(
-            f"{len(open_rows)} rows remain in `needs_follow_up`: {'; '.join(preview)}"
-        )
-    if len(coarse_rows) >= 2:
-        c_ids = [str(r.get("coverage_id") or "") for r in coarse_rows[:6]]
-        advisory_bits.append(
-            f"{len(coarse_rows)} coarse multi-route rows ({', '.join(c_ids)}) "
-            "were closed cleanly/reported without per-route breakdown"
-        )
-    if sca_gap:
-        advisory_bits.append(
-            "no dependency/SCA coverage or `create_dependency_report` pass was recorded "
-            "on this white-box scan"
-        )
+    advisory_bits = _build_open_coverage_advisory_bits(
+        completed_breach=completed_breach,
+        recon_only_gap=recon_only_gap,
+        sca_gap=sca_gap,
+        depth_headroom_gap=depth_headroom_gap,
+        missing_core=missing_core,
+        low_turn_children=low_turn_children,
+        open_gaps_with_headroom=open_gaps_with_headroom,
+        open_follow_up_surfaces=open_follow_up_surfaces,
+    )
     return json.dumps(
         {
             "success": False,
             "advisory": True,
-            "open_needs_follow_up_count": len(open_rows),
-            "open_coverage_ids": [str(r.get("coverage_id") or "") for r in open_rows],
-            "coarse_coverage_count": len(coarse_rows),
+            "recon_only_gap": recon_only_gap,
             "sca_gap": sca_gap,
+            "depth_headroom_gap": depth_headroom_gap,
+            "open_gaps_with_headroom": open_gaps_with_headroom,
+            "open_follow_up_surfaces": open_follow_up_surfaces,
+            "untouched_core_families": missing_core,
             "remaining_agent_slots": remaining_slots,
             "error": (
                 "Advisory check before finishing while mission headroom is available "
                 f"({remaining_slots} agent slots remaining{budget_note}): "
                 + " | ".join(advisory_bits)
-                + ". Dispatch a focused Wave-2 class sweep / atomic follow-up worker where gaps "
-                "remain (reusing `update_coverage`), or call `finish_scan` again to conclude "
-                "immediately."
+                + ". Dispatch the missing vulnerability-class or Stage-3 escalation specialist(s) "
+                "from `<delegatable_skills>`, or call `finish_scan` again to conclude after "
+                "reconciling reports and Threat Model."
             ),
         },
         ensure_ascii=False,
     )
+
+
+def _precheck_finish_reconcile(
+    inner: dict[str, Any],
+    ctx: RunContextWrapper[Any],
+    coordinator: AgentCoordinator | None,
+    caller_id: str,
+    report_ids: list[str],
+) -> str | None:
+    if coordinator is not None:
+        running = coordinator.running_children(caller_id)
+        if running:
+            return json.dumps(
+                {
+                    "success": False,
+                    "error": (
+                        f"Cannot finish scan while child agents are active: {running}. "
+                        "Call wait_for_agents(...) until all child agents complete."
+                    ),
+                    "running_children": running,
+                },
+                ensure_ascii=False,
+            )
+
+    seen_ids = inner.get("_last_reports_seen_ids")
+    if (
+        report_ids
+        and (seen_ids is None or seen_ids != report_ids)
+        and not inner.get("_finish_stale_rejected_once")
+    ):
+        if isinstance(ctx.context, dict):
+            ctx.context["_finish_stale_rejected_once"] = True
+        return json.dumps(
+            {
+                "success": False,
+                "error": (
+                    f"New findings were filed since your last list_reports() call "
+                    f"({len(report_ids)} total: {report_ids}). Call list_reports() to "
+                    "reconcile, deduplicate, and finalize your Threat Model and class coverage "
+                    "before calling finish_scan."
+                ),
+                "findings_count": len(report_ids),
+                "report_ids": report_ids,
+            },
+            ensure_ascii=False,
+        )
+
+    unread_notes_err = _check_unread_notes_before_finish(inner, ctx, caller_id)
+    if unread_notes_err is not None:
+        return unread_notes_err
+
+    return _check_open_coverage_advisory(inner, ctx, coordinator)
 
 
 @function_tool
@@ -737,48 +984,11 @@ def finish_scan(ctx: RunContextWrapper[Any], executive_summary: str) -> str:
         )
 
     coordinator = inner.get("coordinator")
-    if coordinator is not None:
-        running = coordinator.running_children(agent_id)
-        if running:
-            return json.dumps(
-                {
-                    "success": False,
-                    "error": (
-                        f"Cannot finish scan while child agents are active: {running}. "
-                        "Call wait_for_agents(...) until all child agents complete."
-                    ),
-                    "running_children": running,
-                },
-                ensure_ascii=False,
-            )
-
     snapshot_meta = _ledger_snapshot_meta(inner)
     report_ids: list[str] = snapshot_meta["report_ids"]
-    seen_ids = inner.get("_last_reports_seen_ids")
-    if (
-        report_ids
-        and (seen_ids is None or seen_ids != report_ids)
-        and not inner.get("_finish_stale_rejected_once")
-    ):
-        if isinstance(ctx.context, dict):
-            ctx.context["_finish_stale_rejected_once"] = True
-        return json.dumps(
-            {
-                "success": False,
-                "error": (
-                    f"New findings were filed since your last list_reports() call "
-                    f"({len(report_ids)} total: {report_ids}). Call list_reports() and "
-                    "unfiltered list_coverage() to reconcile before calling finish_scan."
-                ),
-                "findings_count": len(report_ids),
-                "report_ids": report_ids,
-            },
-            ensure_ascii=False,
-        )
-
-    advisory_err = _check_open_coverage_advisory(inner, ctx, coordinator)
-    if advisory_err is not None:
-        return advisory_err
+    blocker_err = _precheck_finish_reconcile(inner, ctx, coordinator, agent_id, report_ids)
+    if blocker_err is not None:
+        return blocker_err
 
     if isinstance(ctx.context, dict):
         ctx.context["_executive_summary"] = clean_summary

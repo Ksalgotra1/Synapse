@@ -13,6 +13,8 @@
   "HomepageLocation": "about:blank",
   "MetricsReportingEnabled": false,
   "NetworkPredictionOptions": 2,
+  "PasswordLeakDetectionEnabled": false,
+  "PasswordManagerEnabled": false,
   "RestoreOnStartup": 4,
   "RestoreOnStartupURLs": ["about:blank"],
   "SafeBrowsingProtectionLevel": 0,

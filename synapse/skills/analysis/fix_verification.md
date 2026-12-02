@@ -344,7 +344,7 @@ Invoke submit_gate_verdict(decision="approve"|"withhold", diff_sha256=..., reaso
 
 ## What Disqualifies a Fix
 
-- It closes your specific payload but not the input class.
+- It closes your specific payload or uses a fragile single-value denylist (`req.body.role === 'admin'`, `"../" in path`) rather than enforcing the strict allowlist, canonical server-side value, or null/type-safe removal of untrusted input across the whole input class.
 - It sanitizes at the wrong layer — after the value was already used, or
   in a helper that other callers bypass.
 - It relies on a caller passing the right flag, or on a config the
@@ -392,8 +392,9 @@ Withhold and explain when:
   refuses only the attacker (see "What the Fix Asks of Others"). Do **not**
   withhold or revert edits to an empty diff because `README.md`/docs call
   an exploit mode intentional, or because tests/hooks/tutorials asserted the
-  vulnerable behavior (e.g., training challenges testing XSS/SQLi); update
-  exploit-asserting tests and preserve genuine user flows.
+  vulnerable behavior; cleanly update exploit-asserting tests to assert the
+  secure behavior, preserve genuine user flows, and **execute those tests
+  live** under `kind="test"` before requesting review.
 - The fix is only safe if a statement about a system outside the
   repository is true and you have no source for it.
 - You could not establish that the vulnerable path is real in the

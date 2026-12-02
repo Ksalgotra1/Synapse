@@ -21,7 +21,6 @@ class CreateMissionRequest(BaseModel):
     """Request payload for ``POST /api/missions``."""
 
     targets: list[str] = Field(..., min_length=1)
-    scan_mode: Literal["quick", "standard", "deep"] = "standard"
     instruction: str | None = None
     role: RoleType = "CORE"
     single_agent: bool = False
@@ -66,7 +65,7 @@ class MissionSummaryResponse(BaseModel):
     mission_id: str
     run_dir: str
     status: str
-    scan_mode: str = "standard"
+    scan_mode: str = "default"
     created_at: str | None = None
     updated_at: str | None = None
     findings_count: int = 0

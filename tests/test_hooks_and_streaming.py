@@ -963,9 +963,10 @@ async def test_wakeup_telemetry_pause_isolation_and_finish_scan_coverage_advisor
         "| budget $0.30/$10.00 (3.0% used)"
     ) in active_wake
     assert (
-        "Coverage Ledger (3): reported=0, ruled_out=0, no_issue_found=0, needs_follow_up=3"
+        "Coverage Ledger (3): reported=0, ruled_out=0, no_issue_found=0"
         in active_wake
     )
+    assert "Open needs_follow_up sample:" not in active_wake
     assert "finish_scan" not in active_wake  # never urge finish_scan while children run
 
     stalled_wake = AgentCoordinator.format_wakeup_prompt(
@@ -989,6 +990,20 @@ async def test_wakeup_telemetry_pause_isolation_and_finish_scan_coverage_advisor
     )
     assert "breach-02-bbb idle 120s" in stalled_wake
 
+    # Spawn a recon child so recon_only_gap triggers (needs_follow_up rows alone no longer block).
+    from synapse.core.agents import AgentNode
+
+    coord._nodes["breach-recon"] = AgentNode(
+        agent_id="breach-recon",
+        name="recon",
+        role="BREACH",
+        parent_id="core-root",
+        depth=1,
+        task="Recon",
+        skills=[],
+        status="completed",
+    )
+
     # Pause policy must NEVER leak budget numbers into telemetry, wakeups, or finish_scan advisory.
     pause_ctrl = MissionBudgetController(max_budget_usd=10.0, budget_policy="pause")
     coord_pause = AgentCoordinator(
@@ -1000,6 +1015,16 @@ async def test_wakeup_telemetry_pause_isolation_and_finish_scan_coverage_advisor
         budget_controller=pause_ctrl,
         max_agents=10,
         max_concurrency=4,
+    )
+    coord_pause._nodes["breach-recon"] = AgentNode(
+        agent_id="breach-recon",
+        name="recon",
+        role="BREACH",
+        parent_id="core-root",
+        depth=1,
+        task="Recon",
+        skills=[],
+        status="completed",
     )
     assert "budget" not in coord_pause.mission_telemetry()
     pause_wake = AgentCoordinator.format_wakeup_prompt(
@@ -1035,7 +1060,7 @@ async def test_wakeup_telemetry_pause_isolation_and_finish_scan_coverage_advisor
     assert adv_pause["advisory"] is True
     assert "budget $" not in adv_pause["error"]
 
-    # Stop policy: 1st finish_scan with >=3 open rows & <70% budget advises once; 2nd always passes.
+    # Stop policy: 1st finish_scan after only recon child & <70% budget advises once; 2nd passes.
     stop_ctx_map: dict[str, Any] = {
         "agent_id": "core-root",
         "role": "CORE",
@@ -1057,7 +1082,7 @@ async def test_wakeup_telemetry_pause_isolation_and_finish_scan_coverage_advisor
     )
     assert fin_1["success"] is False
     assert fin_1["advisory"] is True
-    assert fin_1["open_needs_follow_up_count"] == 3
+    assert fin_1["recon_only_gap"] is True
     assert "budget $0.30/$10.00" in fin_1["error"]
 
     fin_2 = json.loads(
@@ -1095,4 +1120,322 @@ async def test_wakeup_telemetry_pause_isolation_and_finish_scan_coverage_advisor
         )
     )
     assert fin_high["success"] is True
+    root_sess.close()
+
+
+async def test_enriched_wakeup_unread_notes_and_depth_headroom_advisory(
+    tmp_path: Path,
+) -> None:
+    from synapse.core.agents import AgentNode
+    from synapse.core.execution import _PERSISTENT_TOOL_CTX_KEYS
+    from synapse.tools.blackboard import NotesStore, list_notes
+
+    assert "_last_notes_seen_ids" in _PERSISTENT_TOOL_CTX_KEYS
+    assert "_finish_unread_notes_rejected_once" in _PERSISTENT_TOOL_CTX_KEYS
+
+    run_dir = tmp_path / "run_enriched_advisory"
+    notes_store = NotesStore(run_dir)
+    notes_store.create(
+        title="Attack-Surface Map",
+        content="Endpoints mapped",
+        category="environment",
+        tags=["recon"],
+        agent_id="breach-1",
+        agent_name="surface-recon",
+        role="BREACH",
+    )
+
+    ledger = TokenCostLedger(LlmSettings(input_cost_per_mtok=2.0))
+    ledger.record(model="gpt-5", input_tokens=150_000)  # $0.30 / $10.00 (3.0%)
+    stop_ctrl = MissionBudgetController(max_budget_usd=10.0, budget_policy="stop")
+
+    coord = AgentCoordinator(
+        run_id="r-depth",
+        run_dir=run_dir,
+        settings=Settings(),
+        notes_store=notes_store,
+        ledger=ledger,
+        budget_controller=stop_ctrl,
+        has_web_target=True,
+        max_agents=35,
+        max_concurrency=6,
+    )
+    root_sess = create_agent_session(run_dir, "core-root")
+    coord.register_root(
+        agent_id="core-root", name="Core", role="CORE", task="Root", session=root_sess
+    )
+    coord._nodes["breach-1"] = AgentNode(
+        agent_id="breach-1",
+        name="surface-recon",
+        role="BREACH",
+        parent_id="core-root",
+        depth=1,
+        task="Recon",
+        skills=["reconnaissance/web_surface_discovery"],
+        status="completed",
+        turns_used=19,
+        max_turns=100,
+    )
+    coord._nodes["breach-2"] = AgentNode(
+        agent_id="breach-2",
+        name="sqli-hunter",
+        role="BREACH",
+        parent_id="core-root",
+        depth=1,
+        task="SQLi",
+        skills=["vulnerabilities/sql_injection"],
+        status="completed",
+        turns_used=18,
+        max_turns=100,
+    )
+    coord._nodes["breach-3"] = AgentNode(
+        agent_id="breach-3",
+        name="auth-hunter",
+        role="BREACH",
+        parent_id="core-root",
+        depth=1,
+        task="Auth",
+        skills=["vulnerabilities/authentication_jwt"],
+        status="completed",
+        turns_used=15,
+        max_turns=100,
+    )
+
+    telemetry = coord.mission_telemetry()
+    wake_msg = AgentCoordinator.format_wakeup_prompt(
+        {
+            "timed_out": False,
+            "messages": [],
+            "agents": [],
+            "telemetry": telemetry,
+        }
+    )
+    assert "Shared Notes (1):" in wake_msg
+    assert "Vulnerability Skills Assessed (2):" in wake_msg
+    assert "Low-Turn Completed Children (<25% turns):" in wake_msg
+    assert "sqli-hunter (18/100)" in wake_msg
+
+    # Pause policy redaction still hides budget figures when enriched telemetry runs.
+    pause_ctrl = MissionBudgetController(max_budget_usd=10.0, budget_policy="pause")
+    coord_pause = AgentCoordinator(
+        run_id="r-pause-depth",
+        run_dir=run_dir,
+        settings=Settings(),
+        notes_store=notes_store,
+        ledger=ledger,
+        budget_controller=pause_ctrl,
+        has_web_target=True,
+        max_agents=35,
+    )
+    pause_wake = AgentCoordinator.format_wakeup_prompt(
+        {
+            "timed_out": False,
+            "messages": [],
+            "agents": [],
+            "telemetry": coord_pause.mission_telemetry(),
+        }
+    )
+    assert "budget $" not in pause_wake
+
+    # 1. Unread-notes guard fires once when child note was never read via list_notes().
+    ctx_map: dict[str, Any] = {
+        "agent_id": "core-root",
+        "role": "CORE",
+        "coordinator": coord,
+        "notes_store": notes_store,
+        "budget_controller": stop_ctrl,
+        "ledger": ledger,
+    }
+    res_unread = json.loads(
+        await finish_scan.on_invoke_tool(
+            ToolContext(
+                context=ctx_map,
+                tool_name="finish_scan",
+                tool_call_id="c_unread",
+                tool_arguments='{"executive_summary": "Done"}',
+            ),
+            '{"executive_summary": "Done"}',
+        )
+    )
+    assert res_unread["success"] is False
+    assert len(res_unread["unread_notes"]) == 1
+
+    # Reading list_notes() populates _last_notes_seen_ids cleanly.
+    await list_notes.on_invoke_tool(
+        ToolContext(
+            context=ctx_map,
+            tool_name="list_notes",
+            tool_call_id="c_ln",
+            tool_arguments="{}",
+        ),
+        "{}",
+    )
+    assert len(ctx_map["_last_notes_seen_ids"]) == 1
+
+    # 2. Next finish_scan hits depth_headroom_gap advisory (single-shot).
+    res_depth = json.loads(
+        await finish_scan.on_invoke_tool(
+            ToolContext(
+                context=ctx_map,
+                tool_name="finish_scan",
+                tool_call_id="c_depth",
+                tool_arguments='{"executive_summary": "Done"}',
+            ),
+            '{"executive_summary": "Done"}',
+        )
+    )
+    assert res_depth["success"] is False
+    assert res_depth["advisory"] is True
+    assert res_depth["depth_headroom_gap"] is True
+    assert "mass_assignment" in res_depth["untouched_core_families"]
+
+    # 3. Calling finish_scan again always succeeds (single-shot guarantee).
+    res_pass = json.loads(
+        await finish_scan.on_invoke_tool(
+            ToolContext(
+                context=ctx_map,
+                tool_name="finish_scan",
+                tool_call_id="c_pass",
+                tool_arguments='{"executive_summary": "Done after review"}',
+            ),
+            '{"executive_summary": "Done after review"}',
+        )
+    )
+    assert res_pass["success"] is True
+
+    # Verify pause budget redaction on depth_headroom_gap as well.
+    coord_pause._nodes = dict(coord._nodes)
+    pause_ctx: dict[str, Any] = {
+        "agent_id": "core-root",
+        "role": "CORE",
+        "coordinator": coord_pause,
+        "notes_store": notes_store,
+        "budget_controller": pause_ctrl,
+        "ledger": ledger,
+        "_last_notes_seen_ids": list(ctx_map["_last_notes_seen_ids"]),
+    }
+    res_pause_depth = json.loads(
+        await finish_scan.on_invoke_tool(
+            ToolContext(
+                context=pause_ctx,
+                tool_name="finish_scan",
+                tool_call_id="c_pause_depth",
+                tool_arguments='{"executive_summary": "Done"}',
+            ),
+            '{"executive_summary": "Done"}',
+        )
+    )
+    assert res_pause_depth["depth_headroom_gap"] is True
+    assert "budget $" not in res_pause_depth["error"]
+
+    # Verify open_gaps_with_headroom fires once when >=12 slots remain & >=2 needs_follow_up rows
+    # exist (even when >8 children have completed so depth_headroom_gap no longer triggers).
+    cov_open = CoverageStore(tmp_path / "run_open_gaps")
+    for idx in range(2):
+        cov_open.record(
+            surface=f"/api/follow_up_{idx}",
+            outcome="needs_follow_up",
+            evidence="Interrupted workflow",
+            category="business_logic",
+            agent_id="breach-1",
+            agent_name="logic-hunter",
+            role="BREACH",
+        )
+    coord_open = AgentCoordinator(
+        run_id="r-open-gaps",
+        run_dir=tmp_path / "run_open_gaps",
+        settings=Settings(),
+        coverage_store=cov_open,
+        ledger=ledger,
+        budget_controller=stop_ctrl,
+        has_web_target=False,
+        max_agents=35,
+    )
+    coord_open.register_root(
+        agent_id="core-root", name="Core", role="CORE", task="Root", session=root_sess
+    )
+    for idx in range(10):
+        cid = f"breach-done-{idx}"
+        coord_open._nodes[cid] = AgentNode(
+            agent_id=cid,
+            name=f"hunter-{idx}",
+            role="BREACH",
+            parent_id="core-root",
+            depth=1,
+            task="Test",
+            skills=["vulnerabilities/idor"],
+            status="completed",
+            turns_used=30,
+            max_turns=100,
+        )
+    open_ctx: dict[str, Any] = {
+        "agent_id": "core-root",
+        "role": "CORE",
+        "coordinator": coord_open,
+        "coverage_store": cov_open,
+        "budget_controller": stop_ctrl,
+        "ledger": ledger,
+    }
+    res_open_1 = json.loads(
+        await finish_scan.on_invoke_tool(
+            ToolContext(
+                context=open_ctx,
+                tool_name="finish_scan",
+                tool_call_id="c_open_1",
+                tool_arguments='{"executive_summary": "Done"}',
+            ),
+            '{"executive_summary": "Done"}',
+        )
+    )
+    assert res_open_1["success"] is False
+    assert res_open_1["advisory"] is True
+    assert res_open_1["open_gaps_with_headroom"] is True
+    assert res_open_1["open_follow_up_surfaces"] == ["/api/follow_up_0", "/api/follow_up_1"]
+
+    res_open_2 = json.loads(
+        await finish_scan.on_invoke_tool(
+            ToolContext(
+                context=open_ctx,
+                tool_name="finish_scan",
+                tool_call_id="c_open_2",
+                tool_arguments='{"executive_summary": "Final summary"}',
+            ),
+            '{"executive_summary": "Final summary"}',
+        )
+    )
+    assert res_open_2["success"] is True
+
+    # Pause budget redaction also holds for open_gaps_with_headroom.
+    coord_open_pause = AgentCoordinator(
+        run_id="r-open-pause",
+        run_dir=tmp_path / "run_open_gaps",
+        settings=Settings(),
+        coverage_store=cov_open,
+        ledger=ledger,
+        budget_controller=pause_ctrl,
+        has_web_target=False,
+        max_agents=35,
+    )
+    coord_open_pause._nodes = dict(coord_open._nodes)
+    open_pause_ctx: dict[str, Any] = {
+        "agent_id": "core-root",
+        "role": "CORE",
+        "coordinator": coord_open_pause,
+        "coverage_store": cov_open,
+        "budget_controller": pause_ctrl,
+        "ledger": ledger,
+    }
+    res_open_pause = json.loads(
+        await finish_scan.on_invoke_tool(
+            ToolContext(
+                context=open_pause_ctx,
+                tool_name="finish_scan",
+                tool_call_id="c_open_pause",
+                tool_arguments='{"executive_summary": "Done"}',
+            ),
+            '{"executive_summary": "Done"}',
+        )
+    )
+    assert res_open_pause["open_gaps_with_headroom"] is True
+    assert "budget $" not in res_open_pause["error"]
     root_sess.close()

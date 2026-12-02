@@ -521,6 +521,10 @@ def list_notes(
         category=clean_optional(category),
         search=clean_optional(search),
     )
+    if isinstance(ctx.context, dict):
+        seen = {str(x) for x in (ctx.context.get("_last_notes_seen_ids") or ()) if x}
+        seen.update(str(n.get("note_id") or "") for n in notes if n.get("note_id"))
+        ctx.context["_last_notes_seen_ids"] = sorted(seen)
     return json.dumps({"success": True, "count": len(notes), "notes": notes}, ensure_ascii=False)
 
 

@@ -9,8 +9,7 @@ Use this skill on white-box / repository scans to make sure a repository pinning
 **known-vulnerable dependency** is actually reported as a finding, instead of being
 discovered and then silently dropped because it cannot be dynamically exploited.
 
-Known-CVE dependency findings are a first-class deliverable. Report each one with
-the dedicated `create_dependency_report` tool.
+Known-CVE dependency findings are a first-class deliverable. For **every proven reachable High or Critical dependency CVE** (and any medium CVE with concrete reachability), **you MUST call `create_dependency_report(...)`** before finishing — never leave confirmed CVEs only in team notes or `agent_finish` prose.
 
 ## Why this skill exists
 

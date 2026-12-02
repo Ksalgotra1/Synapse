@@ -132,7 +132,8 @@ async def test_synapse_docker_sandbox_client_preserves_entrypoint_and_caps(
     assert kwargs["command"] == ["tail", "-f", "/dev/null"]
     assert kwargs["cap_drop"] == ["ALL"]
     assert "no-new-privileges:true" in kwargs["security_opt"]
-    assert kwargs["pids_limit"] == 512
+    assert kwargs["pids_limit"] == 2048
+    assert kwargs["shm_size"] == "512m"
     assert kwargs["extra_hosts"]["host.docker.internal"] == "host-gateway"
     assert kwargs["labels"]["synapse-run-id"] == "run-42"
     assert kwargs["log_config"].config["max-size"] == "50m"
@@ -220,7 +221,8 @@ async def test_open_mode_still_drops_caps_and_deferred_runtime_updates(
     assert open_kwargs is not None
     assert open_kwargs["cap_drop"] == ["ALL"]
     assert "no-new-privileges:true" in open_kwargs["security_opt"]
-    assert open_kwargs["pids_limit"] == 512
+    assert open_kwargs["pids_limit"] == 2048
+    assert open_kwargs["shm_size"] == "512m"
 
     raw_client = SynapseDockerSandboxClient(fake_docker)
     raw_client.synapse_network_policy = "scoped"
@@ -230,7 +232,8 @@ async def test_open_mode_still_drops_caps_and_deferred_runtime_updates(
     assert raw_kwargs is not None
     assert raw_kwargs["cap_drop"] == ["ALL"]
     assert "no-new-privileges:true" in raw_kwargs["security_opt"]
-    assert raw_kwargs["pids_limit"] == 512
+    assert raw_kwargs["pids_limit"] == 2048
+    assert raw_kwargs["shm_size"] == "512m"
     assert raw_kwargs["cap_add"] == ["NET_ADMIN", "NET_RAW"]
 
     cfg = Settings(runtime=RuntimeSettings(exclude_paths=["/admin"], max_rps=3.5))

@@ -73,7 +73,7 @@ RUN apt-get update && \
     wget curl git vim nano unzip tar \
     apt-transport-https ca-certificates gnupg lsb-release \
     software-properties-common \
-    gcc libc6-dev \
+    gcc g++ make pkg-config libc6-dev libnode-dev \
     python3 python3-pip python3-venv python3-setuptools \
     net-tools dnsutils whois \
     file xxd \
@@ -145,6 +145,7 @@ RUN npm install -g retire@latest && \
     npm install -g tsx@latest && \
     npm install -g @ast-grep/cli@latest && \
     npm install -g tree-sitter-cli@latest && \
+    npm install -g node-gyp@latest && \
     npm install -g agent-browser@0.26.0 && \
     npm cache clean --force && \
     ln -sf ast-grep /home/pentester/.npm-global/lib/node_modules/@ast-grep/cli/sg && \
@@ -441,7 +442,36 @@ RUN set -eux; \
     mkdir -p /opt/uv-python; \
     uv python install 3.11 3.12; \
     chmod -R a+rX /opt/uv-python; \
+    PY312_BIN="$(find /opt/uv-python -maxdepth 3 -path '*3.12*' -name python3.12 -type f | head -n 1)"; \
+    test -n "${PY312_BIN}"; \
+    ln -sf "${PY312_BIN}" /usr/local/bin/python3-gyp; \
+    /usr/local/bin/python3-gyp --version; \
+    if [ ! -e /usr/include/node ] && [ -d /usr/include/nodejs ]; then \
+        ln -sfn /usr/include/nodejs /usr/include/node; \
+    fi; \
+    mkdir -p /tmp/gyp-smoke/src; \
+    printf '%s\n' \
+        '{"targets":[{"target_name":"smoke","sources":["src/smoke.cc"]}]}' \
+        > /tmp/gyp-smoke/binding.gyp; \
+    printf '%s\n' \
+        '#include <node.h>' \
+        'namespace {' \
+        'void Ping(const v8::FunctionCallbackInfo<v8::Value>& args) {' \
+        '  args.GetReturnValue().Set(v8::String::NewFromUtf8Literal(args.GetIsolate(), "ok"));' \
+        '}' \
+        'void Init(v8::Local<v8::Object> exports) {' \
+        '  NODE_SET_METHOD(exports, "ping", Ping);' \
+        '}' \
+        'NODE_MODULE(NODE_GYP_MODULE_NAME, Init)' \
+        '}' \
+        > /tmp/gyp-smoke/src/smoke.cc; \
+    (cd /tmp/gyp-smoke && /home/pentester/.npm-global/bin/node-gyp rebuild --nodedir=/usr --python=/usr/local/bin/python3-gyp); \
+    node -e "const m = require('/tmp/gyp-smoke/build/Release/smoke.node'); if (m.ping() !== 'ok') process.exit(1);"; \
+    rm -rf /tmp/gyp-smoke; \
     uv python list --only-installed
+ENV npm_config_nodedir=/usr
+ENV npm_config_node_gyp=/home/pentester/.npm-global/lib/node_modules/node-gyp/bin/node-gyp.js
+ENV npm_config_python=/usr/local/bin/python3-gyp
 RUN printf '%s\n' \
         '#!/bin/sh' \
         'if [ -n "${SYNAPSE_EXCLUDED_PATHS_JSON:-}" ]; then' \
@@ -499,6 +529,9 @@ RUN set -eux; \
         'export TRIVY_SKIP_VERSION_CHECK=true' \
         'export TRIVY_DISABLE_TELEMETRY=true' \
         'export UV_PYTHON_INSTALL_DIR=/opt/uv-python' \
+        'export npm_config_nodedir=/usr' \
+        'export npm_config_node_gyp=/home/pentester/.npm-global/lib/node_modules/node-gyp/bin/node-gyp.js' \
+        'export npm_config_python=/usr/local/bin/python3-gyp' \
         > /etc/profile.d/proxy.sh; \
     printf '%s\n' \
         'http_proxy=http://127.0.0.1:48080' \
@@ -514,6 +547,9 @@ RUN set -eux; \
         'TRIVY_SKIP_VERSION_CHECK=true' \
         'TRIVY_DISABLE_TELEMETRY=true' \
         'UV_PYTHON_INSTALL_DIR=/opt/uv-python' \
+        'npm_config_nodedir=/usr' \
+        'npm_config_node_gyp=/home/pentester/.npm-global/lib/node_modules/node-gyp/bin/node-gyp.js' \
+        'npm_config_python=/usr/local/bin/python3-gyp' \
         > /etc/environment; \
     printf '%s\n' \
         'use_proxy=yes' \
@@ -551,7 +587,7 @@ RUN set -eux; \
     mkdir -p /etc/chromium.d; \
     printf '%s\n' \
         '# Suppress Chromium background component-updater and Gaia profile calls in sandbox' \
-        'export CHROMIUM_FLAGS="$CHROMIUM_FLAGS --disable-component-update --disable-component-extensions-with-background-pages --disable-extensions --component-updater=url-source=http://127.0.0.1:1/update --gaia-url=http://127.0.0.1:1 --disable-features=AutofillServerCommunication,OptimizationHints,OptimizationGuideModelDownloading,MediaRouter,NetworkTimeServiceQuerying,CertificateTransparencyComponentUpdater,Translate"' \
+        'export CHROMIUM_FLAGS="$CHROMIUM_FLAGS --disable-dev-shm-usage --disable-component-update --disable-component-extensions-with-background-pages --disable-extensions --component-updater=url-source=http://127.0.0.1:1/update --gaia-url=http://127.0.0.1:1 --disable-features=AutofillServerCommunication,OptimizationHints,OptimizationGuideModelDownloading,MediaRouter,NetworkTimeServiceQuerying,CertificateTransparencyComponentUpdater,Translate,PasswordLeakDetection"' \
         > /etc/chromium.d/synapse-offline; \
     chmod 0644 /etc/chromium.d/synapse-offline; \
     sh -n /etc/chromium.d/synapse-offline

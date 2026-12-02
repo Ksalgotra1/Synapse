@@ -314,7 +314,7 @@ class MissionManager:
             event_bus=bus,
             ledger=ledger,
             status="starting",
-            scan_mode=req.scan_mode,
+            scan_mode="default",
             role=role,
             model_name=(req.model or cfg.llm.model_for_role(role)),
             targets=prepared.scope_targets,
@@ -396,7 +396,7 @@ class MissionManager:
                 instruction=req.instruction,
                 role=role,
                 single_agent=req.single_agent,
-                scan_mode=req.scan_mode,
+                scan_mode="default",
                 skills=skills,
                 is_whitebox=prepared.is_whitebox,
                 is_diff_scoped=prepared.is_diff_scoped,
@@ -610,7 +610,10 @@ class MissionManager:
             mission_id=mission_id,
             run_dir=str(run_dir),
             status=str(meta.get("status") or "completed"),
-            scan_mode=str(meta.get("scan_mode") or "standard"),
+            scan_mode="default"
+            if str(meta.get("scan_mode") or "").strip().lower()
+            in ("", "quick", "standard", "deep", "default")
+            else str(meta["scan_mode"]),
             created_at=meta.get("created_at"),
             updated_at=meta.get("updated_at"),
             findings_count=findings_count,

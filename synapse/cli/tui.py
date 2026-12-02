@@ -183,7 +183,7 @@ class LiveScanConfig:
     run_id: str
     role: RoleType = "CORE"
     single_agent: bool = False
-    scan_mode: str = "standard"
+    scan_mode: str = "default"
     skills: list[str] = field(default_factory=list)
     instruction: str | None = None
     model: str | None = None

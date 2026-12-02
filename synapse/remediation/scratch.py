@@ -177,7 +177,7 @@ sys.stdout.write("\\n".join(entries))
 
 _LINK_DEPS_AND_EXCLUDE_SCRIPT = """
 import json, os, sys
-scratch_dir, workspace_dir, shared_deps_dir, candidates_json = sys.argv[1:5]
+scratch_dir, _workspace_dir, shared_deps_dir, candidates_json = sys.argv[1:5]
 candidates = json.loads(candidates_json)
 os.makedirs(shared_deps_dir, exist_ok=True)
 linked = []
@@ -185,12 +185,10 @@ for rel in candidates:
     dst = os.path.join(scratch_dir, rel)
     if os.path.lexists(dst):
         continue
-    ws_src = os.path.join(workspace_dir, rel)
+    # Only link container-native dependencies from shared_deps_dir; never link host
+    # /workspace deps whose native binaries/permissions may differ across OS/bind mounts.
     shared_src = os.path.join(shared_deps_dir, rel)
-    if os.path.isdir(ws_src):
-        os.symlink(ws_src, dst)
-        linked.append(rel)
-    elif os.path.isdir(shared_src):
+    if os.path.isdir(shared_src):
         os.symlink(shared_src, dst)
         linked.append(rel)
 

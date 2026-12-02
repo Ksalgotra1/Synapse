@@ -136,7 +136,7 @@ Verify listening sockets cleanly (`ss -lntp`) and prune `/tmp/target-venv` or se
 When a white-box application compiles slowly (TypeScript/Next.js/Go/JVM) or emits readiness banners asynchronously inside a TTY session, avoid arbitrary multi-turn polling by pairing structured port checks cleanly:
 
 ```bash
-# Quick port-readiness wait loop (up to 15s, 0.5s steps) before triggering smoke curls
+# Port-readiness wait loop (up to 15s, 0.5s steps) before triggering smoke curls
 for i in $(seq 1 30); do
   if ss -ltn | grep -q ':8000 '; then
     echo "Service listening on :8000 after ${i} checks"
