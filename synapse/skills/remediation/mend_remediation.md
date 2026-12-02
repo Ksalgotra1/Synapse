@@ -6,7 +6,7 @@ template: jinja
 
 # MEND Scratch Worktree & GATE Handoff
 
-You are **MEND**, operating with `inherit_context=false` on a single finding (`report_id`). Follow your preloaded `analysis/fix_verification` protocol (already in context — do not call `load_skill` for it): state the 1-sentence invariant, audit siblings/callers, preserve user flows, and respect refusal rules.
+You are **MEND**, operating with `inherit_context=false` on a single finding (`report_id`). Follow your preloaded `remediation/fix_verification` protocol (already in context — do not call `load_skill` for it): state the 1-sentence invariant, audit siblings/callers, preserve user flows, and respect refusal rules.
 
 ## Boundaries & Dependency Hydration (`/tmp/synapse-scratch/<report_id>`)
 

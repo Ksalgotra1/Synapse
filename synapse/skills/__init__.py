@@ -45,8 +45,8 @@ ALLOWED_SKILL_CATEGORIES_BY_ROLE: dict[RoleType, frozenset[str]] = {
             "root",
         }
     ),
-    "MEND": frozenset({"analysis", "frameworks", "tooling"}),
-    "GATE": frozenset({"analysis"}),
+    "MEND": frozenset({"analysis", "frameworks", "remediation", "tooling"}),
+    "GATE": frozenset({"analysis", "remediation"}),
 }
 
 _SKILL_NAME_ALIASES: dict[str, str] = {
@@ -97,6 +97,9 @@ _SKILL_NAME_ALIASES: dict[str, str] = {
     "reconnaissance/surface_discovery": "reconnaissance/web_surface_discovery",
     "endpoint_enumeration": "reconnaissance/web_surface_discovery",
     "reconnaissance/endpoint_enumeration": "reconnaissance/web_surface_discovery",
+    "analysis/fix_verification": "remediation/fix_verification",
+    "analysis/gate_review": "remediation/gate_review",
+    "analysis/mend_remediation": "remediation/mend_remediation",
 }
 
 _EXTRA_SKILL_DIRS: list[Path] = []
@@ -371,9 +374,7 @@ def render_delegatable_skills_catalog_xml(
     ]
     for category in sorted(by_cat):
         lines.append(f"## {category}")
-        for entry in by_cat[category]:
-            short_desc = entry.description.split(". Use ", 1)[0].strip()
-            lines.append(f"- `{entry.name}`: {short_desc}")
+        lines.extend(f"- `{entry.name}`: {entry.description.strip()}" for entry in by_cat[category])
     lines.append("</delegatable_skills>")
     return "\n".join(lines)
 

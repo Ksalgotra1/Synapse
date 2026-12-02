@@ -1028,3 +1028,234 @@ async def test_cvss_zero_and_http_evidence_cap_actionable_warnings(tmp_path: Pat
     )
     assert res_nonzero["severity"] == "low"
     assert not any("C:N/I:N/A:N" in w for w in res_nonzero["warnings"])
+
+
+@pytest.mark.asyncio
+async def test_phase3_dedupe_evidence_archival_non_http_cap_and_list_reports(
+    tmp_path: Path,
+) -> None:
+    from synapse.tools.reporting import list_reports
+
+    # 1. Deterministic dedupe handles query params, GraphQL ops, HTTP methods, and versions.
+    existing = [
+        {
+            "report_id": "vuln-0001",
+            "report_type": "vulnerability",
+            "cwe": "CWE-862",
+            "target": "http://127.0.0.1:8080",
+            "endpoint": "/api/admin?action=export",
+            "method": "GET",
+            "code_locations": [{"file": "app/admin.py", "start_line": 12}],
+        },
+        {
+            "report_id": "vuln-0002",
+            "report_type": "vulnerability",
+            "cwe": "CWE-639",
+            "target": "http://127.0.0.1:8080",
+            "endpoint": "/graphql",
+            "method": "POST",
+            "poc_description": '{"operationName": "GetUserOrders"}',
+            "code_locations": [{"file": "app/gql.py", "start_line": 30}],
+        },
+        {
+            "report_id": "vuln-0003",
+            "report_type": "dependency",
+            "cve": "CVE-2024-1111",
+            "package_name": "urllib3",
+            "installed_version": "1.26.4",
+            "manifest_path": "requirements.txt",
+        },
+    ]
+    assert check_deterministic_duplicate(
+        {
+            "report_type": "vulnerability",
+            "cwe": "CWE-862",
+            "target": "http://127.0.0.1:8080",
+            "endpoint": "/api/admin?action=delete",
+            "method": "GET",
+            "code_locations": [{"file": "app/admin.py", "start_line": 12}],
+        },
+        existing,
+    ).is_duplicate is False
+    assert check_deterministic_duplicate(
+        {
+            "report_type": "vulnerability",
+            "cwe": "CWE-862",
+            "target": "http://127.0.0.1:8080",
+            "endpoint": "/api/admin?action=export",
+            "method": "POST",
+            "code_locations": [{"file": "app/admin.py", "start_line": 12}],
+        },
+        existing,
+    ).is_duplicate is False
+    assert check_deterministic_duplicate(
+        {
+            "report_type": "vulnerability",
+            "cwe": "CWE-639",
+            "target": "http://127.0.0.1:8080",
+            "endpoint": "/graphql",
+            "method": "POST",
+            "poc_description": '{"operationName": "DeleteUserOrder"}',
+            "code_locations": [{"file": "app/gql.py", "start_line": 30}],
+        },
+        existing,
+    ).is_duplicate is False
+    assert check_deterministic_duplicate(
+        {
+            "report_type": "dependency",
+            "cve": "CVE-2024-1111",
+            "package_name": "urllib3",
+            "installed_version": "1.26.5",
+            "manifest_path": "requirements.txt",
+        },
+        existing,
+    ).is_duplicate is False
+
+    # 2. Caido evidence inspection rejects blocked/empty/502 exchanges and archives valid evidence.
+    class _EvidenceGraphQL:
+        async def query(self, _q: str, variables: dict[str, Any]) -> dict[str, Any]:
+            rid = str(variables.get("id") or "")
+            if rid == "10":
+                return {
+                    "request": {
+                        "id": "10",
+                        "host": "target.local",
+                        "port": 8080,
+                        "method": "GET",
+                        "path": "/api/secret",
+                        "query": "",
+                        "isTls": False,
+                        "raw": "GET /api/secret HTTP/1.1\r\nHost: target.local\r\n\r\n",
+                        "response": {
+                            "statusCode": 200,
+                            "raw": (
+                                "HTTP/1.1 200 OK\r\n"
+                                'Content-Type: application/json\r\n\r\n{"ok":true}'
+                            ),
+                        },
+                    }
+                }
+            if rid == "11":
+                return {
+                    "request": {
+                        "id": "11",
+                        "response": {
+                            "statusCode": 403,
+                            "raw": (
+                                "HTTP/1.1 403 Forbidden\r\n"
+                                "X-Synapse-Egress: blocked\r\n\r\nblocked"
+                            ),
+                        },
+                    }
+                }
+            if rid == "12":
+                return {"request": {"id": "12", "response": None}}
+            if rid == "13":
+                return {
+                    "request": {
+                        "id": "13",
+                        "response": {
+                            "statusCode": 502,
+                            "raw": (
+                                "HTTP/1.1 502 Bad Gateway\r\n"
+                                "X-Synapse-Egress: upstream-error\r\n\r\nerr"
+                            ),
+                        },
+                    }
+                }
+            return {"request": None}
+
+    class _EvidenceCaido:
+        graphql = _EvidenceGraphQL()
+
+    state = ReportState(tmp_path / "run_p3", run_id="run-p3")
+    ev_ctx = ToolContext(
+        context={
+            "run_dir": str(tmp_path / "run_p3"),
+            "run_id": "run-p3",
+            "agent_id": "b1",
+            "agent_name": "BREACH-P3",
+            "role": "BREACH",
+            "report_state": state,
+            "caido_client": _EvidenceCaido(),
+            "disable_dedupe": True,
+        },
+        tool_name="create_vulnerability_report",
+        tool_call_id="c-p3",
+        tool_arguments="{}",
+    )
+    base_finding = {
+        "title": "Unauthenticated secret endpoint",
+        "description": "GET /api/secret exposes config",
+        "impact": "Reads internal secret",
+        "target": "http://target.local:8080",
+        "technical_analysis": "No auth middleware",
+        "poc_description": "curl http://target.local:8080/api/secret",
+        "poc_script_code": "curl http://target.local:8080/api/secret",
+        "remediation_steps": "Require auth",
+        "cvss_breakdown": {
+            "attack_vector": "N",
+            "attack_complexity": "L",
+            "privileges_required": "N",
+            "user_interaction": "N",
+            "scope": "U",
+            "confidentiality": "H",
+            "integrity": "N",
+            "availability": "N",
+        },
+        "counterevidence": "Tested unauthenticated control and authenticated session.",
+        "confidence": "high",
+        "confidence_rationale": "Captured live HTTP 200 JSON.",
+        "severity_change_conditions": "N/A",
+        "cwe": "CWE-862",
+        "endpoint": "/api/secret",
+        "method": "GET",
+        "code_locations": [{"file": "app/routes.py", "start_line": 44}],
+    }
+    for bad_id, keyword in ((11, "blocked"), (12, "no captured HTTP response"), (13, "502")):
+        bad = json.loads(
+            await create_vulnerability_report.on_invoke_tool(
+                ev_ctx, json.dumps({**base_finding, "http_exchange_ids": [bad_id]})
+            )
+        )
+        assert bad["success"] is False
+        assert keyword in bad["error"]
+
+    good = json.loads(
+        await create_vulnerability_report.on_invoke_tool(
+            ev_ctx, json.dumps({**base_finding, "http_exchange_ids": [10]})
+        )
+    )
+    assert good["success"] is True
+    archived_file = state.run_dir / "evidence" / "exchange-10.json"
+    assert archived_file.is_file()
+    assert json.loads(archived_file.read_text(encoding="utf-8"))["status_code"] == 200
+
+    # 3. Non-HTTP protocol finding keeps high confidence without Caido IDs.
+    grpc_res = json.loads(
+        await create_vulnerability_report.on_invoke_tool(
+            ev_ctx,
+            json.dumps(
+                {
+                    **base_finding,
+                    "title": "gRPC metadata auth bypass",
+                    "target": "grpc://127.0.0.1:50051",
+                    "endpoint": "/pkg.AdminService/GetSecret",
+                    "method": "GRPC",
+                    "http_exchange_ids": None,
+                }
+            ),
+        )
+    )
+    assert grpc_res["success"] is True
+    assert not grpc_res["warnings"]
+
+    # 4. list_reports includes enriched fields.
+    listed = json.loads(await list_reports.on_invoke_tool(ev_ctx, "{}"))
+    assert listed["count"] == 2
+    first = listed["reports"][0]
+    assert first["cwe"] == "CWE-862"
+    assert first["method"] == "GET"
+    assert first["confidence"] == "high"
+    assert first["http_exchange_ids"] == [10]
+    assert first["primary_location"] == "app/routes.py:44"

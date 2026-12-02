@@ -881,8 +881,8 @@ _PERSISTENT_TOOL_CTX_KEYS: tuple[str, ...] = (
     "_last_reports_seen_ids",
     "_finish_stale_rejected_once",
     "_last_notes_seen_ids",
-    "_finish_unread_notes_rejected_once",
-    "_finish_open_coverage_advised_once",
+    "_finish_unread_notes_watermark",
+    "_finish_gap_watermark",
     "_mend_pr_missing_bounced_once",
     "_executive_summary",
 )

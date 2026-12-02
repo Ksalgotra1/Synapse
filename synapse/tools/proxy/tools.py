@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import dataclasses
 import functools
 import json
 import logging
 import re
 import time
+from collections.abc import Mapping
 from dataclasses import is_dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Literal
@@ -79,7 +81,132 @@ async def _call[T](client: Client, fn: Callable[[Client], Awaitable[T]]) -> T:
 
 
 _REQUEST_EXISTS_QUERY = "query RequestExists($id: ID!) { request(id: $id) { id } }"
+_REQUEST_EVIDENCE_QUERY = (
+    "query InspectRequestEvidence($id: ID!) { "
+    "request(id: $id) { id host port method path query isTls raw response { statusCode raw } } }"
+)
 _REQUEST_EXISTS_ATTEMPTS = 2
+_MAX_ARCHIVE_RAW_CHARS = 16_384
+
+
+def _decode_raw_bytes(raw_val: Any) -> bytes:
+    if raw_val is None:
+        return b""
+    if isinstance(raw_val, bytes | bytearray):
+        return bytes(raw_val)
+    if isinstance(raw_val, str):
+        if (
+            raw_val.startswith(
+                ("HTTP/", "GET ", "POST ", "PUT ", "PATCH ", "DELETE ", "OPTIONS ", "HEAD ")
+            )
+            or "\r\n" in raw_val
+            or "\n" in raw_val
+        ):
+            return raw_val.encode("utf-8", errors="replace")
+        try:
+            return base64.b64decode(raw_val, validate=True)
+        except Exception:  # noqa: BLE001
+            return raw_val.encode("utf-8", errors="replace")
+    return str(raw_val).encode("utf-8", errors="replace")
+
+
+async def _fetch_request_evidence(client: Client, request_id: str) -> dict[str, Any] | None:
+    data = await client.graphql.query(_REQUEST_EVIDENCE_QUERY, {"id": request_id})
+    return dict(data) if isinstance(data, Mapping) else None
+
+
+def _extract_egress_header(parsed_resp: Mapping[str, Any] | None) -> str:
+    if not parsed_resp or not isinstance(parsed_resp.get("headers"), Mapping):
+        return ""
+    for hk, hv in parsed_resp["headers"].items():
+        if str(hk).lower() == "x-synapse-egress":
+            return str(hv).strip().lower()
+    return ""
+
+
+async def _query_request_with_retries(client: Client, request_id: str) -> dict[str, Any] | None:
+    for attempt in range(1, _REQUEST_EXISTS_ATTEMPTS + 1):
+        try:
+            return await _call(
+                client,
+                functools.partial(_fetch_request_evidence, request_id=request_id),
+            )
+        except Exception:
+            if attempt == _REQUEST_EXISTS_ATTEMPTS:
+                raise
+    return None
+
+
+def _evaluate_request_evidence_node(
+    request_id: str,
+    req_node: Mapping[str, Any],
+) -> tuple[bool, dict[str, Any] | None, str | None]:
+    if "response" not in req_node:
+        return True, None, None
+    resp_node = req_node.get("response")
+    if resp_node is None:
+        return False, None, (
+            "has no captured HTTP response in Caido (request failed or never completed)"
+        )
+
+    resp_map = resp_node if isinstance(resp_node, Mapping) else {}
+    status_code = resp_map.get("statusCode")
+    raw_resp_bytes = _decode_raw_bytes(resp_map.get("raw"))
+    parsed_resp = caido_api.parse_raw_response(raw_resp_bytes) if raw_resp_bytes else None
+    egress_hdr = _extract_egress_header(parsed_resp)
+    if egress_hdr == "blocked":
+        return False, None, "was blocked by SYNAPSE egress policy (X-Synapse-Egress: blocked)"
+    if status_code == 502 and egress_hdr == "upstream-error":
+        return False, None, (
+            "is a synthetic Caido/egress 502 upstream error, not a target response"
+        )
+
+    req_raw_text = _decode_raw_bytes(req_node.get("raw")).decode("utf-8", errors="replace")
+    resp_raw_text = raw_resp_bytes.decode("utf-8", errors="replace")
+    record = {
+        "request_id": str(req_node.get("id") or request_id),
+        "host": req_node.get("host"),
+        "port": req_node.get("port"),
+        "method": req_node.get("method"),
+        "path": req_node.get("path"),
+        "query": req_node.get("query"),
+        "is_tls": req_node.get("isTls"),
+        "status_code": status_code,
+        "request_raw": req_raw_text[:_MAX_ARCHIVE_RAW_CHARS],
+        "response_raw": resp_raw_text[:_MAX_ARCHIVE_RAW_CHARS],
+    }
+    return True, record, None
+
+
+async def inspect_request_evidence(
+    ctx: RunContextWrapper[Any],
+    request_ids: list[str],
+) -> tuple[set[str], list[dict[str, Any]], dict[str, str]]:
+    """Verify request IDs exist, reject blocked/empty/502 exchanges, and build archival payloads."""
+    if not request_ids:
+        return set(), [], {}
+
+    client = await _ctx_client(ctx)
+    if client is None:
+        raise RuntimeError("Caido client is not available")
+
+    found: set[str] = set()
+    archived: list[dict[str, Any]] = []
+    rejected: dict[str, str] = {}
+    for request_id in request_ids:
+        data = await _query_request_with_retries(client, request_id)
+        req_node = data.get("request") if isinstance(data, Mapping) else None
+        if not isinstance(req_node, Mapping):
+            continue
+        ok, record, reason = _evaluate_request_evidence_node(request_id, req_node)
+        if reason is not None:
+            rejected[request_id] = reason
+            continue
+        if ok:
+            found.add(request_id)
+            if record is not None:
+                archived.append(record)
+    return found, archived, rejected
 
 
 async def _request_exists(client: Client, request_id: str) -> bool:
@@ -636,6 +763,13 @@ async def scope_rules(
     except Exception as exc:  # noqa: BLE001
         return _err("scope_rules", exc)
 
+
+READONLY_PROXY_TOOLS = [
+    list_requests,
+    view_request,
+    list_sitemap,
+    view_sitemap_entry,
+]
 
 PROXY_TOOLS = [
     list_requests,

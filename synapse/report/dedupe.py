@@ -9,7 +9,7 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
-from urllib.parse import urlparse
+from urllib.parse import parse_qsl, urlencode, urlparse
 
 import litellm
 
@@ -68,13 +68,67 @@ class DedupeVerdict:
     warning: str | None = None
 
 
-def _normalized_endpoint_path(endpoint: object) -> str:
+_DISCRIMINATING_QUERY_KEYS = frozenset(
+    {"action", "op", "operation", "operationname", "type", "cmd", "mode", "method", "query"}
+)
+_GRAPHQL_OP_RE = re.compile(
+    r"(?:operationName[\"']?\s*[:=]\s*[\"']?([A-Za-z_][A-Za-z0-9_]*)"
+    r"|(?:query|mutation|subscription)\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:\(|\{))"
+)
+
+
+def _extract_graphql_op(*texts: object) -> str:
+    for text in texts:
+        raw = str(text or "")
+        if not raw:
+            continue
+        match = _GRAPHQL_OP_RE.search(raw)
+        if match is not None:
+            op = match.group(1) or match.group(2) or ""
+            if op:
+                return op
+    return ""
+
+
+def _normalized_endpoint_path(
+    endpoint: object,
+    *,
+    poc_description: object = None,
+    technical_analysis: object = None,
+) -> str:
     raw = str(endpoint or "").strip()
     if not raw:
         return ""
     if raw.startswith(("http://", "https://")):
-        return (urlparse(raw).path or "/").rstrip("/") or "/"
-    return raw.split("?", 1)[0].rstrip("/") or "/"
+        parsed = urlparse(raw)
+        base_path = (parsed.path or "/").rstrip("/") or "/"
+        query_str = parsed.query
+    else:
+        path_part, _, query_str = raw.partition("?")
+        base_path = path_part.rstrip("/") or "/"
+
+    disc_pairs = sorted(
+        (k.lower(), v)
+        for k, v in parse_qsl(query_str, keep_blank_values=False)
+        if k.lower() in _DISCRIMINATING_QUERY_KEYS and v.strip()
+    )
+    normalized = f"{base_path}?{urlencode(disc_pairs)}" if disc_pairs else base_path
+
+    if "graphql" in base_path.lower() and not any(
+        k in {"op", "operation", "operationname"} for k, _ in disc_pairs
+    ):
+        gql_op = _extract_graphql_op(raw, poc_description, technical_analysis)
+        if gql_op:
+            normalized = f"{normalized}#op={gql_op}"
+    return normalized
+
+
+def _normalized_target(target: object) -> str:
+    return str(target or "").strip().rstrip("/").lower()
+
+
+def _normalized_method(method: object) -> str:
+    return str(method or "").strip().upper()
 
 
 def _primary_location_key(finding: Mapping[str, Any]) -> tuple[str, int] | None:
@@ -97,41 +151,63 @@ def check_deterministic_duplicate(
     """Detect exact structural duplicates for dependency CVEs and identical bug coordinates."""
     report_type = str(candidate.get("report_type") or "vulnerability")
     if report_type == "dependency":
-        cand_key = (
+        cand_base = (
             str(candidate.get("cve") or "").strip().upper(),
             str(candidate.get("package_name") or "").strip().lower(),
             str(candidate.get("manifest_path") or "").strip().lstrip("./"),
         )
-        if all(cand_key):
+        cand_ver = str(candidate.get("installed_version") or "").strip().lower()
+        if all(cand_base):
             for item in existing:
                 if item.get("report_type") != "dependency":
                     continue
-                item_key = (
+                item_base = (
                     str(item.get("cve") or "").strip().upper(),
                     str(item.get("package_name") or "").strip().lower(),
                     str(item.get("manifest_path") or "").strip().lstrip("./"),
                 )
-                if cand_key == item_key:
+                item_ver = str(item.get("installed_version") or "").strip().lower()
+                if cand_base == item_base and cand_ver == item_ver:
                     return DedupeVerdict(
                         is_duplicate=True,
                         duplicate_of=str(item.get("report_id") or ""),
                         confidence=1.0,
-                        reason=f"Exact dependency CVE match {cand_key[0]} in {cand_key[2]}",
+                        reason=f"Exact dependency CVE match {cand_base[0]} in {cand_base[2]}",
                         method="deterministic",
                     )
         return DedupeVerdict(is_duplicate=False)
 
     cand_cwe = str(candidate.get("cwe") or "").strip().upper()
-    cand_ep = _normalized_endpoint_path(candidate.get("endpoint"))
+    cand_ep = _normalized_endpoint_path(
+        candidate.get("endpoint"),
+        poc_description=candidate.get("poc_description"),
+        technical_analysis=candidate.get("technical_analysis"),
+    )
     cand_loc = _primary_location_key(candidate)
+    cand_target = _normalized_target(candidate.get("target"))
+    cand_method = _normalized_method(candidate.get("method"))
     if cand_cwe and cand_loc is not None:
         for item in existing:
             if item.get("report_type") == "dependency":
                 continue
             item_cwe = str(item.get("cwe") or "").strip().upper()
-            item_ep = _normalized_endpoint_path(item.get("endpoint"))
+            item_ep = _normalized_endpoint_path(
+                item.get("endpoint"),
+                poc_description=item.get("poc_description"),
+                technical_analysis=item.get("technical_analysis"),
+            )
             item_loc = _primary_location_key(item)
-            if item_cwe == cand_cwe and item_ep == cand_ep and item_loc == cand_loc:
+            item_target = _normalized_target(item.get("target"))
+            item_method = _normalized_method(item.get("method"))
+            target_match = (not cand_target or not item_target or cand_target == item_target)
+            method_match = (not cand_method or not item_method or cand_method == item_method)
+            if (
+                item_cwe == cand_cwe
+                and item_ep == cand_ep
+                and item_loc == cand_loc
+                and target_match
+                and method_match
+            ):
                 return DedupeVerdict(
                     is_duplicate=True,
                     duplicate_of=str(item.get("report_id") or ""),
@@ -146,19 +222,25 @@ def check_deterministic_duplicate(
 
 
 def _compact_finding_summary(item: Mapping[str, Any]) -> dict[str, Any]:
-    locs = [
-        f"{loc.get('file')}:{loc.get('start_line')}"
-        for loc in (item.get("code_locations") or [])[:3]
-        if isinstance(loc, Mapping)
-    ]
+    locs: list[str] = []
+    for loc in (item.get("code_locations") or [])[:3]:
+        if not isinstance(loc, Mapping):
+            continue
+        coord = f"{loc.get('file')}:{loc.get('start_line')}"
+        snippet = str(loc.get("snippet") or "").strip()
+        if snippet:
+            coord = f"{coord} | {snippet[:160]}"
+        locs.append(coord)
     return {
         "report_id": item.get("report_id"),
         "title": item.get("title"),
         "cwe": item.get("cwe"),
+        "target": item.get("target"),
         "endpoint": item.get("endpoint"),
         "method": item.get("method"),
         "code_locations": locs,
-        "description": str(item.get("description") or "")[:350],
+        "description": str(item.get("description") or "")[:800],
+        "poc_description": str(item.get("poc_description") or "")[:500],
     }
 
 

@@ -884,7 +884,7 @@ async def test_wakeup_telemetry_pause_isolation_and_finish_scan_coverage_advisor
     from synapse.core.execution import _PERSISTENT_TOOL_CTX_KEYS
     from synapse.tools.agents_graph import wait_for_agents
 
-    assert "_finish_open_coverage_advised_once" in _PERSISTENT_TOOL_CTX_KEYS
+    assert "_finish_gap_watermark" in _PERSISTENT_TOOL_CTX_KEYS
     wait_props = wait_for_agents.params_json_schema["properties"]
     assert wait_props["timeout_seconds"]["default"] == 300
 
@@ -1131,7 +1131,7 @@ async def test_enriched_wakeup_unread_notes_and_depth_headroom_advisory(
     from synapse.tools.blackboard import NotesStore, list_notes
 
     assert "_last_notes_seen_ids" in _PERSISTENT_TOOL_CTX_KEYS
-    assert "_finish_unread_notes_rejected_once" in _PERSISTENT_TOOL_CTX_KEYS
+    assert "_finish_unread_notes_watermark" in _PERSISTENT_TOOL_CTX_KEYS
 
     run_dir = tmp_path / "run_enriched_advisory"
     notes_store = NotesStore(run_dir)
@@ -1272,7 +1272,7 @@ async def test_enriched_wakeup_unread_notes_and_depth_headroom_advisory(
     )
     assert len(ctx_map["_last_notes_seen_ids"]) == 1
 
-    # 2. Next finish_scan hits depth_headroom_gap advisory (single-shot).
+    # 2. Next finish_scan hits target-agnostic reconciliation_gap advisory (premature children).
     res_depth = json.loads(
         await finish_scan.on_invoke_tool(
             ToolContext(
@@ -1286,10 +1286,10 @@ async def test_enriched_wakeup_unread_notes_and_depth_headroom_advisory(
     )
     assert res_depth["success"] is False
     assert res_depth["advisory"] is True
-    assert res_depth["depth_headroom_gap"] is True
-    assert "mass_assignment" in res_depth["untouched_core_families"]
+    assert res_depth["reconciliation_gap"] is True
+    assert any("sqli-hunter (18/100)" in c for c in res_depth["premature_children"])
 
-    # 3. Calling finish_scan again always succeeds (single-shot guarantee).
+    # 3. Calling finish_scan again with unchanged watermark succeeds cleanly.
     res_pass = json.loads(
         await finish_scan.on_invoke_tool(
             ToolContext(
@@ -1303,7 +1303,31 @@ async def test_enriched_wakeup_unread_notes_and_depth_headroom_advisory(
     )
     assert res_pass["success"] is True
 
-    # Verify pause budget redaction on depth_headroom_gap as well.
+    # 4. Watermark re-arms cleanly if a new sibling note is added for Wave 2.
+    notes_store.create(
+        title="Wave 2 Admin Pivot",
+        content="Discovered /internal/admin token",
+        category="pivot",
+        tags=["admin"],
+        agent_id="breach-2",
+        agent_name="sqli-hunter",
+        role="BREACH",
+    )
+    res_rearmed = json.loads(
+        await finish_scan.on_invoke_tool(
+            ToolContext(
+                context=ctx_map,
+                tool_name="finish_scan",
+                tool_call_id="c_rearm",
+                tool_arguments='{"executive_summary": "Attempt before wave 2 read"}',
+            ),
+            '{"executive_summary": "Attempt before wave 2 read"}',
+        )
+    )
+    assert res_rearmed["success"] is False
+    assert len(res_rearmed["unread_notes"]) == 1
+
+    # Verify pause budget redaction on reconciliation_gap as well.
     coord_pause._nodes = dict(coord._nodes)
     pause_ctx: dict[str, Any] = {
         "agent_id": "core-root",
@@ -1312,7 +1336,7 @@ async def test_enriched_wakeup_unread_notes_and_depth_headroom_advisory(
         "notes_store": notes_store,
         "budget_controller": pause_ctrl,
         "ledger": ledger,
-        "_last_notes_seen_ids": list(ctx_map["_last_notes_seen_ids"]),
+        "_last_notes_seen_ids": [n["note_id"] for n in notes_store.list_notes()],
     }
     res_pause_depth = json.loads(
         await finish_scan.on_invoke_tool(
@@ -1325,7 +1349,7 @@ async def test_enriched_wakeup_unread_notes_and_depth_headroom_advisory(
             '{"executive_summary": "Done"}',
         )
     )
-    assert res_pause_depth["depth_headroom_gap"] is True
+    assert res_pause_depth["reconciliation_gap"] is True
     assert "budget $" not in res_pause_depth["error"]
 
     # Verify open_gaps_with_headroom fires once when >=12 slots remain & >=2 needs_follow_up rows

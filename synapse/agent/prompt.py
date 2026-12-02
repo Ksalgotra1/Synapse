@@ -176,22 +176,49 @@ def _safe_load_from_catalog(
     )
 
 
+_LIVE_TARGET_TYPES = frozenset({"web_application", "ip_address", "domain", "url"})
+_CODE_TARGET_TYPES = frozenset({"local_code", "repository", "git_repo"})
+_CLOUD_TARGET_TYPES = frozenset({"cloud", "aws", "gcp", "azure", "kubernetes", "infrastructure"})
+
+
+def classify_target_archetypes(
+    targets: Sequence[Mapping[str, Any]] | None,
+    *,
+    is_whitebox: bool | None = None,
+) -> dict[str, bool]:
+    """Classify target descriptors into structural archetypes without stack heuristics."""
+    items = list(targets or ())
+    has_live = any(
+        str(t.get("type") or "").strip().lower() in _LIVE_TARGET_TYPES
+        or str(t.get("original") or "").strip().lower().startswith(("http://", "https://"))
+        for t in items
+    )
+    has_code = (
+        any(str(t.get("type") or "").strip().lower() in _CODE_TARGET_TYPES for t in items)
+        if is_whitebox is None
+        else bool(is_whitebox)
+    )
+    has_cloud = any(
+        str(t.get("type") or "").strip().lower() in _CLOUD_TARGET_TYPES
+        for t in items
+    )
+    return {
+        "web_api": has_live,
+        "cli_library": has_code and not has_live and not has_cloud,
+        "cloud_iac": has_cloud,
+        "whitebox": has_code,
+        "hybrid": has_live and has_code,
+    }
+
+
 def classify_target_modes(
     targets: Sequence[Mapping[str, Any]] | None,
     *,
     is_whitebox: bool | None = None,
 ) -> tuple[bool, bool]:
     """Return ``(has_web_target, is_hybrid_mode)`` inferred from target descriptors."""
-    items = list(targets or ())
-    has_live = any(
-        str(t.get("type") or "").strip() in ("web_application", "ip_address") for t in items
-    )
-    has_code = (
-        any(str(t.get("type") or "").strip() in ("local_code", "repository") for t in items)
-        if is_whitebox is None
-        else bool(is_whitebox)
-    )
-    return (has_live or not has_code), (has_live and has_code)
+    modes = classify_target_archetypes(targets, is_whitebox=is_whitebox)
+    return (modes["web_api"] or not modes["whitebox"]), modes["hybrid"]
 
 
 def _default_shared_skill_names(
@@ -208,7 +235,6 @@ def _default_shared_skill_names(
     if role == "CORE":
         names.extend(
             [
-                "scan_modes/default",
                 "coordination/root_agent",
                 "analysis/severity_calibration",
             ]
@@ -218,24 +244,22 @@ def _default_shared_skill_names(
         if is_whitebox:
             names.append("coordination/source_aware_whitebox")
     elif role == "BREACH":
-        names.append("scan_modes/default")
+        names.extend(["scan_modes/default", "analysis/severity_calibration"])
         if is_diff_scoped:
             names.append("scan_modes/diff")
-        if is_whitebox:
-            names.append("coordination/source_aware_whitebox")
     elif role == "MEND":
         names.extend(
             [
-                "analysis/fix_verification",
-                "analysis/mend_remediation",
+                "remediation/fix_verification",
+                "remediation/mend_remediation",
                 "tooling/python",
             ]
         )
     elif role == "GATE":
         names.extend(
             [
-                "analysis/fix_verification",
-                "analysis/gate_review",
+                "remediation/fix_verification",
+                "remediation/gate_review",
             ]
         )
     return names
@@ -459,6 +483,7 @@ def render_scope_prompt(
 __all__ = [
     "PROMPTS_DIR",
     "ToolCapabilityFlags",
+    "classify_target_archetypes",
     "classify_target_modes",
     "render_scope_prompt",
     "render_system_prompt",

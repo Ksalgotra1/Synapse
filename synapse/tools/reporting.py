@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -13,7 +14,7 @@ from pydantic import BaseModel
 
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Sequence
 
     from agents.tool_context import ToolContext
 
@@ -24,8 +25,9 @@ from synapse.report.state import (
     normalize_repo_relative_path,
     validate_code_locations,
 )
+from synapse.report.writer import atomic_write_json
 from synapse.tools.nullish import clean_optional
-from synapse.tools.proxy.tools import existing_request_ids
+from synapse.tools.proxy.tools import inspect_request_evidence
 
 
 logger = logging.getLogger(__name__)
@@ -151,36 +153,67 @@ def _has_fix_hunks(locations: list[dict[str, Any]]) -> bool:
     )
 
 
+_NON_HTTP_TARGET_PREFIXES = ("grpc://", "ws://", "wss://", "tcp://", "udp://", "cli://", "ipc://")
+_NON_HTTP_METHODS = frozenset({"GRPC", "WS", "WSS", "CLI", "IPC", "DOM"})
+
+
+def _archive_http_exchanges(run_dir: Path, archived_exchanges: Sequence[dict[str, Any]]) -> None:
+    """Persist verified Caido HTTP evidence copies under ``<run_dir>/evidence/`` (best-effort)."""
+    if not archived_exchanges:
+        return
+    evidence_dir = run_dir / "evidence"
+    for record in archived_exchanges:
+        rid = str(record.get("request_id") or "").strip()
+        if not rid:
+            continue
+        safe_rid = re.sub(r"[^A-Za-z0-9._-]", "_", rid)
+        try:
+            evidence_dir.mkdir(parents=True, exist_ok=True)
+            atomic_write_json(evidence_dir / f"exchange-{safe_rid}.json", dict(record))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Failed to archive Caido evidence exchange %s: %s", safe_rid, exc)
+
+
 async def _verify_http_exchange_ids(
     ctx: RunContextWrapper[Any],
     raw_ids: list[int] | None,
-) -> tuple[list[int], list[str], str | None]:
-    """Validate integer Caido request IDs and check project existence with warning fallback."""
+) -> tuple[list[int], list[str], str | None, list[dict[str, Any]]]:
+    """Validate Caido request IDs, reject blocked/empty/502 exchanges, and capture archival data."""
     if not raw_ids:
-        return [], [], None
+        return [], [], None, []
 
     normalized: list[int] = []
     for item in raw_ids:
         try:
             val = int(item)
         except (TypeError, ValueError):
-            return [], [], f"Invalid non-integer http_exchange_ids entry: {item!r}."
+            return [], [], f"Invalid non-integer http_exchange_ids entry: {item!r}.", []
         if val <= 0:
-            return [], [], f"http_exchange_ids entries must be positive integers (got {val})."
+            return [], [], f"http_exchange_ids entries must be positive integers (got {val}).", []
         if val not in normalized:
             normalized.append(val)
 
     id_strings = [str(val) for val in normalized]
     warnings: list[str] = []
+    archived: list[dict[str, Any]] = []
     err_msg: str | None = None
     try:
-        found = await existing_request_ids(ctx, id_strings)
-        missing = [rid for rid in id_strings if rid not in found]
+        found, archived, rejected = await inspect_request_evidence(ctx, id_strings)
+        errors: list[str] = []
+        if rejected:
+            reasons = "; ".join(f"{rid} {reason}" for rid, reason in rejected.items())
+            errors.append(
+                f"Invalid http_exchange_ids cannot serve as target evidence: {reasons}. "
+                "Verify live target responses via view_request before filing."
+            )
+        missing = [rid for rid in id_strings if rid not in found and rid not in rejected]
         if missing:
-            err_msg = (
+            errors.append(
                 f"Unknown http_exchange_ids not present in active Caido project: {missing}. "
                 "Query list_requests or view_request to verify exact Caido request IDs."
             )
+        if errors:
+            err_msg = " ".join(errors)
     except RuntimeError as exc:
         warnings.append(
             f"Caido verification skipped ({exc}); unverified http_exchange_ids accepted."
@@ -189,7 +222,7 @@ async def _verify_http_exchange_ids(
         logger.warning("Caido exchange ID check failed; degrading to warning: %s", exc)
         warnings.append(f"Caido verification unavailable ({type(exc).__name__}): {exc}")
 
-    return ([] if err_msg else normalized), warnings, err_msg
+    return ([] if err_msg else normalized), warnings, err_msg, ([] if err_msg else archived)
 
 
 def _apply_http_evidence_cap(
@@ -202,10 +235,19 @@ def _apply_http_evidence_cap(
 ) -> tuple[ConfidenceLevel, bool, str | None]:
     clean_ep = clean_optional(endpoint)
     clean_method = clean_optional(method)
-    is_http_surface = bool(
-        clean_ep
-        or clean_method
-        or target.strip().lower().startswith(("http://", "https://"))
+    norm_target = target.strip().lower()
+    norm_ep = (clean_ep or "").strip().lower()
+    norm_method = (clean_method or "").strip().upper()
+    is_non_http = (
+        norm_target.startswith(_NON_HTTP_TARGET_PREFIXES)
+        or norm_ep.startswith(_NON_HTTP_TARGET_PREFIXES)
+        or (
+            not norm_target.startswith(("http://", "https://"))
+            and norm_method in _NON_HTTP_METHODS
+        )
+    )
+    is_http_surface = (not is_non_http) and bool(
+        clean_ep or clean_method or norm_target.startswith(("http://", "https://"))
     )
     if is_http_surface and not verified_ids:
         effective = "medium" if confidence == "high" else confidence
@@ -344,7 +386,9 @@ async def create_vulnerability_report(
             "update_vulnerability_report only after GATE approval."
         )
 
-    verified_ids, warnings, id_error = await _verify_http_exchange_ids(ctx, http_exchange_ids)
+    verified_ids, warnings, id_error, archived_exchanges = await _verify_http_exchange_ids(
+        ctx, http_exchange_ids
+    )
     if id_error:
         return _json_err(id_error)
 
@@ -421,6 +465,7 @@ async def create_vulnerability_report(
             )
 
         stored = state.add_finding(candidate, agent_id=agent_id, agent_name=agent_name, role=role)
+    _archive_http_exchanges(state.run_dir, archived_exchanges)
     return _json_ok(
         duplicate=False,
         report_id=stored["report_id"],
@@ -451,7 +496,7 @@ async def create_dependency_report(
     advisory_url: str | None = None,
     contextual_cvss_breakdown: CvssBreakdown | None = None,
     contextual_cvss_reasoning: str | None = None,
-    code_locations: list[CodeLocationInput] | None = None,
+    code_locations: list[FindingCodeLocationInput] | None = None,
     cwe: str | None = None,
     title: str | None = None,
 ) -> str:
@@ -571,83 +616,88 @@ async def update_vulnerability_report(
 ) -> str:
     """Update an existing report; attaching ``fix_after`` requires GATE approval and check notes."""
     state = _get_report_state(ctx)
-    existing = state.get_finding(report_id.strip())
-    if existing is None:
-        return _json_err(f"Finding {report_id!r} not found.")
-
-    patch: dict[str, Any] = {}
     warnings: list[str] = []
-
-    try:
-        if code_locations is not None:
-            patch["code_locations"] = _validate_update_locations(
-                state=state,
-                report_id=report_id,
-                existing=existing,
-                code_locations=code_locations,
-                fix_verification=fix_verification,
-            )
-        patch.update(
-            _build_text_patch(
-                cwe=cwe,
-                fields=(
-                    ("title", title),
-                    ("description", description),
-                    ("impact", impact),
-                    ("technical_analysis", technical_analysis),
-                    ("poc_description", poc_description),
-                    ("poc_script_code", poc_script_code),
-                    ("remediation_steps", remediation_steps),
-                    ("counterevidence", counterevidence),
-                    ("confidence_rationale", confidence_rationale),
-                    ("severity_change_conditions", severity_change_conditions),
-                    ("endpoint", endpoint),
-                    ("method", method),
-                    ("fix_verification", fix_verification),
-                    ("fix_pr_title", fix_pr_title),
-                    ("fix_pr_body", fix_pr_body),
-                ),
-            )
-        )
-    except (TypeError, ValueError) as exc:
-        return _json_err(str(exc))
-
+    verified_ids: list[int] | None = None
+    archived_exchanges: list[dict[str, Any]] = []
     if http_exchange_ids is not None:
-        verified_ids, id_warnings, id_error = await _verify_http_exchange_ids(
+        verified_ids, id_warnings, id_error, archived_exchanges = await _verify_http_exchange_ids(
             ctx, http_exchange_ids
         )
         if id_error:
             return _json_err(id_error)
         warnings.extend(id_warnings)
-        patch["http_exchange_ids"] = verified_ids
 
-    if cvss_breakdown is not None:
-        score, severity, vector = compute_cvss31(cvss_breakdown)
-        zero_warning = _cvss_zero_warning(score, vector)
-        if zero_warning:
-            warnings.append(zero_warning)
-        patch.update(
-            {
-                "cvss_score": score,
-                "severity": severity,
-                "cvss_vector": vector,
-                "cvss_breakdown": cvss_breakdown.model_dump(),
-            }
+    async with state.filing_lock():
+        existing = state.get_finding(report_id.strip())
+        if existing is None:
+            return _json_err(f"Finding {report_id!r} not found.")
+
+        patch: dict[str, Any] = {}
+        try:
+            if code_locations is not None:
+                patch["code_locations"] = _validate_update_locations(
+                    state=state,
+                    report_id=report_id,
+                    existing=existing,
+                    code_locations=code_locations,
+                    fix_verification=fix_verification,
+                )
+            patch.update(
+                _build_text_patch(
+                    cwe=cwe,
+                    fields=(
+                        ("title", title),
+                        ("description", description),
+                        ("impact", impact),
+                        ("technical_analysis", technical_analysis),
+                        ("poc_description", poc_description),
+                        ("poc_script_code", poc_script_code),
+                        ("remediation_steps", remediation_steps),
+                        ("counterevidence", counterevidence),
+                        ("confidence_rationale", confidence_rationale),
+                        ("severity_change_conditions", severity_change_conditions),
+                        ("endpoint", endpoint),
+                        ("method", method),
+                        ("fix_verification", fix_verification),
+                        ("fix_pr_title", fix_pr_title),
+                        ("fix_pr_body", fix_pr_body),
+                    ),
+                )
+            )
+        except (TypeError, ValueError) as exc:
+            return _json_err(str(exc))
+
+        if verified_ids is not None:
+            patch["http_exchange_ids"] = verified_ids
+
+        if cvss_breakdown is not None:
+            score, severity, vector = compute_cvss31(cvss_breakdown)
+            zero_warning = _cvss_zero_warning(score, vector)
+            if zero_warning:
+                warnings.append(zero_warning)
+            patch.update(
+                {
+                    "cvss_score": score,
+                    "severity": severity,
+                    "cvss_vector": vector,
+                    "cvss_breakdown": cvss_breakdown.model_dump(),
+                }
+            )
+        if confidence is not None:
+            patch["confidence"] = confidence
+
+        _reconcile_update_http_cap(
+            existing=existing,
+            patch=patch,
+            warnings=warnings,
+            inputs=(confidence, http_exchange_ids, endpoint, method),
         )
-    if confidence is not None:
-        patch["confidence"] = confidence
 
-    _reconcile_update_http_cap(
-        existing=existing,
-        patch=patch,
-        warnings=warnings,
-        inputs=(confidence, http_exchange_ids, endpoint, method),
-    )
-
-    agent_id, agent_name, role = _actor_meta(ctx)
-    updated = state.update_finding(
-        report_id.strip(), patch, agent_id=agent_id, agent_name=agent_name, role=role
-    )
+        agent_id, agent_name, role = _actor_meta(ctx)
+        updated = state.update_finding(
+            report_id.strip(), patch, agent_id=agent_id, agent_name=agent_name, role=role
+        )
+    _archive_http_exchanges(state.run_dir, archived_exchanges)
     return _json_ok(
         report_id=updated["report_id"],
         severity=updated["severity"],
@@ -658,7 +708,7 @@ async def update_vulnerability_report(
 
 
 @function_tool
-def delete_vulnerability_report(
+async def delete_vulnerability_report(
     ctx: RunContextWrapper[Any],
     report_id: str,
     reason: str,
@@ -666,18 +716,30 @@ def delete_vulnerability_report(
     """Retract a disproven finding from persisted report artifacts."""
     if not str(reason or "").strip():
         return _json_err("reason is required to delete a report.")
+    state = _get_report_state(ctx)
     agent_id, agent_name, role = _actor_meta(ctx)
     try:
-        removed = _get_report_state(ctx).delete_finding(
-            report_id.strip(),
-            reason.strip(),
-            agent_id=agent_id,
-            agent_name=agent_name,
-            role=role,
-        )
+        async with state.filing_lock():
+            removed = state.delete_finding(
+                report_id.strip(),
+                reason.strip(),
+                agent_id=agent_id,
+                agent_name=agent_name,
+                role=role,
+            )
     except KeyError as exc:
         return _json_err(str(exc))
     return _json_ok(deleted=removed["report_id"], title=removed.get("title"))
+
+
+def _primary_loc_str(item: Mapping[str, Any]) -> str | None:
+    locs = item.get("code_locations") or ()
+    if not locs:
+        return None
+    first = locs[0]
+    if not isinstance(first, Mapping) or not first.get("file"):
+        return None
+    return f"{first.get('file')}:{first.get('start_line')}"
 
 
 @function_tool
@@ -702,7 +764,12 @@ def list_reports(
             "title": item.get("title"),
             "severity": item.get("severity"),
             "cvss_score": item.get("cvss_score"),
+            "cwe": item.get("cwe"),
             "endpoint": item.get("endpoint") or item.get("manifest_path"),
+            "method": item.get("method"),
+            "confidence": item.get("confidence"),
+            "http_exchange_ids": list(item.get("http_exchange_ids") or []),
+            "primary_location": _primary_loc_str(item),
             "gate_approved": bool(item.get("gate_approved")),
         }
         for item in items

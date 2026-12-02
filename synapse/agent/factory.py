@@ -34,7 +34,7 @@ from synapse.skills import RoleType, validate_requested_skills
 from synapse.tools.agents_graph import agent_finish, finish_scan
 from synapse.tools.load_skill import load_skill
 from synapse.tools.output_store import bound_and_store
-from synapse.tools.proxy import PROXY_TOOLS
+from synapse.tools.proxy import PROXY_TOOLS, READONLY_PROXY_TOOLS
 
 
 if TYPE_CHECKING:
@@ -453,7 +453,7 @@ def build_synapse_agent(
     finish_tool: FunctionTool = finish_scan if role == "CORE" else agent_finish
     raw_tools: list[Tool] = [think, finish_tool, load_skill]
     if include_proxy_tools:
-        raw_tools.extend(PROXY_TOOLS)
+        raw_tools.extend(READONLY_PROXY_TOOLS if role == "CORE" else PROXY_TOOLS)
     if extra_tools:
         existing_names = {t.name for t in raw_tools}
         for extra in extra_tools:

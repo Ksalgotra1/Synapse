@@ -12,6 +12,7 @@ from synapse.tools.agents_graph import (
     view_agent_graph,
 )
 from synapse.tools.nullish import clean_optional
+from synapse.tools.proxy import READONLY_PROXY_TOOLS
 from synapse.tools.reporting import (
     REPORTING_TOOLS,
     delete_vulnerability_report,
@@ -115,6 +116,7 @@ def build_mission_tools(
         tools.extend(COVERAGE_TOOLS)
         tools.extend(NOTE_TOOLS)
         tools.extend(TODO_TOOLS)
+        tools.extend(READONLY_PROXY_TOOLS)
         tools.extend(
             [
                 list_reports,
