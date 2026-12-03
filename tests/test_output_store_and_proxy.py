@@ -1287,6 +1287,83 @@ async def test_send_request_vault_principal_overrides_and_masked_guard(
     assert "principal=" in masked_res["error"]
 
 
+async def test_send_request_corrupted_jwt_warning_is_non_blocking_and_selective() -> None:
+    assert "/tmp/*.py" in (proxy_tools.send_request.description or "")
+
+    def _status_handler(request: httpx.Request) -> httpx.Response:
+        auth = request.headers.get("authorization", "")
+        if "force-200" in str(request.url):
+            return httpx.Response(200, json={"ok": True, "auth": auth})
+        return httpx.Response(401, json={"error": "unauthorized"})
+
+    warn_ctx = ToolContext(
+        context={
+            "http_transport": httpx.MockTransport(_status_handler),
+            "caido_client": None,
+        },
+        tool_name="send_request",
+        tool_call_id="c-jwt-warn",
+        tool_arguments="{}",
+    )
+    corrupted_jwt = (
+        "Bearer eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9."
+        + ("a" * 60)
+        + " "
+        + ("b" * 30)
+        + ".sigpart12345"
+    )
+
+    # 1. Explicit corrupted Bearer JWT getting 401 -> non-blocking warning emitted
+    warn_res = json.loads(
+        await proxy_tools.send_request.on_invoke_tool(
+            warn_ctx,
+            json.dumps(
+                {
+                    "url": "http://target.local/api/admin",
+                    "headers": {"Authorization": corrupted_jwt},
+                }
+            ),
+        )
+    )
+    assert warn_res["success"] is True
+    assert warn_res["status_code"] == 401
+    assert "warning" in warn_res
+    assert "principal=" in warn_res["warning"]
+    assert "/tmp/*.py" in warn_res["warning"]
+
+    # 2. Same header getting 200 -> no warning emitted
+    ok_res = json.loads(
+        await proxy_tools.send_request.on_invoke_tool(
+            warn_ctx,
+            json.dumps(
+                {
+                    "url": "http://target.local/api/admin?force-200=1",
+                    "headers": {"Authorization": corrupted_jwt},
+                }
+            ),
+        )
+    )
+    assert ok_res["success"] is True
+    assert ok_res["status_code"] == 200
+    assert "warning" not in ok_res
+
+    # 3. Short intentional auth-header fuzzing payload -> never blocked, no warning
+    fuzz_res = json.loads(
+        await proxy_tools.send_request.on_invoke_tool(
+            warn_ctx,
+            json.dumps(
+                {
+                    "url": "http://target.local/api/admin",
+                    "headers": {"Authorization": "Bearer test fuzz payload"},
+                }
+            ),
+        )
+    )
+    assert fuzz_res["success"] is True
+    assert fuzz_res["status_code"] == 401
+    assert "warning" not in fuzz_res
+
+
 async def test_serialized_caido_call_retries_transport_already_connected() -> None:
     calls = 0
     closed = 0

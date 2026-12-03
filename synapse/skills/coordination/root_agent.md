@@ -50,14 +50,22 @@ Match the verified Stage-1 surface against `<delegatable_skills>` (`vulnerabilit
 Structure every {% if agent_graph_tools %}`create_agent(task=...)` {% endif %}delegation prompt using this **4-Part Delegation Contract**:
 1. **Objective & Escalation Bar:** Name the exact vulnerability family AND the maximum impact expected (e.g., for SQLi: push error/boolean tautologies through UNION/`sqlmap` database extraction; for Auth/JWT: run full signature/algorithm forgery + lifecycle checks; for IDOR/BFLA: full 2-account CRUD matrix across every discovered resource; for XSS: verify both unauthenticated and authenticated UI/stored/secondary views in Chromium).
 2. **Concrete Endpoints, Parameters, Accounts & Boundaries:** Cite the exact endpoints/files/tokens from Stage 1 and explicitly state what stays out of this specialist's lane so siblings do not duplicate work.
-3. **Assigned Skills & Mandatory Offensive Tools:** Require loading any needed manuals and actually invoking the appropriate CLI/automation tools (`sqlmap`, `jwt_tool`, `ffuf`, `agent-browser`, Python `asyncio` bursts) through Caido. Explicitly authorize non-destructive `POST`/`PUT`/`PATCH`/`DELETE` verification on synthetic test accounts/resources (both creation and update flows) rather than issuing blanket read-only restrictions.
+3. **Assigned Skills & Mandatory Offensive Tools:** Require loading any needed manuals and actually invoking the appropriate CLI/automation tools (`sqlmap --technique=BEU`, `jwt_tool -M at`, `ffuf`, `agent-browser`, Python `/tmp/*.py` batch scripts via `caido_api.make_http_client()`) through Caido rather than firing dozens of sequential single-request `send_request` turns. Explicitly authorize non-destructive `POST`/`PUT`/`PATCH`/`DELETE` verification on synthetic test accounts/resources (both creation and update flows) rather than issuing blanket read-only restrictions.
 4. **Deliverables & Exit Criteria:** Explicit persistence rule (use the turn budget to test all assigned vectors and recover from transient errors), {% if notes_tools %}publish new routes/keys/tokens via `create_note(category="pivot")`, {% endif %}check sibling findings to prevent duplicates, file a distinct report for each confirmed broken endpoint/control without silently withholding confirmed primitives, verify negative controls, and finish with a structured evidence debrief listing report IDs, tested-safe controls, and remaining leads.
 
 #### Target Archetype Router & Class Matching
 
 Classify the Stage-1 target archetype before spawning Stage-2 specialists so effort matches real attack surfaces rather than assumptions:
 
-- **Web App / REST / GraphQL / SPA APIs:** Derive candidate `vulnerabilities/*`, `protocols/*`, and `frameworks/*` specialists strictly from observed behaviors — authentication/token mechanisms, database/query sinks, object identifiers and tenant/role boundaries, state-changing request parsers/DTO schemas, path/file/upload handlers, browser DOM/render/redirect sinks, multi-step state machines, concurrency-sensitive writes, outbound fetch/webhook triggers, and dependency manifests (`custom/dependency_cve_scanning`).
+- **Web App / REST / GraphQL / SPA APIs (Structural Surface Matching):** Server-side flaws rarely announce themselves in passive black-box recon; proactively pair Wave-2 specialists to every applicable structural surface observed in Stage 1:
+  - *Auth / Login / Token / Recovery endpoints* → `authentication_jwt` + `sql_injection` (auth-input SQLi/NoSQLi, default/seeded creds, full `jwt_tool` / signing-key checks)
+  - *Registration (`POST`) or Entity Update (`PUT`/`PATCH`) endpoints* → `mass_assignment` across both create and update flows with post-write `GET` + re-auth checks
+  - *User-scoped / multi-entity CRUD collections* → `idor` / `broken_function_level_authorization` (2-account CRUD matrix)
+  - *Query / Search / Filter / Sort / Identifier parameters* → `sql_injection` (plus signal-gated NoSQL/SSTI/XXE/command injection)
+  - *File / Upload / Download / Path parameters* → `path_traversal_lfi_rfi` / `file_upload`
+  - *Browser UI / SPA routes / Redirect parameters / Rich user inputs* → `xss` / `open_redirect` (plus `csrf` where cookie-auth applies)
+  - *Multi-step workflows, pricing/quotas/credits/coupons/approvals, or non-idempotent writes* → `business_logic` / `race_conditions`
+  - *Dependency manifests (white-box / hybrid)* → `custom/dependency_cve_scanning`
 - **CLI, Library, Daemon, Native Binary, or Custom Parser:** Prioritize memory/command/argument handling, unsafe deserialization, archive/path extraction, privilege boundaries (`IPC`/`env`), `analysis/zero_day_hunting` for novel protocol or parser state machines, and `custom/dependency_cve_scanning` when manifests exist.
 - **Cloud, IaC, Kubernetes, or CI/CD Pipelines:** Focus on `cloud/*` (IAM/metadata/trust policies), container/K8s isolation, CI workflow injection (`github_actions`), exposed state/secrets, and artifact supply chains.
 - **LLM, RAG & Agentic Systems:** Prioritize `llm_prompt_injection`, `agentic_system_security`, tool-authorization boundaries, retrieval isolation, and untrusted-output handling.
@@ -69,7 +77,10 @@ Require every specialist to run the **Hypothesis -> Discriminating Probe -> Fals
 
 ### Stage 3 — Iterative Expansion, Depth Escalation & Cross-Class Chaining
 
-Never accept a single shallow Stage-2 wave and call `finish_scan` while agent slots (`max_agents=35`) and budget headroom remain. Whenever children finish, {% if notes_tools %}**always call `list_notes()`** and {% endif %}{% if report_read_tools %}`list_reports()`{% endif %}, inspect child turn counts (`turns_used/max_turns`), and apply this **Pivot-to-Escalation Decision Table**:
+Never accept a single shallow Stage-2 wave and call `finish_scan` while agent slots (`max_agents=35`) and budget headroom remain. Whenever children finish, {% if notes_tools %}**always call `list_notes()`** and {% endif %}{% if report_read_tools %}`list_reports()`{% endif %}, inspect child turn counts (`turns_used/max_turns`), and order Stage-3 dispatches using the **Escalation Priority Tiers** and **Pivot-to-Escalation Decision Table**:
+- **Tier 1 (Privilege Acquisition, Extraction & Interrupted Lanes — dispatch first):** Privileged/admin token or credential pivots; partial SQLi/auth/exposed-key escalations; premature (`<25%` turns) or timeout/transport-aborted high-impact lane retries; any structural Web/API baseline surface omitted in Wave 2.
+- **Tier 2 (Surface Expansion & Authenticated UI):** Newly discovered routes/APIs from notes/scripts, authenticated browser/Stored XSS passes, and unexercised state-changing/account-lifecycle flows.
+- **Tier 3 (Secondary Artifact Audits):** Deeper inspection of static backup/metadata artifacts — dispatch after Tier 1–2 settle unless extracted secrets directly unlock Tier 1 privilege pivots.
 
 | Observed Signal / Pivot After Wave 2 | Mandatory Stage-3 Follow-Up Specialist |
 |---|---|

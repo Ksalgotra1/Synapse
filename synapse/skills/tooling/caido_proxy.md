@@ -83,6 +83,7 @@ Never attach a Caido proxy error `request_id` as vulnerability evidence.
 ## Built-In Agent Proxy Tools Reference
 
 These `@function_tool` wrappers run host-side over the active Caido session:
+- `send_request(url, method="GET", principal=..., ...)` — Send 1-3 targeted spot probes (optionally injecting vault `principal` headers/cookies) to verify an edge case or capture a clean `request_id`; use `/tmp/*.py` (`caido_api.make_http_client()`) for multi-request loops or parameter matrices.
 - `list_requests(httpql_filter=..., first=50, after=..., sort_by="timestamp", sort_order="desc", scope_id=...)` — Query captured HTTP exchanges filtered by HTTPQL with cursor pagination (`end_cursor`).
 - `view_request(request_id, part="request" | "response", search_pattern=..., page=1, page_size=50)` — Line-paginated or regex-searched inspection of raw HTTP request/response bytes.
 - `repeat_request(request_id, modifications={"url": ..., "method": ..., "params": {...}, "headers": {...}, "cookies": {...}, "body": ...})` — Re-serialize a captured HTTP/1.1 request (recomputing `Content-Length` and stripping stale framing headers via `build_raw_request`) and send it through Caido Replay.

@@ -107,6 +107,7 @@ Routine `caido-curl`, `make_http_client()`, and HTTPQL syntax are in `<environme
 - `reconnaissance/web_surface_discovery`, `reconnaissance/js_analysis`, `custom/source_aware_sast`, `analysis/source_aware_discovery`
 
 EXECUTION & CAIDO AUTOMATION:
+- **Script-First Batching & Token Hygiene:** Reserve `send_request(..., principal="<name>")` for 1-3 targeted spot probes or capturing a clean baseline/exploit Caido `request_id`; never copy-paste long JWTs or cookies manually into `headers` across turns. Whenever probing >3 endpoints, parameter payloads, roles/IDs, token mutations, or multi-step transitions, write and run `/tmp/<task>.py` (`caido_api.make_http_client()` or `httpx` authenticating programmatically) or domain CLI tools (`jwt_tool`, `sqlmap`, `ffuf`, `agent-browser`) via `exec_command` — all exchanges persist in Caido automatically for `list_requests` / `view_request` evidence.
 - Write reusable scripts to `/tmp/script.py` and run `/app/.venv/bin/python3 /tmp/script.py` (pre-installs `requests`, `httpx`, `beautifulsoup4`, `lxml`, `pyjwt`, `cryptography`, `hypothesis`, `flask_unsign`, `websockets`, `aiohttp`{% if has_proxy %}, `caido_api`{% endif %}).
 - Non-interactive `exec_command` has no stdin; launch servers/REPLs/debuggers with `exec_command(tty=true)` + `write_stdin`. Automate multi-trial sprays asynchronously in Python{% if has_proxy %} through Caido{% endif %}.
 {% if has_proxy %}

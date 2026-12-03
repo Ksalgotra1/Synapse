@@ -1055,6 +1055,38 @@ def _detect_masked_auth_header(headers: Mapping[str, Any] | None) -> str | None:
     return None
 
 
+def _detect_corrupted_bearer_jwt_warning(
+    headers: Mapping[str, Any] | None,
+    *,
+    principal: str | None,
+    status_code: int,
+) -> str | None:
+    if clean_optional(principal) is not None or status_code not in (401, 403) or not headers:
+        return None
+    for raw_k, raw_v in headers.items():
+        if str(raw_k).strip().lower() != "authorization":
+            continue
+        val_s = str(raw_v or "").strip()
+        parts = val_s.split(None, 1)
+        if len(parts) != 2 or parts[0].lower() != "bearer":
+            return None
+        token = parts[1].strip()
+        if (
+            token.startswith("eyJ")
+            and len(token) > 100
+            and token.count(".") == 2
+            and any(ch.isspace() for ch in token)
+        ):
+            return (
+                "Authorization Bearer JWT appears to contain accidental interior whitespace "
+                "(common when transcribing long tokens manually). Prefer "
+                "send_request(..., principal='<name>') or authenticate programmatically inside a "
+                "/tmp/*.py script instead of copying raw JWTs."
+            )
+        return None
+    return None
+
+
 def _merge_cookie_header(headers: dict[str, str], cookies: Mapping[str, Any]) -> None:
     if not cookies:
         return
@@ -1148,7 +1180,14 @@ async def send_request(
     timeout_seconds: float = 20.0,
     principal: str | None = None,
 ) -> str:
-    """Send an active HTTP probe through Caido (optionally injecting an auth ``principal``)."""
+    """Send a single targeted HTTP probe through Caido (optionally injecting an auth ``principal``).
+
+    Use for 1-3 spot probes or capturing a clean baseline/exploit ``request_id``. For multi-request
+    sweeps, auth matrices, parameter fuzzing, or token forgery (>3 probes), write and execute a
+    ``/tmp/*.py`` script (``caido_api.make_http_client()`` / ``httpx``) or run domain CLI tools
+    via ``exec_command`` so all exchanges route through Caido in one turn without transcribing
+    tokens.
+    """
     norm_method = str(method or "GET").strip().upper() or "GET"
     clean_url = str(url or "").strip()
     parsed = urlsplit(clean_url)
@@ -1225,6 +1264,13 @@ async def send_request(
     }
     if matched_id is not None:
         payload["request_id"] = matched_id
+    jwt_warning = _detect_corrupted_bearer_jwt_warning(
+        headers,
+        principal=principal,
+        status_code=resp.status_code,
+    )
+    if jwt_warning is not None:
+        payload["warning"] = jwt_warning
     serialized = json.dumps(payload, ensure_ascii=False, default=str)
     return await bound_and_store(serialized, max_lines=300, max_bytes=24_576)
 

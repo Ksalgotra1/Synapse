@@ -491,8 +491,10 @@ async def test_load_skill_batch_deduplication_resources_and_role_enforcement() -
     assert "scan_modes/default" in preloaded
     assert "tooling/python" not in preloaded
     assert "analysis/counterevidence" not in preloaded
-    assert "analysis/severity_calibration" in preloaded
+    assert "analysis/severity_calibration" not in preloaded
     assert "coordination/source_aware_whitebox" not in preloaded
+    _, on_demand_sev = load_skill_content("analysis/severity_calibration", "BREACH")
+    assert "CVSS" in on_demand_sev
 
     shared_ctx: dict[str, object] = {"role": "BREACH", "preloaded_skills": preloaded}
 
@@ -1482,7 +1484,7 @@ def test_core_delegatable_catalog_aliases_and_browser_hybrid_preloads() -> None:
     assert "scan_modes/default" in breach_preloaded
     assert "tooling/agent_browser" not in breach_preloaded
     assert "analysis/counterevidence" not in breach_preloaded
-    assert "analysis/severity_calibration" in breach_preloaded
+    assert "analysis/severity_calibration" not in breach_preloaded
     assert "coordination/source_aware_whitebox" not in breach_preloaded
     assert "Combined Mode" in breach_web.instructions
     assert "target.local" in breach_web.instructions
@@ -1764,3 +1766,27 @@ def test_anti_suppression_sqlite_spa_and_safe_mutation_contracts() -> None:
     _, default_body = load_skill_content("scan_modes/default", "BREACH")
     assert 'send_request(..., principal="<name>")' in default_body
     assert "never silently discard a confirmed server-side injection" in default_body
+
+    # General-purpose system intelligence restoration contracts (target-agnostic).
+    assert "Script-First Batching & Token Hygiene" in breach_agent.instructions
+    assert "caido_api.make_http_client()" in breach_agent.instructions
+    assert "Structural Surface Matching" in root_body
+    assert "CLI, Library, Daemon, Native Binary, or Custom Parser" in root_body
+    assert "Cloud, IaC, Kubernetes, or CI/CD Pipelines" in root_body
+    assert "LLM, RAG & Agentic Systems" in root_body
+    assert "Escalation Priority Tiers" in root_body
+
+    sqlmap_text = (SKILLS_ROOT / "tooling" / "sqlmap.md").read_text(encoding="utf-8")
+    assert "--technique=BEU" in sqlmap_text
+
+    jwt_text = (SKILLS_ROOT / "vulnerabilities" / "authentication_jwt.md").read_text(
+        encoding="utf-8"
+    )
+    assert "jwt_tool" in jwt_text
+    assert 'create_note(category="pivot")' in jwt_text
+
+    mass_assign_text = (SKILLS_ROOT / "vulnerabilities" / "mass_assignment.md").read_text(
+        encoding="utf-8"
+    )
+    assert "Dual-Path" in mass_assign_text
+    assert "JWT claim decode" in mass_assign_text

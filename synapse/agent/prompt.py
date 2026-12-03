@@ -263,7 +263,7 @@ def _default_shared_skill_names(
         if is_whitebox:
             names.append("coordination/source_aware_whitebox")
     elif role == "BREACH":
-        names.extend(["scan_modes/default", "analysis/severity_calibration"])
+        names.append("scan_modes/default")
         if is_diff_scoped:
             names.append("scan_modes/diff")
     elif role == "MEND":

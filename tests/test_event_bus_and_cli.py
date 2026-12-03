@@ -231,7 +231,7 @@ async def test_factory_role_and_apply_patch_adaptation(tmp_path) -> None:
     assert control_names == ["think", "agent_finish", "load_skill"]
     preloaded = get_agent_preloaded_skills(responses_agent)
     assert "scan_modes/default" in preloaded
-    assert "analysis/severity_calibration" in preloaded
+    assert "analysis/severity_calibration" not in preloaded
     assert "coordination/source_aware_whitebox" not in preloaded
     assert "tooling/python" not in preloaded
     assert "analysis/counterevidence" not in preloaded

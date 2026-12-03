@@ -148,11 +148,11 @@ SQLi remains one of the most durable and impactful vulnerability classes. Modern
 
 ## Testing Methodology
 
-1. **Identify query shape** - SELECT/INSERT/UPDATE/DELETE, presence of WHERE/ORDER/GROUP/LIMIT/OFFSET
+1. **Identify query shape & primary entrypoints** - Include authentication/login fields (username/email/password/token lookups) alongside search, filter, sort, pagination, and ID parameters across SELECT/INSERT/UPDATE/DELETE clauses
 2. **Determine input influence** - User input in identifiers vs values
 3. **Confirm injection class** - Reflective errors, boolean diffs, timing, or out-of-band callbacks
-4. **Choose quietest oracle** - Prefer error-based or boolean over noisy time-based
-5. **Establish extraction channel** - UNION (if visible), error-based, boolean bit extraction, time-based, or OAST/DNS
+4. **Choose quietest non-blocking oracle** - Prefer error-based, UNION, or boolean (`sqlmap --technique=BEU --threads 3`, or a direct `/tmp/sqli_extract.py` script once query structure is known); reserve time-based (`--technique=T --time-sec 2 --threads 1`) strictly as a last-resort fallback so single-threaded targets stay responsive for siblings
+5. **Establish extraction channel** - UNION (if visible), error-based, boolean bit extraction, time-based fallback, or OAST/DNS
 6. **Pivot to metadata** - version, current user, database name
 7. **Target high-value tables** - auth bypass, role changes, filesystem access if feasible
 

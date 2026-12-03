@@ -86,6 +86,21 @@ sandbox's `HTTP_PROXY` env routes all such traffic through Caido
 automatically, so it shows up in `list_requests` and you can use
 `repeat_request` to replay-and-modify any of it.
 
+## Script-First Batching Pattern
+
+Whenever testing >3 endpoints, parameter payloads, roles/IDs, or token mutations, prefer a single `/tmp/<task>.py` script via `caido_api.make_http_client()` that authenticates programmatically (avoiding manual token transcription errors) and logs compact status/length diffs for follow-up `list_requests` / `view_request` evidence inspection:
+
+```python
+from caido_api import make_http_client
+
+with make_http_client() as client:
+    token_a = client.post("http://target.tld/api/login", json={"email": "a@test", "password": "..."}).json()["token"]
+    headers_a = {"Authorization": f"Bearer {token_a}"}
+    for path in ["/api/orders/1", "/api/orders/2", "/api/profile"]:
+        r = client.get(f"http://target.tld{path}", headers=headers_a)
+        print(f"GET {path} -> {r.status_code} ({len(r.text)}B)")
+```
+
 ## Workflow
 
 For iterative exploit work, put code in a file:

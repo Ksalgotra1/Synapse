@@ -109,12 +109,13 @@ JWT/OIDC failures often enable token forgery, token confusion, cross-service acc
 
 ## Testing Methodology
 
-1. **Inventory issuers/consumers** - Identity providers, API gateways, services, mobile/web clients
-2. **Capture tokens** - Access and ID tokens for multiple roles; note header, claims, signature
-3. **Map verification endpoints** - `/.well-known`, `/jwks.json`
-4. **Build matrix** - Token Type × Audience × Service; attempt cross-use
-5. **Mutate components** - Headers (alg, kid, jku/x5u/jwk), claims (iss/aud/azp/sub/exp), signatures
-6. **Verify enforcement** - What is actually checked vs assumed
+1. **Inventory issuers/consumers & auth entrypoints** - Identity providers, API gateways, login/password-reset/recovery endpoints, mobile/web clients
+2. **Test login & credential boundaries** - Probe login/recovery inputs for SQL/NoSQL injection, default/seeded credentials on discovered roles, account enumeration, and response/header-coupled privilege claims
+3. **Capture tokens** - Access and ID tokens for multiple roles; note header, claims, signature
+4. **Map verification endpoints** - `/.well-known`, `/jwks.json`, public key/PEM endpoints
+5. **Build matrix** - Token Type × Audience × Service; attempt cross-use
+6. **Run automated token battery** - Execute `jwt_tool -t <url> -rh "Authorization: Bearer <token>" -M at` or a batched `/tmp/jwt_battery.py` script (`pyjwt` + `caido_api.make_http_client()`), explicitly testing `alg=none`, asymmetric-to-HMAC (`RS256 -> HS256`) with any exposed public key/JWKS, weak secrets, and claim edits
+7. **Verify enforcement & pivot** - What is actually checked vs assumed; immediately call `register_principal` + `create_note(category="pivot")` whenever elevated access succeeds
 
 ## Validation
 
@@ -154,12 +155,15 @@ JWT/OIDC failures often enable token forgery, token confusion, cross-service acc
 ## Tooling
 
 - `jwt_tool -t <url> -rh "Authorization: Bearer <token>" -M at` runs the
-  full attack matrix (alg=none, RS→HS confusion, kid injection, claim
-  edits) and reports which mutations the server still accepts.
+  full attack matrix (`alg=none`, RS→HS confusion, `kid` injection, claim
+  edits) in one command instead of copying tokens across turns.
 - `jwt_tool <token> -C -d <wordlist>` brute-forces HMAC secrets when an
   HS-family signature is in use.
-- Use `jwt_tool` to mint a token under a key you control once you find an
-  acceptance path (kid/jku/x5u/jwk), then replay via `repeat_request`.
+- Use a batched `/tmp/jwt_battery.py` (`pyjwt` + `caido_api.make_http_client()`)
+  or `jwt_tool` to mint and test forged tokens (explicitly checking RS256→HS256
+  with any exposed public key/JWKS), register elevated credentials with
+  `register_principal`, publish `create_note(category="pivot")`, and capture a
+  clean baseline/exploit Caido `request_id`.
 
 ## Summary
 

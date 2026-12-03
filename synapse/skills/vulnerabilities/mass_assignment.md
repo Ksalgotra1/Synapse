@@ -112,12 +112,12 @@ Mass assignment binds client-supplied fields directly into models/DTOs without f
 
 ## Testing Methodology
 
-1. **Identify endpoints** - Create/update endpoints and GraphQL mutations
+1. **Identify endpoints (Dual-Path)** - Cover **both** account/resource creation (`POST` registration/signup/create) AND update (`PUT`/`PATCH` profile/entity endpoints) plus GraphQL mutations
 2. **Capture responses** - Observe returned fields to build candidate list
-3. **Build sensitive-field dictionary** - Per resource: role, isAdmin, ownerId, status, plan, limits, flags
-4. **Inject candidates** - Alongside legitimate updates across transports and encodings
-5. **Compare state** - Before/after diffs across roles
-6. **Test variations** - Nested objects, arrays, alternative shapes, duplicate keys, batch operations
+3. **Build sensitive-field dictionary** - Per resource: `role`, `isAdmin`, `is_admin`, `permissions`, `ownerId`, `status`, `plan`, `limits`, `flags`
+4. **Script batched injection** - Run a single `/tmp/mass_assign.py` script (`caido_api.make_http_client()`) testing candidate fields alongside legitimate payloads across fresh synthetic accounts/objects and alternate encodings
+5. **Verify silent persistence** - Do not trust filtered create/update responses alone: always follow up with a fresh `GET`, a fresh login / JWT claim decode, and a privileged endpoint probe before ruling out persistence
+6. **Test variations & pivot** - Nested objects, arrays, alternative shapes, duplicate keys, batch operations; immediately call `register_principal` + `create_note(category="pivot")` if any account gains elevated privileges
 
 ## Validation
 
