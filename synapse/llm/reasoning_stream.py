@@ -37,14 +37,26 @@ _TRANSIENT_TEXT_PATTERNS = (
 _TRANSIENT_HTTP_CODE_RE = re.compile(r"\b(?:408|429|500|502|503|504|520|522|524|529)\b")
 MAX_RETRY_AFTER_SECONDS = 60.0
 FAIL_FAST_RETRY_AFTER_SECONDS = 300.0
-_QUOTA_EXHAUSTED_PATTERNS = (
+_HARD_QUOTA_EXHAUSTED_PATTERNS = (
     "usage_limit_reached",
     "insufficient_quota",
-    "auth_unavailable",
     "billing_hard_limit_reached",
     "exceeded your current quota",
     "model_cooldown",
     "all credentials for model",
+)
+_TRANSIENT_AUTH_WRAPPER_PATTERNS = (
+    "server_is_overloaded",
+    "overloaded",
+    "temporarily unavailable",
+    "bad gateway",
+    "gateway timeout",
+    "service unavailable",
+    "timed out",
+    "timeout",
+    "connection reset",
+    "internal server error",
+    "server_error",
 )
 _POLICY_TEXT_PATTERNS = (
     "content_policy",
@@ -294,11 +306,19 @@ def raw_retry_after_seconds(exc: BaseException) -> float | None:
     return None
 
 
+def _matches_quota_or_auth_exhausted(lowered: str) -> bool:
+    if any(pattern in lowered for pattern in _HARD_QUOTA_EXHAUSTED_PATTERNS):
+        return True
+    if "auth_unavailable" in lowered:
+        # CLIProxy wraps transient upstream overload/5xx errors in auth_unavailable.
+        return not any(pattern in lowered for pattern in _TRANSIENT_AUTH_WRAPPER_PATTERNS)
+    return False
+
+
 def is_quota_or_auth_exhausted(exc: BaseException | str) -> bool:
-    """Return True when upstream quota, billing, or auth availability is exhausted."""
+    """Return True when upstream quota, billing, or non-transient auth availability is exhausted."""
     if isinstance(exc, str):
-        lowered = exc.lower()
-        return any(pattern in lowered for pattern in _QUOTA_EXHAUSTED_PATTERNS)
+        return _matches_quota_or_auth_exhausted(exc.lower())
     for item in _iter_exc_chain(exc):
         parts = (
             str(item),
@@ -306,7 +326,7 @@ def is_quota_or_auth_exhausted(exc: BaseException | str) -> bool:
             str(getattr(item, "body", "") or ""),
         )
         combined = " ".join(parts).lower()
-        if any(pattern in combined for pattern in _QUOTA_EXHAUSTED_PATTERNS):
+        if _matches_quota_or_auth_exhausted(combined):
             return True
     return False
 

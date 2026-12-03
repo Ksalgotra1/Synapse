@@ -825,6 +825,21 @@ async def test_retry_policy_fast_fails_quota_exhaustion_and_clamps_retry_after(
     assert is_quota_or_auth_exhausted(quota_err) is True
     assert is_transient_model_error(quota_err) is False
 
+    # Transient upstream overload wrapped in CLIProxy auth_unavailable should retry.
+    resp_overload = httpx.Response(503, request=req)
+    overload_msg = (
+        "auth_unavailable: no auth available (providers=codex, model=gpt-6-luna; "
+        "last upstream error: server_is_overloaded: Our servers are currently overloaded.)"
+    )
+    overload_err = APIStatusError(
+        overload_msg,
+        response=resp_overload,
+        body={"error": {"message": overload_msg}},
+    )
+    assert is_quota_or_auth_exhausted(overload_err) is False
+    assert is_transient_model_error(overload_err) is True
+    assert is_quota_or_auth_exhausted("503 auth_unavailable: no auth available") is True
+
     resp_huge = httpx.Response(429, headers={"Retry-After": "1014749"}, request=req)
     huge_ra_err = APIStatusError("rate limited", response=resp_huge, body=None)
     assert is_transient_model_error(huge_ra_err) is False
