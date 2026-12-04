@@ -108,6 +108,29 @@ Equally: missing evidence about deployment or exposure lowers your
 **confidence**, not the severity floor. Do not treat "I could not confirm
 this is internet-facing" as if it were "this is internal-only".
 
+## Safe PoC Scope vs. Architectural Blast Radius (FIRST CVSS v3.1)
+
+Under the official FIRST.org CVSS v3.1 specification, the Base Score evaluates
+the **reasonable worst-case impact** of the demonstrated vulnerability
+primitive across the vulnerable component — **not** the number of records or
+volume of damage a tester chose to inflict during a non-destructive proof of
+concept.
+
+- **Rules-of-Engagement PoC Bounds vs. Architectural Controls:** When rules of
+  engagement constrain testing to synthetic accounts, single test objects, or
+  bounded metadata/schema reads, score the **capability of the broken
+  control**, never the tester's restraint. If the vulnerable path itself has no
+  per-user, per-tenant, or privilege boundary, proving an unbounded primitive on
+  one synthetic target still warrants `C:H` / `I:H` under reasonable
+  worst-case impact. Only downgrade `C`/`I` to `L` when an **independent
+  server-side architectural constraint** genuinely restricts the primitive to
+  own-session state, victim-supplied input, or a single non-sensitive attribute.
+- **Independent Trust-Boundary Evaluation:** Evaluate each broken privilege or
+  authentication boundary on its own authority. Never discount a flaw that
+  grants elevated/administrative role assignment or forged authentication solely
+  because unrelated lower-privilege endpoints in the same target also lack
+  authorization checks.
+
 ## Acceptance Checklist for High / Critical
 
 All of these must be true. If any is not, drop a level:
@@ -117,8 +140,11 @@ All of these must be true. If any is not, drop a level:
 - [ ] The attacker position required is one an attacker can actually
       obtain, and the CVSS `privileges_required` / `attack_complexity`
       reflect that honestly.
-- [ ] The impact is material and demonstrated, not asserted — `C:H` /
-      `I:H` mean proven broad or systemic read/write, not one record.
+- [ ] The demonstrated primitive has systemic or high-authority blast radius
+      under CVSS v3.1 reasonable worst-case impact — proving an unbounded
+      control failure safely on a single synthetic account, synthetic object,
+      or bounded metadata read satisfies this bar; an architecturally
+      single-record or self-only flaw does not.
 - [ ] The counterevidence pass found no constraint that meaningfully
       limits exploitation, or you have explained why the constraint does
       not hold.

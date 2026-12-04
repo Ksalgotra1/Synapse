@@ -1790,3 +1790,12 @@ def test_anti_suppression_sqlite_spa_and_safe_mutation_contracts() -> None:
     )
     assert "Dual-Path" in mass_assign_text
     assert "JWT claim decode" in mass_assign_text
+
+    # FIRST.org CVSS v3.1 Safe PoC vs. Blast Radius & Stage-4 Objective-Mismatch QA contracts.
+    _, sev_cal_core = load_skill_content("analysis/severity_calibration", "CORE")
+    assert "Safe PoC Scope vs. Architectural Blast Radius" in sev_cal_core
+    assert "reasonable worst-case" in sev_cal_core
+    assert "Independent Trust-Boundary" in sev_cal_core
+    assert "Objective-Mismatch QA Gate" in root_body
+    assert "update_coverage" in root_body
+    assert "objective metric/evidence" in core_agent.instructions

@@ -743,7 +743,16 @@ def _check_mission_reconciliation_gap(
         if str(row.get("outcome") or "").strip().lower()
         in ("reported", "ruled_out", "no_issue_found")
     }
-    covered_agent_ids = {aid for aid in (agent_ids_with_findings | agent_ids_with_cov) if aid}
+    notes_store = inner.get("notes_store") or getattr(coordinator, "notes_store", None)
+    notes_list = notes_store.list_notes() if notes_store is not None else []
+    agent_ids_with_notes = {
+        str((note.get("created_by") or {}).get("agent_id") or "")
+        for note in notes_list
+        if isinstance(note, dict)
+    }
+    covered_agent_ids = {
+        aid for aid in (agent_ids_with_findings | agent_ids_with_cov | agent_ids_with_notes) if aid
+    }
 
     premature_children: list[str] = []
     for child in completed_nodes:
@@ -905,31 +914,43 @@ def _check_open_coverage_advisory(
     completed_breach = sum(
         1 for c in breach_children if str(c.get("status") or "").lower() == "completed"
     )
-    recon_only_gap = (
+    fired_reasons: set[str] = {
+        str(x) for x in (inner.get("_finish_advisory_fired_reasons") or ()) if x
+    }
+    raw_recon_only_gap = (
         len(breach_children) > 0 and completed_breach <= 1 and remaining_slots >= 3
     )
-    sca_gap = _has_whitebox_sca_gap(
-        inner=inner,
-        coordinator=coordinator,
-        all_entries=all_entries,
-        breach_children=breach_children,
-    )
-    reconciliation_gap, uncovered_tm_surfaces, premature_children = (
-        _check_mission_reconciliation_gap(
+    recon_only_gap = raw_recon_only_gap and "recon_only_gap" not in fired_reasons
+    sca_gap = (
+        _has_whitebox_sca_gap(
             inner=inner,
             coordinator=coordinator,
             all_entries=all_entries,
             breach_children=breach_children,
-            remaining_slots=remaining_slots,
-            recon_only_gap=recon_only_gap,
         )
+        and "sca_gap" not in fired_reasons
     )
-    open_gaps_with_headroom, open_follow_up_surfaces = _check_open_gaps_with_headroom(
+    raw_rec_gap, uncovered_tm_surfaces, premature_children = _check_mission_reconciliation_gap(
+        inner=inner,
+        coordinator=coordinator,
+        all_entries=all_entries,
+        breach_children=breach_children,
+        remaining_slots=remaining_slots,
+        recon_only_gap=raw_recon_only_gap,
+    )
+    reconciliation_gap = raw_rec_gap and "reconciliation_gap" not in fired_reasons
+    if not reconciliation_gap:
+        uncovered_tm_surfaces = []
+        premature_children = []
+    raw_open_gaps, open_follow_up_surfaces = _check_open_gaps_with_headroom(
         coordinator=coordinator,
         all_entries=all_entries,
         remaining_slots=remaining_slots,
-        recon_only_gap=recon_only_gap,
+        recon_only_gap=raw_recon_only_gap,
     )
+    open_gaps_with_headroom = raw_open_gaps and "open_gaps_with_headroom" not in fired_reasons
+    if not open_gaps_with_headroom:
+        open_follow_up_surfaces = []
     if (
         not recon_only_gap
         and not sca_gap
@@ -949,8 +970,19 @@ def _check_open_coverage_advisory(
     if inner.get("_finish_gap_watermark") == gap_watermark:
         return None
 
+    newly_fired = {
+        key
+        for key, active in (
+            ("recon_only_gap", recon_only_gap),
+            ("sca_gap", sca_gap),
+            ("reconciliation_gap", reconciliation_gap),
+            ("open_gaps_with_headroom", open_gaps_with_headroom),
+        )
+        if active
+    }
     if isinstance(ctx.context, dict):
         ctx.context["_finish_gap_watermark"] = gap_watermark
+        ctx.context["_finish_advisory_fired_reasons"] = sorted(fired_reasons | newly_fired)
 
     advisory_bits = _build_open_coverage_advisory_bits(
         completed_breach=completed_breach,

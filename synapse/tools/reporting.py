@@ -615,7 +615,8 @@ async def update_vulnerability_report(
     fix_pr_title: str | None = None,
     fix_pr_body: str | None = None,
 ) -> str:
-    """Update an existing report; attaching ``fix_after`` requires GATE approval and check notes."""
+    """Update an existing report for objective metric/evidence mismatches, verified escalation
+    evidence, or GATE-approved ``fix_after`` patches (avoid speculative CVSS rewrites)."""
     state = _get_report_state(ctx)
     warnings: list[str] = []
     verified_ids: list[int] | None = None

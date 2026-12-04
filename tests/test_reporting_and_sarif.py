@@ -1028,6 +1028,9 @@ async def test_cvss_zero_and_http_evidence_cap_actionable_warnings(tmp_path: Pat
     )
     assert res_nonzero["severity"] == "low"
     assert not any("C:N/I:N/A:N" in w for w in res_nonzero["warnings"])
+    upd_desc = update_vulnerability_report.description or ""
+    assert "objective metric/evidence mismatches" in upd_desc
+    assert "avoid speculative CVSS rewrites" in upd_desc
 
 
 @pytest.mark.asyncio

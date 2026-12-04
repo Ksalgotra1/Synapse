@@ -885,6 +885,7 @@ async def test_wakeup_telemetry_pause_isolation_and_finish_scan_coverage_advisor
     from synapse.tools.agents_graph import wait_for_agents
 
     assert "_finish_gap_watermark" in _PERSISTENT_TOOL_CTX_KEYS
+    assert "_finish_advisory_fired_reasons" in _PERSISTENT_TOOL_CTX_KEYS
     wait_props = wait_for_agents.params_json_schema["properties"]
     assert wait_props["timeout_seconds"]["default"] == 300
 
@@ -1327,16 +1328,27 @@ async def test_enriched_wakeup_unread_notes_and_depth_headroom_advisory(
     assert res_rearmed["success"] is False
     assert len(res_rearmed["unread_notes"]) == 1
 
-    # Verify pause budget redaction on reconciliation_gap as well.
+    # Verify pause budget redaction on reconciliation_gap (isolated silent children).
+    pause_notes = NotesStore(tmp_path / "run_pause_depth")
+    pause_notes.create(
+        title="Stage 1 Target Surface",
+        content="Discovered /api/items and /api/auth/login",
+        category="environment",
+        tags=["recon"],
+        agent_id="breach-1",
+        agent_name="stage1-recon",
+        role="BREACH",
+    )
+    coord_pause._notes_store = pause_notes
     coord_pause._nodes = dict(coord._nodes)
     pause_ctx: dict[str, Any] = {
         "agent_id": "core-root",
         "role": "CORE",
         "coordinator": coord_pause,
-        "notes_store": notes_store,
+        "notes_store": pause_notes,
         "budget_controller": pause_ctrl,
         "ledger": ledger,
-        "_last_notes_seen_ids": [n["note_id"] for n in notes_store.list_notes()],
+        "_last_notes_seen_ids": [n["note_id"] for n in pause_notes.list_notes()],
     }
     res_pause_depth = json.loads(
         await finish_scan.on_invoke_tool(
@@ -1462,6 +1474,157 @@ async def test_enriched_wakeup_unread_notes_and_depth_headroom_advisory(
     )
     assert res_open_pause["open_gaps_with_headroom"] is True
     assert "budget $" not in res_open_pause["error"]
+
+    # 5. Completed low-turn children with a published note are NOT flagged as silent
+    #    premature exits, and soft advisories never re-bounce after acting on open_gaps.
+    noted_dir = tmp_path / "run_noted_children"
+    noted_cov = CoverageStore(noted_dir)
+    for idx in range(2):
+        noted_cov.record(
+            surface=f"/api/retry_{idx}",
+            outcome="needs_follow_up",
+            evidence="Needs retry",
+            category="idor",
+            agent_id="breach-old",
+            agent_name="old-hunter",
+            role="BREACH",
+        )
+    noted_notes = NotesStore(noted_dir)
+    noted_notes.create(
+        title="Retry negative-control closure",
+        content="Verified auth guard blocks cross-tenant access.",
+        category="audit",
+        tags=["negative-control"],
+        agent_id="breach-low-noted",
+        agent_name="retry-noted",
+        role="BREACH",
+    )
+    coord_noted = AgentCoordinator(
+        run_id="r-noted-clean",
+        run_dir=noted_dir,
+        settings=Settings(),
+        coverage_store=noted_cov,
+        notes_store=noted_notes,
+        ledger=ledger,
+        budget_controller=stop_ctrl,
+        has_web_target=False,
+        max_agents=35,
+    )
+    coord_noted.register_root(
+        agent_id="core-root", name="Core", role="CORE", task="Root", session=root_sess
+    )
+    for cid, nm, tu in (
+        ("breach-low-noted", "retry-noted", 18),
+        ("breach-full-1", "hunter-full", 35),
+        ("breach-full-2", "hunter-full-2", 32),
+    ):
+        coord_noted._nodes[cid] = AgentNode(
+            agent_id=cid,
+            name=nm,
+            role="BREACH",
+            parent_id="core-root",
+            depth=1,
+            task="Validate",
+            skills=["vulnerabilities/idor"],
+            status="completed",
+            turns_used=tu,
+            max_turns=100,
+        )
+    noted_ctx: dict[str, Any] = {
+        "agent_id": "core-root",
+        "role": "CORE",
+        "coordinator": coord_noted,
+        "coverage_store": noted_cov,
+        "notes_store": noted_notes,
+        "budget_controller": stop_ctrl,
+        "ledger": ledger,
+        "_last_notes_seen_ids": [n["note_id"] for n in noted_notes.list_notes()],
+    }
+    first_adv = json.loads(
+        await finish_scan.on_invoke_tool(
+            ToolContext(
+                context=noted_ctx,
+                tool_name="finish_scan",
+                tool_call_id="c_noted_1",
+                tool_arguments='{"executive_summary": "Check soft advisory"}',
+            ),
+            '{"executive_summary": "Check soft advisory"}',
+        )
+    )
+    assert first_adv["success"] is False
+    assert first_adv["reconciliation_gap"] is False
+    assert first_adv["premature_children"] == []
+    assert first_adv["open_gaps_with_headroom"] is True
+
+    # Simulate spawning a clean follow-up child that adds a new note (mutating child count &
+    # adding a 3rd follow-up row); hard unread-notes guard fires, then after list_notes(),
+    # finish_scan completes cleanly without re-bouncing for the same soft advisory class.
+    coord_noted._nodes["breach-followup-2"] = AgentNode(
+        agent_id="breach-followup-2",
+        name="followup-2",
+        role="BREACH",
+        parent_id="core-root",
+        depth=1,
+        task="Re-verify",
+        skills=["vulnerabilities/business_logic"],
+        status="completed",
+        turns_used=19,
+        max_turns=100,
+    )
+    noted_notes.create(
+        title="Followup 2 closure",
+        content="Runtime control blocks negative quantity.",
+        category="audit",
+        tags=["closure"],
+        agent_id="breach-followup-2",
+        agent_name="followup-2",
+        role="BREACH",
+    )
+    noted_cov.record(
+        surface="/api/retry_2",
+        outcome="needs_follow_up",
+        evidence="Runtime gated",
+        category="business_logic",
+        agent_id="core-root",
+        agent_name="Core",
+        role="CORE",
+    )
+    unread_res = json.loads(
+        await finish_scan.on_invoke_tool(
+            ToolContext(
+                context=noted_ctx,
+                tool_name="finish_scan",
+                tool_call_id="c_noted_unread",
+                tool_arguments='{"executive_summary": "Retry finish"}',
+            ),
+            '{"executive_summary": "Retry finish"}',
+        )
+    )
+    assert unread_res["success"] is False
+    assert len(unread_res["unread_notes"]) == 1
+
+    await list_notes.on_invoke_tool(
+        ToolContext(
+            context=noted_ctx,
+            tool_name="list_notes",
+            tool_call_id="c_noted_ln",
+            tool_arguments="{}",
+        ),
+        "{}",
+    )
+    final_ok = json.loads(
+        await finish_scan.on_invoke_tool(
+            ToolContext(
+                context=noted_ctx,
+                tool_name="finish_scan",
+                tool_call_id="c_noted_done",
+                tool_arguments='{"executive_summary": "Done after follow-up review"}',
+            ),
+            '{"executive_summary": "Done after follow-up review"}',
+        )
+    )
+    assert final_ok["success"] is True
+    assert final_ok["status"] == "scan_finished"
     root_sess.close()
 
 
