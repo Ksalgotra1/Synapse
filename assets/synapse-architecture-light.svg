@@ -1,0 +1,131 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 612" width="1200" height="612" role="img" aria-labelledby="title desc">
+  <title id="title">SYNAPSE Architecture Diagram (Light Theme)</title>
+  <desc id="desc">Two-lane architecture diagram for SYNAPSE showing the Assessment workflow and Optional Remediation workflow.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5" fill="none" stroke="#8A8A9E" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="arrow-dashed" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5" fill="none" stroke="#8670C4" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+  </defs>
+
+  <!-- Background -->
+  <rect width="1200" height="612" fill="#FAF9FC"/>
+
+  <!-- Header -->
+      <text x="36" y="48" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="22" font-weight="700" fill="#14141A" letter-spacing="2.4">SYNAPSE</text>
+
+  <!-- ==================== LANE 1: ASSESSMENT ==================== -->
+  <g id="lane-assessment">
+    <rect x="36" y="72" width="1128" height="206" rx="12" fill="#FFFFFF" stroke="#E2E2EC" stroke-width="1.2"/>
+
+    <!-- Lane Label -->
+    <rect x="56" y="90" width="112" height="24" rx="5" fill="#EDEDF4"/>
+    <text x="112" y="106" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="700" fill="#323240" text-anchor="middle" letter-spacing="1.1">ASSESSMENT</text>
+
+    <!-- Node 1: Authorized target -->
+    <rect x="56" y="130" width="190" height="128" rx="8" fill="#FFFFFF" stroke="#D8D8E4" stroke-width="1.2"/>
+    <text x="72" y="160" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="14.5" font-weight="600" fill="#14141A">Authorized target</text>
+    <text x="72" y="186" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="400" fill="#505060">Source repository or</text>
+    <text x="72" y="204" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="400" fill="#505060">live application</text>
+
+    <!-- Connector 1 -> 2 -->
+    <line x1="246" y1="194" x2="270" y2="194" stroke="#8A8A9E" stroke-width="1.5" marker-end="url(#arrow)"/>
+
+    <!-- Node 2: CORE orchestrator -->
+    <rect x="272" y="130" width="212" height="128" rx="8" fill="#FAF8FF" stroke="#7C62C9" stroke-width="1.4"/>
+    <text x="288" y="160" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="14.5" font-weight="600" fill="#14141A">CORE orchestrator</text>
+    <rect x="288" y="198" width="180" height="44" rx="5" fill="#EFEAF9"/>
+    <text x="298" y="216" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="500" fill="#523B9E">Coordinates; does not</text>
+    <text x="298" y="232" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="500" fill="#523B9E">run exploits</text>
+
+    <!-- Connector 2 -> 3 -->
+    <line x1="484" y1="194" x2="508" y2="194" stroke="#8A8A9E" stroke-width="1.5" marker-end="url(#arrow)"/>
+
+    <!-- Node 3: 1..N BREACH specialists -->
+    <rect x="510" y="130" width="226" height="128" rx="8" fill="#FAF8FF" stroke="#7C62C9" stroke-width="1.4"/>
+    <text x="526" y="160" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="14.5" font-weight="600" fill="#14141A">1..N BREACH specialists</text>
+    <rect x="526" y="212" width="194" height="30" rx="5" fill="#EFEAF9"/>
+    <text x="536" y="231" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="500" fill="#523B9E">Investigates and validates</text>
+
+    <!-- Connector 3 -> 4 -->
+    <line x1="736" y1="194" x2="760" y2="194" stroke="#8A8A9E" stroke-width="1.5" marker-end="url(#arrow)"/>
+
+    <!-- Node 4: Evidence-backed findings -->
+    <rect x="762" y="130" width="180" height="128" rx="8" fill="#FFFFFF" stroke="#D8D8E4" stroke-width="1.2"/>
+    <text x="778" y="160" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="14.5" font-weight="600" fill="#14141A">Evidence-backed</text>
+    <text x="778" y="180" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="14.5" font-weight="600" fill="#14141A">findings</text>
+
+    <!-- Connector 4 -> 5 -->
+    <line x1="942" y1="194" x2="966" y2="194" stroke="#8A8A9E" stroke-width="1.5" marker-end="url(#arrow)"/>
+
+    <!-- Node 5: Markdown report + SARIF -->
+    <rect x="968" y="130" width="176" height="128" rx="8" fill="#FFFFFF" stroke="#D8D8E4" stroke-width="1.2"/>
+    <text x="984" y="160" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="14.5" font-weight="600" fill="#14141A">Markdown report</text>
+    <text x="984" y="180" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="14.5" font-weight="600" fill="#14141A">+ SARIF</text>
+  </g>
+
+  <!-- ==================== OPTIONAL TRANSITION ==================== -->
+  <path d="M 1056 278 L 1056 296 Q 1056 302 1050 302 L 159 302 Q 153 302 153 308 L 153 322"
+        fill="none" stroke="#8670C4" stroke-width="1.5" stroke-dasharray="5 4" marker-end="url(#arrow-dashed)"/>
+
+  <!-- ==================== LANE 2: OPTIONAL REMEDIATION ==================== -->
+  <g id="lane-optional-remediation">
+    <rect x="36" y="324" width="1128" height="214" rx="12" fill="#F5F2FB" stroke="#9681CF" stroke-width="1.3" stroke-dasharray="6 4"/>
+
+    <!-- Lane Label -->
+    <rect x="56" y="342" width="188" height="24" rx="5" fill="#E7E0F8"/>
+    <text x="150" y="358" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="700" fill="#4C3594" text-anchor="middle" letter-spacing="1.1">OPTIONAL REMEDIATION</text>
+
+    <!-- Node 1: Selected finding after reporting -->
+    <rect x="56" y="382" width="194" height="136" rx="8" fill="#FFFFFF" stroke="#D8D8E4" stroke-width="1.2"/>
+    <text x="72" y="414" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="14.5" font-weight="600" fill="#14141A">Selected finding</text>
+    <text x="72" y="434" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="14.5" font-weight="600" fill="#14141A">after reporting</text>
+
+    <!-- Connector 1 -> 2 -->
+    <line x1="250" y1="450" x2="276" y2="450" stroke="#8A8A9E" stroke-width="1.5" marker-end="url(#arrow)"/>
+
+    <!-- Node 2: MEND in an isolated scratch copy -->
+    <rect x="278" y="382" width="286" height="136" rx="8" fill="#FAF8FF" stroke="#7C62C9" stroke-width="1.4"/>
+    <text x="294" y="408" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="14.5" font-weight="600" fill="#14141A">MEND in an isolated scratch copy</text>
+    <text x="294" y="432" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="400" fill="#505060">Minimal fix, project checks,</text>
+    <text x="294" y="449" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="400" fill="#505060">proof replay where applicable</text>
+    <rect x="294" y="472" width="254" height="30" rx="5" fill="#EFEAF9"/>
+    <text x="304" y="491" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="500" fill="#523B9E">Edits only the scratch copy</text>
+
+    <!-- Connector 2 -> 3 -->
+    <line x1="564" y1="450" x2="590" y2="450" stroke="#8A8A9E" stroke-width="1.5" marker-end="url(#arrow)"/>
+
+    <!-- Node 3: GATE independent read-only review -->
+    <rect x="592" y="382" width="232" height="136" rx="8" fill="#FAF8FF" stroke="#7C62C9" stroke-width="1.4"/>
+    <text x="608" y="408" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="14.5" font-weight="600" fill="#14141A">GATE</text>
+    <text x="608" y="430" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="400" fill="#505060">Independent read-only review</text>
+    <rect x="608" y="458" width="200" height="44" rx="5" fill="#EFEAF9"/>
+    <text x="618" y="476" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="500" fill="#523B9E">Reviews read-only; does not</text>
+    <text x="618" y="492" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="500" fill="#523B9E">exploit</text>
+
+    <!-- Fork Connector 3 -> Outcomes -->
+    <path d="M 824 450 L 838 450 Q 843 450 843 444 L 843 423 Q 843 417 849 417 L 860 417"
+          fill="none" stroke="#8A8A9E" stroke-width="1.5" marker-end="url(#arrow)"/>
+    <path d="M 824 450 L 838 450 Q 843 450 843 456 L 843 485 Q 843 491 849 491 L 860 491"
+          fill="none" stroke="#8A8A9E" stroke-width="1.5" marker-end="url(#arrow)"/>
+
+    <!-- Outcome 1: APPROVED -->
+    <rect x="862" y="382" width="282" height="70" rx="8" fill="#ECFDF5" stroke="#7BC4A3" stroke-width="1.2"/>
+    <text x="878" y="404" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#047857" letter-spacing="0.6">APPROVED</text>
+    <text x="878" y="423" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#1F3A2E">Fix may be attached or prepared as a</text>
+    <text x="878" y="439" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#1F3A2E">per-finding pull request</text>
+
+    <!-- Outcome 2: WITHHELD -->
+    <rect x="862" y="464" width="282" height="54" rx="8" fill="#FEF2F2" stroke="#DDA0A0" stroke-width="1.2"/>
+    <text x="878" y="486" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#B91C1C" letter-spacing="0.6">WITHHELD</text>
+    <text x="878" y="505" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#4A2020">No fix is accepted</text>
+  </g>
+
+  <!-- ==================== FOOTER NOTE ==================== -->
+  <g id="footer-note">
+    <rect x="36" y="554" width="1128" height="36" rx="8" fill="#FFFFFF" stroke="#E2E2EC" stroke-width="1.1"/>
+    <text x="56" y="576" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="400" fill="#505060">One shared agent engine; role-specific prompts and tools.</text>
+  </g>
+</svg>
