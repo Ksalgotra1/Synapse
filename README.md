@@ -223,7 +223,7 @@ Only assess systems you own or have explicit permission to test. Active security
 
 - **Python dependencies:** `openai-agents`, `openai`, `litellm`, `httpx`, `pydantic`, `pydantic-settings`, `pyyaml`, `jinja2`, `docker`, `caido-sdk-client`, `requests`, `yarl`, `cvss`, `cryptography`, `fastapi`, `uvicorn`, `rich`, `textual`, `prompt-toolkit`, `google-auth`, `boto3`.
 - **Sandbox & security binaries:** `kalilinux/kali-rolling`, `caido-cli`, `opengrep`, `ast-grep`, `tree-sitter-cli` + compiled grammars, `gitleaks`, `trufflehog`, `trivy`, `sqlmap`, `nuclei`, `subfinder`, `naabu`, `ffuf`, `katana`, `httpx`, `nmap`, Chromium.
-- **Skill references & benchmark arms:** Role-scoped Markdown skill concepts adapted from open-source autonomous security practices (including Strix's Markdown skill format); benchmark runs evaluated pinned commits of Shannon (`ccd96a28`, AGPL-3.0) and Strix (`3ff18754`, Apache-2.0).
+- **Benchmark arms:** Benchmark runs evaluated pinned commits of Shannon (`ccd96a28`, AGPL-3.0) and Strix (`3ff18754`, Apache-2.0).
 - **AI usage:** Configured LLM providers power SYNAPSE's runtime agent loop (benchmark pinned to `gpt-6-luna`), and AI coding assistants assisted with development, testing, documentation, and double-blind evaluation orchestration.
 
 ## License
